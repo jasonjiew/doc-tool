@@ -26,11 +26,13 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QPushButton,
     QScrollArea,
     QSpinBox,
     QToolButton,
@@ -182,6 +184,7 @@ class ExportSettingsDialog(QDialog):
         self._request: Optional[ExportRequest] = None
         self._property_info = dict(document_properties or {})
         self._property_entries = {}
+        self._custom_keys_added = set()
         self._has_document_fields = (document_name is not None) or bool(self._property_info)
         self._initial_document_no = str(document_no or "").strip()
         self._initial_document_name = str(document_name or "").strip()
@@ -336,7 +339,29 @@ class ExportSettingsDialog(QDialog):
         # 文档属性设置（文件编号、名称、版本及 DOCPROPERTY 域）
         if self._has_document_fields:
             prop_group = QGroupBox("文档属性设置（DOCPROPERTY 域代码与模板属性）", self._advanced_box)
+            self._prop_group = prop_group
             prop_layout = QVBoxLayout(prop_group)
+
+            sync_row = QHBoxLayout()
+            self._sync_template_btn = QPushButton("🔄 重新扫描底模", prop_group)
+            self._sync_template_btn.setToolTip("从 template.docx 重新扫描所有属性及正文/页眉页脚域代码")
+            self._sync_template_btn.clicked.connect(self._on_sync_from_template)
+            sync_row.addWidget(self._sync_template_btn)
+
+            self._sync_project_btn = QPushButton("📋 从项目资料带入", prop_group)
+            self._sync_project_btn.setToolTip("从当前项目的清单和修订记录一键回填编号、名称、版本与标题")
+            self._sync_project_btn.clicked.connect(self._on_sync_from_project)
+            sync_row.addWidget(self._sync_project_btn)
+
+            sync_row.addStretch(1)
+            prop_layout.addLayout(sync_row)
+
+            self._prop_sync_status = QLabel("", prop_group)
+            self._prop_sync_status.setObjectName("statusMuted")
+            self._prop_sync_status.setWordWrap(True)
+            self._prop_sync_status.setVisible(False)
+            prop_layout.addWidget(self._prop_sync_status)
+
             form = QFormLayout()
             self._document_no = QLineEdit(str(document_no or ""), prop_group)
             self._document_name = QLineEdit(str(document_name or ""), prop_group)
@@ -357,43 +382,13 @@ class ExportSettingsDialog(QDialog):
                 property_warning.setWordWrap(True)
                 prop_layout.addWidget(property_warning)
 
-            if self._property_info:
-                sub_group = QGroupBox("Word 域代码与模板属性", prop_group)
-                property_layout = QVBoxLayout(sub_group)
-                property_form = QFormLayout()
-                property_layout.addLayout(property_form)
-                other_container = QWidget(sub_group)
-                other_form = QFormLayout(other_container)
-                other_keys = []
-                for key, info in self._property_info.items():
-                    entry = QLineEdit(str(info.get("value") or ""), sub_group)
-                    entry.setReadOnly(not info.get("editable", True))
-                    label = str(info.get("label") or key)
-                    if not info.get("editable", True):
-                        label += "（只读：{0}）".format(info.get("type") or "未知")
-                    elif info.get("type") not in (None, "text", "lpwstr", "lpstr", "bstr"):
-                        label += "（{0}）".format(info["type"])
-                    name = key.removeprefix("custom:")
-                    other = ((key.startswith("custom:") and (name.upper().startswith("KSO") or name.upper() == "ICV"))
-                             or (key.startswith("core:") and not info.get("value")))
-                    (other_form if other else property_form).addRow(label, entry)
-                    if other:
-                        other_keys.append(key)
-                    self._property_entries[key] = entry
-                if other_keys:
-                    self._other_keys = other_keys
-                    toggle = QToolButton(sub_group)
-                    self._other_properties_toggle = toggle
-                    toggle.setText("其他模板属性")
-                    toggle.setCheckable(True)
-                    toggle.setArrowType(Qt.ArrowType.RightArrow)
-                    toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-                    other_container.setVisible(False)
-                    toggle.toggled.connect(other_container.setVisible)
-                    toggle.toggled.connect(lambda checked: toggle.setArrowType(Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow))
-                    property_layout.addWidget(toggle)
-                    property_layout.addWidget(other_container)
-                prop_layout.addWidget(sub_group)
+            self._properties_container = QWidget(prop_group)
+            self._properties_container_layout = QVBoxLayout(self._properties_container)
+            self._properties_container_layout.setContentsMargins(0, 0, 0, 0)
+            self._properties_container_layout.setSpacing(8)
+            prop_layout.addWidget(self._properties_container)
+
+            self._rebuild_property_groups()
             advanced_layout.addWidget(prop_group)
         else:
             self._document_no = None
@@ -499,6 +494,234 @@ class ExportSettingsDialog(QDialog):
 
     # --- 小工具 ---
 
+    def _rebuild_property_groups(self) -> None:
+        """根据 self._property_info 分类构建/刷新业务自定义属性、内置标准属性与其他元数据。"""
+        if not hasattr(self, "_properties_container_layout"):
+            return
+        while self._properties_container_layout.count():
+            item = self._properties_container_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        previous_values = {k: entry.text() for k, entry in self._property_entries.items()}
+        self._property_entries.clear()
+
+        custom_items = {}
+        standard_items = {}
+        other_items = {}
+
+        for key, info in self._property_info.items():
+            name = key.removeprefix("custom:").removeprefix("core:").removeprefix("app:")
+            is_internal = (
+                (key.startswith("custom:") and (name.upper().startswith("KSO") or name.upper() == "ICV" or "DOCER" in name.upper()))
+                or not info.get("editable", True)
+                or (key.startswith("core:") and not info.get("value") and not info.get("is_active_field"))
+            )
+            if is_internal:
+                other_items[key] = info
+            elif key.startswith("custom:"):
+                custom_items[key] = info
+            else:
+                standard_items[key] = info
+
+        # 1. 业务自定义属性分组 (Custom Properties)
+        custom_group = QGroupBox("业务自定义属性（底模自定义与新增属性）", self._properties_container)
+        custom_layout = QVBoxLayout(custom_group)
+        custom_top_row = QHBoxLayout()
+        custom_tip = QLabel("模板自定义属性（支持添加/删除，自动映射 Word 域）", custom_group)
+        custom_tip.setObjectName("statusMuted")
+        custom_top_row.addWidget(custom_tip)
+        custom_top_row.addStretch(1)
+        self._add_custom_btn = QPushButton("+ 添加自定义属性", custom_group)
+        self._add_custom_btn.clicked.connect(self._on_add_custom_property)
+        custom_top_row.addWidget(self._add_custom_btn)
+        custom_layout.addLayout(custom_top_row)
+
+        self._custom_prop_form = QFormLayout()
+        custom_layout.addLayout(self._custom_prop_form)
+
+        for key, info in custom_items.items():
+            self._render_property_row(self._custom_prop_form, key, info, custom_group, previous_values, is_custom=True)
+
+        self._properties_container_layout.addWidget(custom_group)
+
+        # 2. Word 内置标准属性 (Built-in Properties)
+        if standard_items:
+            std_group = QGroupBox("Word 内置标准属性", self._properties_container)
+            std_form = QFormLayout(std_group)
+            for key, info in standard_items.items():
+                self._render_property_row(std_form, key, info, std_group, previous_values, is_custom=False)
+            self._properties_container_layout.addWidget(std_group)
+
+        # 3. 其他模板属性 (折叠区，保持 _other_properties_toggle 兼容)
+        other_keys = []
+        if other_items:
+            other_container = QWidget(self._properties_container)
+            other_form = QFormLayout(other_container)
+            for key, info in other_items.items():
+                self._render_property_row(other_form, key, info, other_container, previous_values, is_custom=False)
+                other_keys.append(key)
+
+            self._other_keys = other_keys
+            toggle = QToolButton(self._properties_container)
+            self._other_properties_toggle = toggle
+            toggle.setText("其他模板属性 ({0} 项已折叠)".format(len(other_keys)))
+            toggle.setCheckable(True)
+            toggle.setArrowType(Qt.ArrowType.RightArrow)
+            toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            other_container.setVisible(False)
+            toggle.toggled.connect(other_container.setVisible)
+            toggle.toggled.connect(lambda checked: toggle.setArrowType(Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow))
+            self._properties_container_layout.addWidget(toggle)
+            self._properties_container_layout.addWidget(other_container)
+        else:
+            self._other_keys = []
+            self._other_properties_toggle = None
+
+    def _render_property_row(
+        self,
+        form: QFormLayout,
+        key: str,
+        info: dict,
+        parent_widget: QWidget,
+        previous_values: dict,
+        is_custom: bool = False,
+    ) -> None:
+        init_val = previous_values.get(key, str(info.get("value") or ""))
+        entry = QLineEdit(init_val, parent_widget)
+        entry.setReadOnly(not info.get("editable", True))
+        entry.textChanged.connect(self._refresh_summary)
+
+        raw_label = str(info.get("label") or key)
+        badge = ""
+        locations = info.get("locations") or []
+        if locations:
+            where = "页眉" if any("header" in l for l in locations) else ("页脚" if any("footer" in l for l in locations) else "正文")
+            badge = " [已关联{0}域]".format(where)
+        elif info.get("is_unbound"):
+            badge = " [待绑定域]"
+        elif key in getattr(self, "_custom_keys_added", set()):
+            badge = " [新定义]"
+        elif is_custom:
+            badge = " [元数据]"
+
+        if not info.get("editable", True):
+            badge += "（只读：{0}）".format(info.get("type") or "未知")
+        elif info.get("type") not in (None, "text", "lpwstr", "lpstr", "bstr"):
+            badge += "（{0}）".format(info["type"])
+
+        label_text = raw_label + badge
+
+        if key in getattr(self, "_custom_keys_added", set()):
+            row_box = QHBoxLayout()
+            row_box.addWidget(entry, 1)
+            del_btn = QToolButton(parent_widget)
+            del_btn.setText("✕")
+            del_btn.setToolTip("删除此自定义属性")
+            del_btn.clicked.connect(lambda: self._on_remove_custom_property(key))
+            row_box.addWidget(del_btn)
+            form.addRow(label_text, row_box)
+        else:
+            form.addRow(label_text, entry)
+
+        self._property_entries[key] = entry
+
+    def _on_remove_custom_property(self, key: str) -> None:
+        if key in self._custom_keys_added:
+            self._custom_keys_added.remove(key)
+        if key in self._property_info:
+            del self._property_info[key]
+        if key in self._property_entries:
+            del self._property_entries[key]
+        self._rebuild_property_groups()
+        self._refresh_summary()
+
+    def _on_add_custom_property(self) -> None:
+        name, ok = QInputDialog.getText(self, "添加自定义属性", "请输入自定义属性名称（如：审核人、密级、项目阶段）：")
+        if ok and name and name.strip():
+            prop_name = name.strip()
+            key = "custom:" + prop_name
+            if key in self._property_entries:
+                self._property_entries[key].setFocus()
+                return
+            self._custom_keys_added.add(key)
+            self._property_info[key] = {
+                "label": prop_name,
+                "value": "",
+                "type": "lpwstr",
+                "editable": True,
+                "category": "custom",
+            }
+            self._rebuild_property_groups()
+            if key in self._property_entries:
+                self._property_entries[key].setFocus()
+            self._refresh_summary()
+
+    def _on_sync_from_template(self) -> None:
+        if not self._project_root:
+            self._prop_sync_status.setText("未指定项目目录，无法重新扫描底模")
+            self._prop_sync_status.setVisible(True)
+            return
+        from doc_tool.domain.paths import ProjectPaths
+        from doc_tool.application.export.document_properties import inspect_document_properties
+        paths = ProjectPaths(Path(self._project_root))
+        if not paths.template_docx.is_file():
+            self._prop_sync_status.setText("底模文件不存在：" + str(paths.template_docx))
+            self._prop_sync_status.setVisible(True)
+            return
+        try:
+            new_info = inspect_document_properties(paths.template_docx)
+            for k in list(self._custom_keys_added):
+                if k not in new_info:
+                    val = self._property_entries[k].text() if k in self._property_entries else ""
+                    new_info[k] = {"label": k.removeprefix("custom:"), "value": val, "type": "lpwstr", "editable": True, "category": "custom"}
+            self._property_info = new_info
+            self._rebuild_property_groups()
+            self._prop_sync_status.setText("已重新扫描底模：共检测到 {0} 个属性与域代码".format(len(self._property_info)))
+            self._prop_sync_status.setVisible(True)
+            self._refresh_summary()
+        except Exception as exc:
+            self._prop_sync_status.setText("重新扫描底模失败：" + str(exc))
+            self._prop_sync_status.setVisible(True)
+
+    def _on_sync_from_project(self) -> None:
+        if not self._project_root:
+            self._prop_sync_status.setText("未指定项目目录")
+            self._prop_sync_status.setVisible(True)
+            return
+        try:
+            from doc_tool.domain.manifest import ProjectManifest
+            from doc_tool.domain.paths import ProjectPaths
+            from doc_tool.application.content.revision_record import document_version_from_record
+            root = Path(self._project_root)
+            paths = ProjectPaths(root)
+            manifest = ProjectManifest.load(root)
+            from doc_tool.ui.controllers.export_orchestrator import resolve_effective_export_version
+            rev_ver = resolve_effective_export_version(manifest, paths)
+            if not rev_ver:
+                alt_md = paths.root / "content" / "_revision_record.md"
+                if alt_md.is_file():
+                    rev_ver = document_version_from_record(alt_md)
+
+            if manifest.documentNo and hasattr(self, "_document_no") and self._document_no is not None:
+                self._document_no.setText(manifest.documentNo)
+            if manifest.documentName and hasattr(self, "_document_name") and self._document_name is not None:
+                self._document_name.setText(manifest.documentName)
+            if (rev_ver or manifest.documentVersion) and hasattr(self, "_document_version") and self._document_version is not None:
+                self._document_version.setText(rev_ver or manifest.documentVersion)
+                self._mark_version_edited(rev_ver or manifest.documentVersion)
+
+            if "core:title" in self._property_entries and manifest.documentName:
+                self._property_entries["core:title"].setText(manifest.documentName)
+
+            self._prop_sync_status.setText("已从项目资料带入编号、名称与修订记录")
+            self._prop_sync_status.setVisible(True)
+            self._refresh_summary()
+        except Exception as exc:
+            self._prop_sync_status.setText("从项目资料带入失败：" + str(exc))
+            self._prop_sync_status.setVisible(True)
+
     def _section_label(self, text: str) -> QLabel:
         label = QLabel(text, self)
         label.setObjectName("sectionTitle")
@@ -584,7 +807,8 @@ class ExportSettingsDialog(QDialog):
             document_name=self._document_name.text().strip() if self._has_document_fields and self._document_name.text().strip() != self._initial_document_name else None,
             document_version=self._document_version.text().strip() if self._has_document_fields and self._version_edited else None,
             document_properties={key: entry.text() for key, entry in self._property_entries.items()
-                                 if self._property_info[key].get("editable", True) and entry.text() != str(self._property_info[key].get("value") or "")},
+                                 if (key not in self._property_info or self._property_info[key].get("editable", True))
+                                 and entry.text() != str(self._property_info.get(key, {}).get("value") or "")},
             layout_mode=str(self._layout_combo.currentData() or MODE_TEMPLATE),
             image_width=str(self._image_combo.currentData() or "auto-width"),
             table_width=str(self._table_combo.currentData() or TABLE_KEEP),
@@ -729,9 +953,12 @@ class ExportSettingsDialog(QDialog):
                 return
 
             for key, entry in self._property_entries.items():
-                if self._property_info[key].get("editable", True) and entry.text() != str(self._property_info[key].get("value") or ""):
+                is_editable = self._property_info[key].get("editable", True) if key in self._property_info else True
+                orig_val = str(self._property_info.get(key, {}).get("value") or "")
+                if is_editable and entry.text() != orig_val:
                     try:
-                        validate_property_value(self._property_info[key], entry.text())
+                        info = self._property_info.get(key, {"label": key.removeprefix("custom:"), "type": "lpwstr", "editable": True})
+                        validate_property_value(info, entry.text())
                     except (ValueError, Exception) as exc:
                         self._set_field_error(entry, "文档属性需要完善：" + str(exc))
                         return
@@ -779,12 +1006,30 @@ class ExportSettingsDialog(QDialog):
                 self._document_version.setText(request.document_version)
                 self._version_edited = True
             for key, value in (request.document_properties or {}).items():
-                if key in self._property_entries and self._property_info[key].get("editable", True):
+                if key.startswith("custom:") and key not in self._property_entries:
+                    prop_name = key.removeprefix("custom:")
+                    self._custom_keys_added.add(key)
+                    self._property_info[key] = {
+                        "label": prop_name,
+                        "value": str(value),
+                        "type": "lpwstr",
+                        "editable": True,
+                        "category": "custom",
+                    }
+            if any(k in self._custom_keys_added for k in (request.document_properties or {})):
+                self._rebuild_property_groups()
+
+            for key, value in (request.document_properties or {}).items():
+                if key in self._property_entries and (key not in self._property_info or self._property_info[key].get("editable", True)):
                     self._property_entries[key].setText(value)
             if hasattr(self, "_other_properties_toggle") and self._other_properties_toggle is not None:
                 if any(k in (request.document_properties or {}) for k in getattr(self, "_other_keys", [])):
                     self._other_properties_toggle.setChecked(True)
-            missing = [key for key in (request.document_properties or {}) if key not in self._property_entries or not self._property_info[key].get("editable", True)]
+            missing = [
+                key for key in (request.document_properties or {})
+                if key not in self._property_entries
+                or (key in self._property_info and not self._property_info[key].get("editable", True))
+            ]
             if missing:
                 self._recovery_notice.setText("原轮部分文档属性在当前模板中不可编辑：" + "、".join(missing))
                 self._recovery_notice.setVisible(True)

@@ -107,6 +107,8 @@ def collect_export_settings_context(
                     doc_no = reserved_props.get("文档编号") or reserved_props.get("文件编号") or ""
                 if not doc_name:
                     doc_name = reserved_props.get("文件名称") or reserved_props.get("文档名称") or ""
+                if not doc_ver:
+                    doc_ver = reserved_props.get("版本") or reserved_props.get("版本号") or ""
             except Exception as exc:  # noqa: BLE001
                 property_notice = "读取模板文档属性提示：{0}".format(exc)
 
