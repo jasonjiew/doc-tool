@@ -1485,7 +1485,10 @@ def word_semantic_preservation_errors(
     if not defined_names.issubset(output_paragraph_names):
         errors["styles"].append("Word 刷新后配置的 Heading/正文段落样式缺失")
     required_levels = set(config["headingStyles"])
-    if not required_levels.issubset(set(output.heading_styles.values())):
+    if config.get("customTemplate"):
+        template_defined_levels = {lvl for lvl in template.heading_styles.values() if lvl}
+        required_levels = required_levels & template_defined_levels if template_defined_levels else set()
+    if required_levels and not required_levels.issubset(set(output.heading_styles.values())):
         errors["styles"].append("Word 刷新后缺少配置的 Heading 样式")
     a_ns = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
     template_theme_root = template.xml_roots.get("word/theme/theme1.xml")
@@ -1703,17 +1706,26 @@ def validate(
         else template_preservation_errors(template, output, config)
     )
     company_profile = doc_type in ("requirement", "design")
+    custom_template = bool(config.get("customTemplate"))
+    tpl_cover_text, tpl_cover_fields = cover_values(template)
+    template_has_cover = bool(tpl_cover_text or tpl_cover_fields)
+    tpl_toc_instr = " ".join(node.text or "" for node in template.document.iter(qn("instrText")))
+    tpl_fld_simple = " ".join(node.get(qn("instr")) or "" for node in template.document.iter(qn("fldSimple")))
+    template_has_toc = "TOC" in (tpl_toc_instr + " " + tpl_fld_simple).upper()
+    enforce_cover = company_profile and (not custom_template or template_has_cover)
+    enforce_toc = company_profile and (not custom_template or template_has_toc)
     cover_text, cover_fields = cover_values(output)
     from doc_tool.domain.paths import normalize_document_version
     cover_ver = normalize_document_version(cover_text.get("版本号", ""))
     cfg_ver = normalize_document_version(str(config.get("documentVersion", "")))
-    cover_ok = not company_profile or (
+    cover_ok = not enforce_cover or (
         cover_text.get("文件编号", "").strip() == str(config.get("documentNo", "")).strip()
         and cover_ver == cfg_ver
         and "NUMPAGES" in cover_fields.get("页数", "").upper()
     )
     toc_instruction = " ".join(node.text or "" for node in output.document.iter(qn("instrText")))
-    has_toc = "TOC" in toc_instruction.upper()
+    output_fld_simple = " ".join(node.get(qn("instr")) or "" for node in output.document.iter(qn("fldSimple")))
+    has_toc = "TOC" in (toc_instruction + " " + output_fld_simple).upper()
 
     report.row_check(name="DOCX ZIP 与全部 XML 可解析", ok=True)
     report.row_check(
@@ -1786,11 +1798,12 @@ def validate(
     report.row_check(name="Header {0}保持模板体系".format(phase), ok=not preservation["headers"], detail="；".join(preservation["headers"]), warn_only=bool(require_refreshed))
     report.row_check(name="Footer {0}保持模板体系".format(phase), ok=not preservation["footers"], detail="；".join(preservation["footers"]), warn_only=bool(require_refreshed))
     report.row_check(name="settings.xml {0}保持模板体系".format(phase), ok=not preservation["settings"], detail="；".join(preservation["settings"]), warn_only=bool(require_refreshed))
-    if company_profile:
+    if enforce_cover:
         report.row_check(name="封面编号、版本与 NUMPAGES 字段正确", ok=cover_ok, detail=str(cover_text), warn_only=bool(require_refreshed))
+    if enforce_toc:
         report.row_check(name="TOC 域存在", ok=has_toc)
 
-    if require_refreshed and company_profile:
+    if require_refreshed and enforce_toc:
         toc_cached = output.toc_cached_paragraphs()
         # 刷新前校验已证明构建产物的目录缓存正确；刷新后只需证明
         # **正文标题对应的条目一条不少**。模板自带的目录条目（公司模板常见）
@@ -1800,8 +1813,6 @@ def validate(
         expected_keys = [_toc_label_key(text, strip_page=False) for text in toc_expected]
         missing_labels = [key for key in expected_keys if key not in cached_labels]
         toc_ok = not missing_labels
-        page_cached = cover_text.get("页数", "")
-        page_ok = page_cached.isdigit() and int(page_cached) > 0
         report.row_check(
             name="TOC 刷新后包含全部 H1~H3 标题",
             ok=toc_ok,
@@ -1810,6 +1821,9 @@ def validate(
             ),
             warn_only=True,
         )
+    if require_refreshed and enforce_cover:
+        page_cached = cover_text.get("页数", "")
+        page_ok = page_cached.isdigit() and int(page_cached) > 0
         report.row_check(name="封面总页数字段已刷新", ok=page_ok, detail="cached={0}".format(page_cached), warn_only=True)
 
     if baseline:

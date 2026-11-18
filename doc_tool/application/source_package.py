@@ -165,10 +165,11 @@ def build_source_package(
         outcome.warnings.append("范围外 {0} 章未纳入源码包".format(len(omitted)))
 
     members = list(selected)
-    for rel in selected:
-        index = (Path(rel).parent / "_index.md").as_posix()
-        if index not in members and (content_root / index).is_file():
-            members.append(index)
+    if scope is None or scope.kind != "chapters":
+        for rel in selected:
+            index = (Path(rel).parent / "_index.md").as_posix()
+            if index not in members and (content_root / index).is_file():
+                members.append(index)
     texts: List[str] = []
     for rel in members:
         try:

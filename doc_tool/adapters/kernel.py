@@ -178,10 +178,16 @@ def _paragraph_style_ids(styles_xml: bytes) -> set:
     }
 
 
+def _has_custom_export_template(paths: ProjectPaths) -> bool:
+    return (paths.root / ".export-template-selection.json").is_file()
+
+
 def _source_style_usage(
     paths: ProjectPaths, manifest: ProjectManifest
 ) -> Optional[Dict[str, int]]:
-    """源 DOCX 的 ``pStyle`` 使用计数；不可读时返回 ``None``（退化为样式形态择优）。"""
+    """源 DOCX 的 ``pStyle`` 使用计数；不可读或使用非项目默认模板时返回 ``None``。"""
+    if _has_custom_export_template(paths):
+        return None
     from doc_tool.domain.ooxml import (
         OOXMLSecurityError,
         heading_style_usage,
@@ -281,9 +287,12 @@ def config_from_project(
         config["chapterOrder"] = effective_order
     if effective_policy.chapter_scope:
         config["chapterScope"] = list(effective_policy.chapter_scope)
-    # 源 DOCX 存在时作为基线，供 validate --baseline 使用。
+    custom_template = _has_custom_export_template(paths)
+    if custom_template:
+        config["customTemplate"] = True
+    # 源 DOCX 存在且未切换外部/生成模板时作为基线，供 validate --baseline 使用。
     source_docx = paths.resolve(manifest.relative_source_docx())
-    if source_docx.exists():
+    if not custom_template and source_docx.exists():
         config["paths"]["baseline"] = str(source_docx)
     return config
 

@@ -30,7 +30,9 @@ from doc_tool.application.intake_contract import (
     SCOPE_CHAPTERS,
     SCOPE_CURRENT_CHAPTER,
     SCOPE_PROJECT,
+    TEMPLATE_KIND_PROJECT,
     ExportScope,
+    TemplateSelection,
     new_capture_id,
     sha256_text,
     utc_now_iso,
@@ -44,8 +46,8 @@ from doc_tool.domain.version import PROJECT_SCHEMA_VERSION
 #: 不单独作为可勾选章节，但会随所属章节一起进入快照。
 _IGNORED_FILES = {"_revision_record.md", "_meta.yml", "_index.md"}
 
-#: Markdown 资源引用：``![alt](path)`` / ``[text](path)``。
-_RESOURCE_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)")
+#: Markdown 资源引用：``![alt](path)`` / ``[text](path)``（区分图片前缀以便跳过跨章 .md 链接）。
+_RESOURCE_RE = re.compile(r"(!?)\[[^\]]*\]\(([^)\r\n]+)\)")
 
 #: 解析/渲染版本：进入缓存 key，解析规则变化时旧缓存自然失效。
 SNAPSHOT_PARSE_VERSION = "core-e-2"
@@ -107,6 +109,11 @@ class EffectiveSnapshot:
     #: 变体内容是否真的应用到了快照（未知变体时为 False，按项目当前内容继续）。
     variantApplied: bool = False
     variantWarnings: List[str] = field(default_factory=list)
+    #: 本轮实际采用的导出模板来源及生效样式（向后兼容旧快照默认项目模板）。
+    templateSelection: TemplateSelection = field(default_factory=TemplateSelection)
+    headingStyles: Dict[int, str] = field(default_factory=dict)
+    bodyStyle: str = ""
+    styleAdjustments: List[str] = field(default_factory=list)
 
     # --- 展示 ---
 
@@ -147,8 +154,8 @@ class EffectiveSnapshot:
         data = asdict(self)
         data["scope"] = self.scope.to_dict()
         data["chapters"] = [item.to_dict() for item in self.chapters]
-        data["unsavedChapters"] = list(self.unsavedChapters)
-        data["captureIndex"] = dict(self.captureIndex)
+        data["templateSelection"] = self.templateSelection.to_dict()
+        data["headingStyles"] = {str(k): v for k, v in sorted((self.headingStyles or {}).items())}
         return data
 
     @classmethod
@@ -160,28 +167,121 @@ class EffectiveSnapshot:
             if isinstance(item, dict)
         ]
         scope = ExportScope.from_dict(data.pop("scope", None))
+        tpl_raw = data.pop("templateSelection", None)
+        if tpl_raw is None:
+            tpl_raw = data.pop("template_selection", None)
+        template_sel = TemplateSelection.from_dict(tpl_raw if isinstance(tpl_raw, dict) else None)
+        raw_headings = data.pop("headingStyles", None)
+        heading_styles: Dict[int, str] = {}
+        if isinstance(raw_headings, dict):
+            for k, v in raw_headings.items():
+                try:
+                    lvl = int(k)
+                except (TypeError, ValueError):
+                    continue
+                if str(v or "").strip():
+                    heading_styles[lvl] = str(v).strip()
         known = set(cls.__dataclass_fields__)
-        payload = {k: v for k, v in data.items() if k in known and k != "scope"}
-        snapshot = cls(scope=scope, chapters=chapters, **payload)
+        payload = {k: v for k, v in data.items() if k in known and k not in ("scope", "templateSelection", "headingStyles")}
+        snapshot = cls(
+            scope=scope,
+            chapters=chapters,
+            templateSelection=template_sel,
+            headingStyles=heading_styles,
+            **payload,
+        )
         return snapshot
 
 
 # --- 章节与资源发现 ---
 
 
-def discover_chapters(content_root: Path) -> List[Tuple[str, Path]]:
-    """按项目既有顺序列出章节文件（相对 contentRoot 的 POSIX 路径）。"""
+def _export_chapter_sort_key(rel_path: str):
+    """导出选择专用自然序：保证同目录下的 ``_index.md`` 排在所有子节之前。"""
+    from doc_tool.domain.content_index import path_natural_sort_key
+
+    parts = [p for p in (rel_path or "").replace("\\", "/").split("/") if p]
+    if not parts:
+        return ()
+    key_parts = []
+    for comp in parts[:-1]:
+        key_parts.append((1, path_natural_sort_key(comp)[0]))
+    last = parts[-1]
+    if last.lower() == "_index.md":
+        key_parts.append((0, ()))
+    else:
+        key_parts.append((1, path_natural_sort_key(last)[0]))
+    return tuple(key_parts)
+
+
+def discover_chapters(
+    content_root: Path,
+    *,
+    include_indexes: bool = False,
+) -> List[Tuple[str, Path]]:
+    """按项目既有顺序列出章节文件（相对 contentRoot 的 POSIX 路径）。
+
+    默认忽略 ``_index.md``（兼容既有调用方）；设置 ``include_indexes=True`` 时
+    纳入父章节 ``_index.md`` 并保证其排在同目录子节之前。
+    """
     from doc_tool.application.content.index import ContentIndexService
 
     service = ContentIndexService(Path(content_root))
     found: List[Tuple[str, Path]] = []
+    ignored = {"_revision_record.md", "_meta.yml"} if include_indexes else _IGNORED_FILES
     for rel_path, path in service.discover_files():
-        if Path(rel_path).name in _IGNORED_FILES:
+        if Path(rel_path).name in ignored:
             continue
         if Path(rel_path).suffix.lower() != ".md":
             continue
         found.append((rel_path, Path(path)))
+    if include_indexes:
+        found.sort(key=lambda item: _export_chapter_sort_key(item[0]))
     return found
+
+
+def _declared_chapter_rank(rel_path: str, declared: Sequence[str]) -> Optional[int]:
+    if not declared:
+        return None
+    norm_rel = str(rel_path or "").replace("\\", "/").strip("/")
+    no_ext = norm_rel[:-3] if norm_rel.lower().endswith(".md") else norm_rel
+    first_seg = no_ext.split("/", 1)[0]
+    for idx, raw in enumerate(declared):
+        decl = str(raw or "").replace("\\", "/").strip().strip("/")
+        if not decl:
+            continue
+        decl_no_ext = decl[:-3] if decl.lower().endswith(".md") else decl
+        if norm_rel == decl or no_ext == decl_no_ext:
+            return idx
+        if no_ext.startswith(decl_no_ext + "/"):
+            return idx
+        if "/" not in decl and first_seg == decl_no_ext:
+            return idx
+    return None
+
+
+def discover_export_chapters(
+    content_root: Path,
+    *,
+    manifest: Optional[ProjectManifest] = None,
+) -> List[Tuple[str, Path]]:
+    """列出可勾选导出的章节（含独立父章节 ``_index.md``），并尊重清单章节顺序。"""
+    items = discover_chapters(content_root, include_indexes=True)
+    declared = list(getattr(manifest, "chapters", None) or [])
+    if not declared:
+        return items
+    max_rank = len(declared)
+    items.sort(
+        key=lambda item: (
+            (
+                _declared_chapter_rank(item[0], declared)
+                if _declared_chapter_rank(item[0], declared) is not None
+                else max_rank
+            ),
+            _export_chapter_sort_key(item[0]),
+        )
+    )
+    return items
 
 
 def count_unsaved(content_root: Path, buffer_texts: Dict[str, str]) -> List[str]:
@@ -205,14 +305,25 @@ def count_unsaved(content_root: Path, buffer_texts: Dict[str, str]) -> List[str]
 
 
 def collect_resource_paths(texts: Iterable[str]) -> List[str]:
-    """从 Markdown 正文收集相对资源路径（去重、保序、忽略外链）。"""
+    """从 Markdown 正文收集相对资源路径（去重、保序、忽略外链与纯跨章 .md 链接）。"""
     found: List[str] = []
     for text in texts or ():
         for match in _RESOURCE_RE.finditer(text or ""):
-            target = (match.group(1) or "").strip()
-            if not target or target.startswith(("http://", "https://", "data:", "#", "mailto:")):
+            is_image = bool(match.group(1))
+            raw_inside = (match.group(2) or "").strip()
+            if not raw_inside or raw_inside.startswith(("http://", "https://", "data:", "#", "mailto:")):
                 continue
-            target = target.split(" =", 1)[0].strip()
+            # 剥离可选标题及尺寸标记，兼容含空格的跨章 .md 引用识别
+            cleaned = raw_inside.split(" =", 1)[0].strip().strip("<>")
+            if ' "' in cleaned:
+                cleaned = cleaned.split(' "', 1)[0].strip()
+            elif " '" in cleaned:
+                cleaned = cleaned.split(" '", 1)[0].strip()
+            if not is_image and cleaned.split("#", 1)[0].strip().lower().endswith(".md"):
+                continue
+            target = raw_inside.split()[0].strip().split(" =", 1)[0].strip()
+            if target.startswith(("http://", "https://", "data:", "#", "mailto:")):
+                continue
             if target and target not in found:
                 found.append(target)
         from doc_tool.domain.blocks import KIND_COMPLEX_TABLE, parse_blocks
@@ -312,6 +423,126 @@ def _variant_texts(project_root, variant_id: str, snapshot, manifest) -> Dict[st
         return {}
 
 
+def _resolve_template_for_snapshot(
+    paths: ProjectPaths,
+    manifest: ProjectManifest,
+    template_selection: Optional[TemplateSelection],
+) -> Tuple[TemplateSelection, Dict[int, str], str, List[str]]:
+    """校验并冻结本轮使用的模板及其有效标题/正文样式。"""
+    sel = template_selection or TemplateSelection(kind=TEMPLATE_KIND_PROJECT)
+    project_tpl = paths.resolve(manifest.relative_template_docx())
+    if sel.is_project_default:
+        tpl_sha = _file_hash(project_tpl) if project_tpl.is_file() else ""
+        frozen = TemplateSelection(
+            kind=TEMPLATE_KIND_PROJECT,
+            template_path=str(project_tpl) if project_tpl.is_file() else "",
+            template_sha256=tpl_sha,
+            template_name=project_tpl.name if project_tpl.is_file() else "",
+            heading_styles=dict(manifest.headingStyles or {}),
+            body_style=manifest.bodyStyle or "",
+        )
+        return frozen, dict(manifest.headingStyles or {}), manifest.bodyStyle or "", []
+
+    chosen = Path(sel.template_path) if sel.template_path else Path()
+    if not sel.template_path or not chosen.is_file():
+        raise ValueError(
+            "所选导出模板不存在或已移动：{0}".format(sel.template_path or sel.template_name or "未指定")
+        )
+    actual_sha = _file_hash(chosen)
+    if sel.template_sha256 and actual_sha != sel.template_sha256:
+        raise ValueError(
+            "所选导出模板在确认后已被修改，请重新确认模板：{0}".format(chosen.name)
+        )
+
+    from doc_tool.application.export_template import analyze_template_style_compatibility
+
+    compat = analyze_template_style_compatibility(
+        chosen,
+        project_template_docx=project_tpl if project_tpl.is_file() else None,
+        project_heading_styles=dict(manifest.headingStyles or {}),
+        project_body_style=manifest.bodyStyle or "",
+    )
+    resolved_headings = dict(compat["headingStyles"])
+    resolved_body = str(compat["bodyStyle"] or "")
+    adjustments = list(compat["warnings"])
+    frozen = TemplateSelection(
+        kind=sel.kind,
+        template_path=str(chosen.resolve()),
+        template_sha256=actual_sha,
+        template_name=sel.template_name or chosen.name,
+        source_docx=sel.source_docx,
+        source_sha256=sel.source_sha256,
+        cut_start_index=sel.cut_start_index,
+        start_reason=sel.start_reason,
+        heading_styles=resolved_headings,
+        body_style=resolved_body,
+        saved_as_path=sel.saved_as_path,
+    )
+    return frozen, resolved_headings, resolved_body, adjustments
+
+
+_MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)\r\n]+)\)")
+
+
+def _warn_out_of_scope_references(
+    snapshot: EffectiveSnapshot,
+    content_root: Path,
+    captured_texts: Dict[str, str],
+) -> None:
+    """扫描部分导出正文中指向未选中章节的 Markdown 引用并登记明确告警。"""
+    if not snapshot.omittedChapters:
+        return
+    omitted_set = {rel.replace("\\", "/") for rel in snapshot.omittedChapters}
+    included_set = {ch.rel_path for ch in snapshot.chapters} | set(snapshot.indexDiskHashes.keys())
+    seen_pairs: set = set()
+    hits: List[str] = []
+    content_resolved = content_root.resolve()
+    for rel_path, text in captured_texts.items():
+        if rel_path == "_revision_record.md":
+            continue
+        in_fence = False
+        base_dir = content_root / Path(rel_path).parent
+        for line in (text or "").splitlines():
+            stripped = line.lstrip()
+            if stripped.startswith(("```", "~~~")):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            for m in _MD_LINK_RE.finditer(line):
+                raw_target = (m.group(1) or "").strip().strip("<>")
+                # 剥离可选 Markdown 链接标题 ("title" / 'title') 后保留含空格章节路径
+                if ' "' in raw_target:
+                    raw_target = raw_target.split(' "', 1)[0].strip()
+                elif " '" in raw_target:
+                    raw_target = raw_target.split(" '", 1)[0].strip()
+                target_no_anchor = raw_target.split("#", 1)[0].strip()
+                if not target_no_anchor or target_no_anchor.startswith(
+                    ("http://", "https://", "mailto:", "data:", "images/", "tables/", "reuse/")
+                ):
+                    continue
+                if not target_no_anchor.lower().endswith(".md"):
+                    continue
+                from urllib.parse import unquote
+
+                try:
+                    resolved = (base_dir / unquote(target_no_anchor)).resolve()
+                    target_rel = resolved.relative_to(content_resolved).as_posix()
+                except Exception:
+                    continue
+                if target_rel in omitted_set and target_rel not in included_set:
+                    pair = (rel_path, target_rel)
+                    if pair not in seen_pairs:
+                        seen_pairs.add(pair)
+                        hits.append("{0} -> {1}".format(rel_path, target_rel))
+    if hits:
+        snapshot.warnings.append(
+            "所选章节存在指向未导出章节的跨章引用（{0} 处：{1}），对应目标本次未纳入文档。".format(
+                len(hits), "；".join(hits[:4])
+            )
+        )
+
+
 def capture_snapshot(
     project_root,
     *,
@@ -326,6 +557,7 @@ def capture_snapshot(
     cache_root=None,
     variant_id: str = "",
     expected_hashes: Optional[Dict[str, str]] = None,
+    template_selection: Optional[TemplateSelection] = None,
 ) -> EffectiveSnapshot:
     """捕获一次不可变的有效内容快照，并物化到私有工作目录。
 
@@ -358,7 +590,10 @@ def capture_snapshot(
     if variant_id:
         variant_texts = _variant_texts(project_root, variant_id, snapshot, manifest)
 
-    chapters = discover_chapters(content_root)
+    if effective_scope.kind == SCOPE_CHAPTERS:
+        chapters = discover_export_chapters(content_root, manifest=manifest)
+    else:
+        chapters = discover_chapters(content_root)
     selected, omitted = _select_chapters(chapters, effective_scope)
     snapshot.omittedChapters = omitted
 
@@ -442,7 +677,12 @@ def capture_snapshot(
         texts.append(text)
 
     # _index.md 是实际出稿正文：在捕获阶段固定其文本及资源，不在物化时再读源。
-    if snapshot.scope.kind == SCOPE_PROJECT and not snapshot.variantApplied:
+    # SCOPE_CHAPTERS 已将 _index.md 作为独立可选条目纳入 discover_export_chapters；
+    # 仅在整份导出或「当前章」范围内自动带上父目录 _index.md。
+    already_captured_rels = {ch.rel_path for ch in snapshot.chapters}
+    if snapshot.scope.kind == SCOPE_CHAPTERS:
+        index_paths = set()
+    elif snapshot.scope.kind == SCOPE_PROJECT and not snapshot.variantApplied:
         index_paths = set(content_root.rglob("_index.md"))
     else:
         index_paths = set()
@@ -451,6 +691,9 @@ def capture_snapshot(
                 path = content_root / parent / "_index.md"
                 if path.is_file():
                     index_paths.add(path)
+    index_paths = {
+        p for p in index_paths if p.relative_to(content_root).as_posix() not in already_captured_rels
+    }
     for path in sorted(index_paths):
         if cancel_token is not None:
             cancel_token.check_cancel()
@@ -483,7 +726,16 @@ def capture_snapshot(
     )
     for missing in snapshot.missingResources:
         snapshot.warnings.append("资源缺失：{0}（正文保留占位）".format(missing))
-    snapshot.templateHash = _file_hash(paths.resolve(manifest.relative_template_docx()))
+    _warn_out_of_scope_references(snapshot, content_root, captured_texts)
+    frozen_tpl, eff_headings, eff_body, style_adj = _resolve_template_for_snapshot(
+        paths, manifest, template_selection
+    )
+    snapshot.templateSelection = frozen_tpl
+    snapshot.headingStyles = eff_headings
+    snapshot.bodyStyle = eff_body
+    snapshot.styleAdjustments = style_adj
+    snapshot.warnings.extend(style_adj)
+    snapshot.templateHash = frozen_tpl.template_sha256
     snapshot.configHash = _config_hash(manifest, snapshot)
     effective_work_root = work_root
     if effective_work_root is None and not manifest.is_writable():
@@ -544,10 +796,14 @@ def _file_hash(path: Path) -> str:
 
 
 def _config_hash(manifest: ProjectManifest, snapshot: EffectiveSnapshot) -> str:
-    """配置哈希：映射 + 范围 + 解析版本（缓存 key 的一部分）。"""
+    """配置哈希：模板与生效样式 + 映射 + 范围 + 解析版本（缓存 key 的一部分）。"""
+    active_headings = snapshot.headingStyles or manifest.headingStyles or {}
+    active_body = snapshot.bodyStyle or manifest.bodyStyle or ""
     payload = {
-        "headingStyles": {str(k): str(v) for k, v in (manifest.headingStyles or {}).items()},
-        "bodyStyle": manifest.bodyStyle,
+        "headingStyles": {str(k): str(v) for k, v in active_headings.items()},
+        "bodyStyle": active_body,
+        "templateKind": snapshot.templateSelection.kind,
+        "templateHash": snapshot.templateHash,
         "variables": dict(manifest.variables or {}),
         "chapters": list(manifest.chapters or []),
         "scope": snapshot.scope.to_dict(),
@@ -562,9 +818,10 @@ def _config_hash(manifest: ProjectManifest, snapshot: EffectiveSnapshot) -> str:
 
 
 def snapshot_cache_key(snapshot: EffectiveSnapshot) -> str:
-    """缓存 key：源 bytes/hash + 映射 + 范围 + 解析版本 + 渲染配置。"""
+    """缓存 key：源 bytes/hash + 模板与映射 + 范围 + 解析版本 + 渲染配置。"""
     payload = {
         "textHash": snapshot.textHash,
+        "templateKind": snapshot.templateSelection.kind,
         "templateHash": snapshot.templateHash,
         "configHash": snapshot.configHash,
         "assetHashes": dict(sorted(snapshot.assetHashes.items())),
@@ -643,16 +900,32 @@ def _materialize(
         except OSError:
             continue
 
-    template_docx = paths.resolve(manifest.relative_template_docx())
-    source_docx = paths.resolve(manifest.relative_source_docx())
-    if template_docx.is_file():
-        shutil.copy2(str(template_docx), str(root / "template" / "template.docx"))
-    try:
-        if source_docx.is_file():
-            (root / "original").mkdir(parents=True, exist_ok=True)
-            os.link(str(source_docx), str(root / "original" / "source.docx"))
-    except OSError:
-        pass
+    chosen_tpl = (
+        Path(snapshot.templateSelection.template_path)
+        if snapshot.templateSelection.template_path
+        else paths.resolve(manifest.relative_template_docx())
+    )
+    if chosen_tpl.is_file():
+        shutil.copy2(str(chosen_tpl), str(root / "template" / "template.docx"))
+    if snapshot.templateSelection.is_project_default:
+        source_docx = paths.resolve(manifest.relative_source_docx())
+        try:
+            if source_docx.is_file():
+                (root / "original").mkdir(parents=True, exist_ok=True)
+                os.link(str(source_docx), str(root / "original" / "source.docx"))
+        except OSError:
+            pass
+    else:
+        (root / ".export-template-selection.json").write_text(
+            json.dumps(snapshot.templateSelection.to_dict(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+            newline="\n",
+        )
+
+    merge_policy = dict(getattr(manifest, "mergePolicy", {}) or {})
+    if snapshot.scope.kind != SCOPE_PROJECT:
+        # 勾选部分章节或当前章时按原编号结构树构建与校验，避免因跳过前置章节报序号断层。
+        merge_policy["renumberMode"] = "preserve"
 
     # 快照清单：章节顺序固定为本次范围，源项目清单不被修改。
     snapshot_manifest = ProjectManifest(
@@ -670,8 +943,8 @@ def _materialize(
             "assetRoot": "assets",
             "tableRoot": "assets/tables",
         },
-        headingStyles=dict(manifest.headingStyles or {}),
-        bodyStyle=manifest.bodyStyle,
+        headingStyles=dict(snapshot.headingStyles or manifest.headingStyles or {}),
+        bodyStyle=snapshot.bodyStyle or manifest.bodyStyle,
         documentKind=manifest.documentKind,
         chapters=[item.rel_path for item in snapshot.chapters],
         variables=dict(manifest.variables or {}),
@@ -680,6 +953,7 @@ def _materialize(
         createdWithVersion=manifest.createdWithVersion,
         is_headless=manifest.is_headless,
         allow_missing_headings=manifest.allow_missing_headings,
+        mergePolicy=merge_policy,
     )
     snapshot_manifest.save(root)
     return str(root)
@@ -776,6 +1050,6 @@ def mark_source_updated(snapshot: EffectiveSnapshot) -> bool:
 
 __all__ = [
     "SNAPSHOT_PARSE_VERSION", "SnapshotChapter", "EffectiveSnapshot",
-    "discover_chapters", "count_unsaved", "collect_resource_paths",
+    "discover_chapters", "discover_export_chapters", "count_unsaved", "collect_resource_paths",
     "capture_snapshot", "snapshot_cache_key", "refresh_assets", "mark_source_updated",
 ]

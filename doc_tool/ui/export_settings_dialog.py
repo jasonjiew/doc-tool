@@ -13,10 +13,11 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -58,10 +59,25 @@ from doc_tool.application.intake_contract import (
     SCOPE_PROJECT,
     SOURCE_MODE_CURRENT_BUFFER,
     SOURCE_MODE_SAVED,
+    TEMPLATE_KIND_EXISTING,
+    TEMPLATE_KIND_GENERATED,
+    TEMPLATE_KIND_PROJECT,
     ExportRequest,
     ExportScope,
+    TemplateSelection,
     format_label,
+    sha256_file,
 )
+from doc_tool.application.export_template import (
+    analyze_template_style_compatibility,
+    cleanup_template_staging_dir,
+    create_template_staging_dir,
+    generate_derived_template,
+    inspect_word_template_source,
+    save_derived_template,
+    update_boundary_plan,
+)
+from doc_tool.ui.task_bridge import TaskRunner, TaskSpec
 
 #: 可导出的格式（与 CORE 契约一致）。
 FORMAT_CHOICES = (FORMAT_DOCX, FORMAT_PDF, FORMAT_HTML, FORMAT_SOURCE_ZIP)
@@ -100,6 +116,7 @@ def build_export_request(
     include_original: bool = False,
     strict: bool = False,
     refresh: bool = True,
+    template_selection: Optional[TemplateSelection] = None,
 ) -> ExportRequest:
     """纯适配：表单字段 → 既有 ``ExportRequest``（不做业务判断）。"""
     scope = ExportScope(
@@ -133,18 +150,20 @@ def build_export_request(
         include_original=bool(include_original),
         variant_id=str(variant_id or ""),
         refresh=bool(refresh),
+        template_selection=template_selection,
     )
 
 
 def describe_request(request: ExportRequest, *, total_chapters: int = 0) -> str:
-    """提交前的实时摘要：来源 · 范围 · 格式 · 版式 · 输出位置。"""
+    """提交前的实时摘要：模板 · 来源 · 范围 · 格式 · 版式 · 输出位置。"""
+    tpl = request.effective_template_selection().display_label()
     source = "当前内容" if request.source_mode == SOURCE_MODE_CURRENT_BUFFER else "已保存版本"
     scope = request.scope.describe(total_chapters)
     formats = " / ".join(format_label(fmt) for fmt in request.formats)
     layout = dict(_LAYOUT_LABELS).get(request.layout_profile, request.layout_profile)
     suffix = "（严格模式）" if request.strict else ""
-    return "{0} · {1} · {2} · {3} · {4}{5}".format(
-        source, scope, formats, layout, request.destination or "（默认目录）", suffix
+    return "{0} · {1} · {2} · {3} · {4} · {5}{6}".format(
+        tpl, source, scope, formats, layout, request.destination or "（默认目录）", suffix
     )
 
 
@@ -157,6 +176,7 @@ class ExportSettingsDialog(QDialog):
         project_root: str = "",
         destination: str = "",
         chapters: Optional[Sequence[str]] = None,
+        selectable_chapters: Optional[Sequence[str]] = None,
         current_chapter: str = "",
         unsaved_count: int = 0,
         variants: Optional[Sequence[str]] = None,
@@ -170,13 +190,20 @@ class ExportSettingsDialog(QDialog):
         property_notice: str = "",
         notice: str = "",
         conflicts: Optional[Sequence[Dict[str, Any]]] = None,
+        project_template_path: str = "",
+        project_template_name: str = "",
+        project_heading_styles: Optional[Dict[int, str]] = None,
+        project_body_style: str = "",
+        template_library_factory: Optional[Callable[..., Any]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("导出设置")
-        self.resize(720, 640)
+        self.resize(760, 720)
         self._project_root = str(project_root or "")
-        self._chapters = list(chapters or [])
+        self._chapters = list(
+            selectable_chapters if selectable_chapters is not None else (chapters or [])
+        )
         self._current_chapter = str(current_chapter or "")
         self._unsaved_count = int(unsaved_count or 0)
         self._conflicts = list(conflicts or [])
@@ -192,6 +219,30 @@ class ExportSettingsDialog(QDialog):
         self._current_document_version = str(document_version or "")
         self._saved_document_version = str(saved_document_version or document_version or "")
         self._version_edited = False
+
+        self._project_template_path = str(project_template_path or "")
+        self._project_template_name = str(project_template_name or "") or (
+            Path(self._project_template_path).name if self._project_template_path else ""
+        )
+        self._project_heading_styles = dict(project_heading_styles or {})
+        self._project_body_style = str(project_body_style or "")
+        self._template_library_factory = template_library_factory
+        self._staging_dir: Optional[Path] = None
+        self._template_runner: Optional[TaskRunner] = None
+        self._retired_template_runners: List[TaskRunner] = []
+        self._template_task_seq = 0
+        self._template_task_kind = ""
+        self._template_last_terminal = {"kind": "", "detail": ""}
+        self._dialog_closed = False
+        self._word_plan = None
+        self._generated_stale = False
+        self._active_template = self._default_project_template_selection()
+        self._last_valid_template = self._active_template
+        self._last_existing_template: Optional[TemplateSelection] = None
+        self._last_generated_template: Optional[TemplateSelection] = None
+        self._template_poll_timer = QTimer(self)
+        self._template_poll_timer.setInterval(25)
+        self._template_poll_timer.timeout.connect(self._poll_template_runner)
 
         outer_layout = QVBoxLayout(self)
         outer_layout.setContentsMargins(12, 12, 12, 12)
@@ -212,6 +263,92 @@ class ExportSettingsDialog(QDialog):
         # =====================================================================
         # 基础常用项（优先呈现，可直接开始）
         # =====================================================================
+
+        # --- 导出模板 ---
+        layout.addWidget(self._section_label("导出模板"))
+        tpl_row = QHBoxLayout()
+        self._template_mode_combo = QComboBox(self)
+        self._template_mode_combo.setObjectName("exportTemplateModeCombo")
+        self._template_mode_combo.addItem("使用项目模板", TEMPLATE_KIND_PROJECT)
+        self._template_mode_combo.addItem("选择已有模板", TEMPLATE_KIND_EXISTING)
+        self._template_mode_combo.addItem("从 Word 生成模板", TEMPLATE_KIND_GENERATED)
+        self._template_mode_combo.currentIndexChanged.connect(self._on_template_mode_changed)
+        tpl_row.addWidget(self._template_mode_combo, 1)
+
+        self._pick_existing_file_btn = QPushButton("选择模板文件…", self)
+        self._pick_existing_file_btn.setObjectName("exportPickExistingTemplateBtn")
+        self._pick_existing_file_btn.clicked.connect(self._on_pick_existing_file)
+        tpl_row.addWidget(self._pick_existing_file_btn)
+
+        self._pick_library_btn = QPushButton("从模板库选择…", self)
+        self._pick_library_btn.setObjectName("exportPickLibraryTemplateBtn")
+        self._pick_library_btn.clicked.connect(self._on_pick_from_library)
+        tpl_row.addWidget(self._pick_library_btn)
+
+        self._pick_source_word_btn = QPushButton("选择 Word 并预览起点…", self)
+        self._pick_source_word_btn.setObjectName("exportPickWordSourceBtn")
+        self._pick_source_word_btn.clicked.connect(self._on_pick_source_word)
+        tpl_row.addWidget(self._pick_source_word_btn)
+
+        self._save_generated_btn = QPushButton("另存为独立模板…", self)
+        self._save_generated_btn.setObjectName("exportSaveGeneratedTemplateBtn")
+        self._save_generated_btn.setEnabled(False)
+        self._save_generated_btn.clicked.connect(self._on_save_generated_template)
+        tpl_row.addWidget(self._save_generated_btn)
+        layout.addLayout(tpl_row)
+
+        self._template_current_label = QLabel("", self)
+        self._template_current_label.setObjectName("exportTemplateCurrentLabel")
+        self._template_current_label.setWordWrap(True)
+        layout.addWidget(self._template_current_label)
+
+        self._template_status_label = QLabel("", self)
+        self._template_status_label.setObjectName("exportTemplateStatusLabel")
+        self._template_status_label.setProperty("statusTone", "info")
+        self._template_status_label.setWordWrap(True)
+        self._template_status_label.setVisible(False)
+        layout.addWidget(self._template_status_label)
+
+        self._word_preview_panel = QGroupBox("从 Word 提取模板与正文清除边界", self)
+        self._word_preview_panel.setObjectName("exportWordPreviewPanel")
+        preview_layout = QVBoxLayout(self._word_preview_panel)
+        self._boundary_summary_label = QLabel(
+            "选择任意 .docx 文档后，将识别并预览待清除的旧正文起点，支持手动点击列表调整。",
+            self._word_preview_panel,
+        )
+        self._boundary_summary_label.setWordWrap(True)
+        self._boundary_summary_label.setObjectName("statusMuted")
+        preview_layout.addWidget(self._boundary_summary_label)
+
+        self._boundary_list = QListWidget(self._word_preview_panel)
+        self._boundary_list.setObjectName("exportWordBoundaryList")
+        self._boundary_list.setMinimumHeight(130)
+        self._boundary_list.setMaximumHeight(190)
+        self._boundary_list.currentRowChanged.connect(self._on_boundary_row_selected)
+        preview_layout.addWidget(self._boundary_list)
+
+        preview_actions = QHBoxLayout()
+        self._use_default_cut_btn = QPushButton("恢复默认起点", self._word_preview_panel)
+        self._use_default_cut_btn.setObjectName("exportUseDefaultBoundaryBtn")
+        self._use_default_cut_btn.setEnabled(False)
+        self._use_default_cut_btn.clicked.connect(self._on_restore_default_boundary)
+        preview_actions.addWidget(self._use_default_cut_btn)
+
+        self._generate_template_btn = QPushButton("生成并选用此模板", self._word_preview_panel)
+        self._generate_template_btn.setObjectName("exportGenerateTemplateBtn")
+        self._generate_template_btn.setEnabled(False)
+        self._generate_template_btn.clicked.connect(self._on_generate_template_clicked)
+        preview_actions.addWidget(self._generate_template_btn)
+
+        self._cancel_template_task_btn = QPushButton("取消操作", self._word_preview_panel)
+        self._cancel_template_task_btn.setObjectName("exportCancelTemplateTaskBtn")
+        self._cancel_template_task_btn.setVisible(False)
+        self._cancel_template_task_btn.clicked.connect(self._cancel_running_template_task)
+        preview_actions.addWidget(self._cancel_template_task_btn)
+        preview_actions.addStretch(1)
+        preview_layout.addLayout(preview_actions)
+        self._word_preview_panel.setVisible(False)
+        layout.addWidget(self._word_preview_panel)
 
         # --- 放在哪里 ---
         layout.addWidget(self._section_label("放在哪里"))
@@ -250,11 +387,42 @@ class ExportSettingsDialog(QDialog):
         scope_row.addWidget(self._scope_combo, 1)
         layout.addLayout(scope_row)
 
+        self._chapter_toolbar = QWidget(self)
+        self._chapter_toolbar.setObjectName("exportChapterToolbar")
+        chap_bar = QHBoxLayout(self._chapter_toolbar)
+        chap_bar.setContentsMargins(0, 0, 0, 0)
+        chap_bar.setSpacing(6)
+        self._chapter_search = QLineEdit(self._chapter_toolbar)
+        self._chapter_search.setObjectName("exportChapterSearch")
+        self._chapter_search.setClearButtonEnabled(True)
+        self._chapter_search.setPlaceholderText("按章节标题或路径搜索（跨筛选保留已勾选项）…")
+        self._chapter_search.textChanged.connect(self._filter_chapter_list)
+        chap_bar.addWidget(self._chapter_search, 1)
+
+        self._check_filtered_btn = QPushButton("勾选筛选结果", self._chapter_toolbar)
+        self._check_filtered_btn.setObjectName("exportCheckFilteredBtn")
+        self._check_filtered_btn.clicked.connect(lambda: self._check_filtered_chapters(True))
+        chap_bar.addWidget(self._check_filtered_btn)
+
+        self._uncheck_filtered_btn = QPushButton("取消筛选结果", self._chapter_toolbar)
+        self._uncheck_filtered_btn.setObjectName("exportUncheckFilteredBtn")
+        self._uncheck_filtered_btn.clicked.connect(lambda: self._check_filtered_chapters(False))
+        chap_bar.addWidget(self._uncheck_filtered_btn)
+        self._chapter_toolbar.setVisible(False)
+        layout.addWidget(self._chapter_toolbar)
+
         self._chapter_list = QListWidget(self)
         self._chapter_list.setObjectName("exportChapterList")
         self._chapter_list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
         for chapter in self._chapters:
-            item = QListWidgetItem(chapter, self._chapter_list)
+            display = (
+                "{0}（章前言 / _index.md）".format(
+                    Path(chapter).parent.as_posix() if Path(chapter).parent.as_posix() != "." else "根目录"
+                )
+                if Path(chapter).name.lower() == "_index.md"
+                else chapter
+            )
+            item = QListWidgetItem(display, self._chapter_list)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Unchecked)
             item.setData(Qt.ItemDataRole.UserRole, chapter)
@@ -490,6 +658,7 @@ class ExportSettingsDialog(QDialog):
         self._buttons.rejected.connect(self.reject)
 
         self._on_scope_changed(0)
+        self._sync_template_controls()
         self._refresh_summary()
 
     # --- 小工具 ---
@@ -658,27 +827,612 @@ class ExportSettingsDialog(QDialog):
                 self._property_entries[key].setFocus()
             self._refresh_summary()
 
-    def _on_sync_from_template(self) -> None:
-        if not self._project_root:
-            self._prop_sync_status.setText("未指定项目目录，无法重新扫描底模")
-            self._prop_sync_status.setVisible(True)
+    def _default_project_template_selection(self) -> TemplateSelection:
+        return TemplateSelection(
+            kind=TEMPLATE_KIND_PROJECT,
+            template_path=self._project_template_path,
+            template_name=self._project_template_name,
+            heading_styles=dict(self._project_heading_styles),
+            body_style=self._project_body_style,
+        )
+
+    def template_kind(self) -> str:
+        return str(self._template_mode_combo.currentData() or TEMPLATE_KIND_PROJECT)
+
+    def selected_template_selection(self) -> Optional[TemplateSelection]:
+        kind = self.template_kind()
+        if kind == TEMPLATE_KIND_PROJECT:
+            return None
+        if self._active_template is not None and self._active_template.kind == kind:
+            return self._active_template
+        return self._last_valid_template if not self._last_valid_template.is_project_default else None
+
+    def _active_template_file(self) -> Optional[Path]:
+        if self._active_template and self._active_template.template_path:
+            p = Path(self._active_template.template_path)
+            if p.is_file():
+                return p
+        if self._project_template_path:
+            p = Path(self._project_template_path)
+            if p.is_file():
+                return p
+        if self._project_root:
+            from doc_tool.domain.paths import ProjectPaths
+
+            p = ProjectPaths(Path(self._project_root)).template_docx
+            if p.is_file():
+                return p
+        return None
+
+    def take_staging_dir(self) -> Optional[Path]:
+        staging = self._staging_dir
+        self._staging_dir = None
+        return staging
+
+    def _ensure_staging_dir(self) -> Path:
+        if self._staging_dir is None or not self._staging_dir.exists():
+            self._staging_dir = create_template_staging_dir()
+        return self._staging_dir
+
+    def _set_template_status(self, message: str, *, is_error: bool = False) -> None:
+        text = str(message or "").strip()
+        self._template_status_label.setText(text)
+        self._template_status_label.setProperty("statusTone", "failure" if is_error else "info")
+        self._template_status_label.style().unpolish(self._template_status_label)
+        self._template_status_label.style().polish(self._template_status_label)
+        self._template_status_label.setVisible(bool(text))
+
+    def _sync_template_controls(self) -> None:
+        kind = self.template_kind()
+        self._pick_existing_file_btn.setVisible(kind == TEMPLATE_KIND_EXISTING)
+        self._pick_library_btn.setVisible(kind == TEMPLATE_KIND_EXISTING)
+        self._pick_source_word_btn.setVisible(kind == TEMPLATE_KIND_GENERATED)
+        self._word_preview_panel.setVisible(kind == TEMPLATE_KIND_GENERATED)
+        has_generated = (
+            self._active_template is not None
+            and self._active_template.kind == TEMPLATE_KIND_GENERATED
+            and bool(self._active_template.template_path)
+            and Path(self._active_template.template_path).is_file()
+        )
+        self._save_generated_btn.setVisible(kind == TEMPLATE_KIND_GENERATED or has_generated)
+        self._save_generated_btn.setEnabled(has_generated)
+        running = self._template_runner is not None and self._template_runner.is_running
+        self._cancel_template_task_btn.setVisible(running)
+        self._pick_source_word_btn.setEnabled(not running)
+        self._generate_template_btn.setEnabled(
+            (not running) and (self._word_plan is not None)
+        )
+        self._use_default_cut_btn.setEnabled(
+            (not running)
+            and (self._word_plan is not None)
+            and (self._word_plan.cut_start_index != self._word_plan.default_cut_index)
+        )
+        active = self._active_template or self._default_project_template_selection()
+        saved_note = (
+            "（已另存：{0}）".format(Path(active.saved_as_path).name)
+            if active.saved_as_path
+            else ""
+        )
+        stale_note = "（已修改起点，请重新生成模板）" if self._generated_stale and kind == TEMPLATE_KIND_GENERATED else ""
+        self._template_current_label.setText(
+            "当前生效模板：{0}{1}{2}".format(active.display_label(), saved_note, stale_note)
+        )
+
+    def _on_template_mode_changed(self, _idx: int) -> None:
+        self._cancel_running_template_task()
+        kind = self.template_kind()
+        if kind == TEMPLATE_KIND_PROJECT:
+            self._active_template = self._default_project_template_selection()
+            self._last_valid_template = self._active_template
+            self._set_template_status("")
+            self._sync_properties_for_active_template(quiet=True)
+        elif kind == TEMPLATE_KIND_EXISTING:
+            if (
+                self._last_existing_template is not None
+                and self._last_existing_template.template_path
+                and Path(self._last_existing_template.template_path).is_file()
+            ):
+                self._active_template = self._last_existing_template
+                self._last_valid_template = self._active_template
+                self._sync_properties_for_active_template(quiet=True)
+            else:
+                self._set_template_status("请选择本地 .docx 文件，或从本地模板库选用一个模板。")
+        elif kind == TEMPLATE_KIND_GENERATED:
+            if (
+                self._last_generated_template is not None
+                and self._last_generated_template.template_path
+                and Path(self._last_generated_template.template_path).is_file()
+                and not self._generated_stale
+            ):
+                self._active_template = self._last_generated_template
+                self._last_valid_template = self._active_template
+                self._sync_properties_for_active_template(quiet=True)
+            elif self._word_plan is None:
+                self._set_template_status("请选择包含目标版式的源 .docx 文档并确认正文起点。")
+        self._sync_template_controls()
+        self._refresh_summary()
+
+    def _sync_properties_for_active_template(self, *, quiet: bool = False) -> None:
+        tpl_path = self._active_template_file()
+        if not self._has_document_fields or tpl_path is None or not tpl_path.is_file():
             return
-        from doc_tool.domain.paths import ProjectPaths
         from doc_tool.application.export.document_properties import inspect_document_properties
-        paths = ProjectPaths(Path(self._project_root))
-        if not paths.template_docx.is_file():
-            self._prop_sync_status.setText("底模文件不存在：" + str(paths.template_docx))
+
+        try:
+            new_info = inspect_document_properties(tpl_path)
+            for k in list(self._custom_keys_added):
+                if k not in new_info:
+                    val = self._property_entries[k].text() if k in self._property_entries else ""
+                    new_info[k] = {
+                        "label": k.removeprefix("custom:"),
+                        "value": val,
+                        "type": "lpwstr",
+                        "editable": True,
+                        "category": "custom",
+                    }
+            self._property_info = new_info
+            self._rebuild_property_groups()
+            if not quiet and hasattr(self, "_prop_sync_status"):
+                self._prop_sync_status.setText(
+                    "已从当前所选模板重新扫描：检测到 {0} 个属性与域代码".format(len(self._property_info))
+                )
+                self._prop_sync_status.setVisible(True)
+        except Exception as exc:
+            if not quiet and hasattr(self, "_prop_sync_status"):
+                self._prop_sync_status.setText("重新扫描模板属性失败：" + str(exc))
+                self._prop_sync_status.setVisible(True)
+
+    def select_existing_template(self, template_path: Any, *, show_errors: bool = True) -> bool:
+        """选用并校验已有的 .docx 模板；失败时保留上一次有效选择。"""
+        cand = Path(template_path) if template_path else Path()
+        if not str(template_path or "").strip() or not cand.is_file():
+            if show_errors:
+                self._set_template_status("所选模板文件不存在：{0}".format(template_path or "未选择"), is_error=True)
+            return False
+        if cand.suffix.lower() != ".docx":
+            if show_errors:
+                self._set_template_status("仅支持 .docx 模板文件：{0}".format(cand.name), is_error=True)
+            return False
+        try:
+            compat = analyze_template_style_compatibility(
+                cand,
+                project_template_docx=self._project_template_path or None,
+                project_heading_styles=self._project_heading_styles,
+                project_body_style=self._project_body_style,
+            )
+            tpl_sha = sha256_file(cand)
+        except Exception as exc:
+            if show_errors:
+                self._set_template_status(
+                    "读取所选模板失败（已保留原有效模板）：{0}".format(exc),
+                    is_error=True,
+                )
+            return False
+
+        sel = TemplateSelection(
+            kind=TEMPLATE_KIND_EXISTING,
+            template_path=str(cand.resolve()),
+            template_sha256=tpl_sha,
+            template_name=cand.name,
+            heading_styles=dict(compat["headingStyles"]),
+            body_style=str(compat["bodyStyle"] or ""),
+        )
+        self._active_template = sel
+        self._last_valid_template = sel
+        self._last_existing_template = sel
+        idx = self._template_mode_combo.findData(TEMPLATE_KIND_EXISTING)
+        if idx >= 0 and self._template_mode_combo.currentIndex() != idx:
+            self._template_mode_combo.blockSignals(True)
+            self._template_mode_combo.setCurrentIndex(idx)
+            self._template_mode_combo.blockSignals(False)
+        notes = list(compat.get("warnings") or [])
+        status_msg = "已选用模板：{0}（H1={1}）".format(
+            cand.name, sel.heading_styles.get(1, "Heading1")
+        )
+        if notes:
+            status_msg += "；" + "；".join(notes[:2])
+        self._set_template_status(status_msg, is_error=False)
+        self._sync_properties_for_active_template(quiet=False)
+        self._sync_template_controls()
+        self._refresh_summary()
+        return True
+
+    def _on_pick_existing_file(self) -> None:
+        chosen, _flt = QFileDialog.getOpenFileName(
+            self,
+            "选择已有 Word 模板（.docx）",
+            self._project_root or "",
+            "Word 文档 (*.docx);;所有文件 (*.*)",
+        )
+        if not chosen:
+            return
+        self.select_existing_template(chosen, show_errors=True)
+
+    def _on_pick_from_library(self) -> None:
+        factory = self._template_library_factory
+        if factory is None:
+            from doc_tool.ui.template_library_dialog import TemplateLibraryDialog
+
+            factory = TemplateLibraryDialog
+        dlg = factory(
+            project_root=self._project_root,
+            selection_mode=True,
+            parent=self,
+        )
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                picked = (
+                    dlg.selected_template_path()
+                    if hasattr(dlg, "selected_template_path")
+                    else None
+                )
+                if picked is not None:
+                    self.select_existing_template(picked, show_errors=True)
+        finally:
+            if hasattr(dlg, "deleteLater"):
+                dlg.deleteLater()
+
+    def _on_pick_source_word(self) -> None:
+        chosen, _flt = QFileDialog.getOpenFileName(
+            self,
+            "选择源 Word 文档并预览正文起点（首期仅支持 .docx）",
+            self._project_root or "",
+            "Word 文档 (*.docx);;所有文件 (*.*)",
+        )
+        if not chosen:
+            return
+        self.start_preview_source(chosen)
+
+    def start_preview_source(self, source_docx: Any) -> int:
+        """在后台任务中只读分析源 .docx 正文起点并刷新边界预览。"""
+        idx = self._template_mode_combo.findData(TEMPLATE_KIND_GENERATED)
+        if idx >= 0 and self._template_mode_combo.currentIndex() != idx:
+            self._template_mode_combo.blockSignals(True)
+            self._template_mode_combo.setCurrentIndex(idx)
+            self._template_mode_combo.blockSignals(False)
+        self._set_template_status("正在只读扫描 Word 文档并识别正文起点…", is_error=False)
+        return self._start_template_task(
+            "preview",
+            inspect_word_template_source,
+            args=(str(source_docx),),
+            on_success=self._on_preview_source_done,
+            on_error=self._on_template_task_failed,
+        )
+
+    def _start_template_task(
+        self,
+        kind: str,
+        target,
+        *,
+        args=(),
+        kwargs=None,
+        on_success,
+        on_error,
+    ) -> int:
+        self._cancel_running_template_task(quiet=True)
+        self._template_task_seq += 1
+        seq = self._template_task_seq
+        self._template_task_kind = kind
+        self._template_last_terminal = {"kind": "", "detail": ""}
+
+        runner = TaskRunner()
+        self._template_runner = runner
+        terminal_info = {"kind": "", "detail": ""}
+
+        def _on_event(ev):
+            if seq != self._template_task_seq or self._dialog_closed:
+                return
+            if ev.kind in ("failed", "cancelled"):
+                terminal_info["kind"] = ev.kind
+                terminal_info["detail"] = ev.detail or ""
+                self._template_last_terminal = dict(terminal_info)
+
+        def _on_done(result):
+            if seq != self._template_task_seq or self._dialog_closed:
+                return
+            self._template_poll_timer.stop()
+            if result is not None:
+                on_success(result)
+            else:
+                on_error(terminal_info["kind"] or "failed", terminal_info["detail"])
+            self._sync_template_controls()
+            self._refresh_summary()
+
+        spec = TaskSpec(
+            name="export-template-" + kind,
+            target=target,
+            args=args,
+            kwargs=dict(kwargs or {}),
+        )
+        runner.start(spec, on_event=_on_event, on_done=_on_done)
+        self._template_poll_timer.start()
+        self._sync_template_controls()
+        return seq
+
+    def _poll_template_runner(self) -> None:
+        if self._dialog_closed:
+            self._template_poll_timer.stop()
+            return
+        if self._template_runner is not None:
+            self._template_runner.poll()
+        still_retired: List[TaskRunner] = []
+        for old in self._retired_template_runners:
+            try:
+                old.poll()
+                if old.is_running:
+                    still_retired.append(old)
+            except Exception:
+                pass
+        self._retired_template_runners = still_retired
+
+    def _cancel_running_template_task(self, *, quiet: bool = False) -> None:
+        running_was_active = False
+        if self._template_runner is not None:
+            if self._template_runner.is_running:
+                running_was_active = True
+                self._template_runner.cancel()
+                self._retired_template_runners.append(self._template_runner)
+            self._template_runner = None
+        for r in self._retired_template_runners:
+            if r.is_running:
+                r.cancel()
+        self._template_task_seq += 1
+        self._template_poll_timer.stop()
+        if running_was_active and not quiet:
+            self._active_template = self._last_valid_template
+            self._set_template_status(
+                "已取消模板处理，保留上一次有效选择：{0}".format(self._last_valid_template.display_label()),
+                is_error=False,
+            )
+            self._sync_template_controls()
+            self._refresh_summary()
+
+    def _on_template_task_failed(self, kind: str, detail: str) -> None:
+        if kind == "cancelled":
+            self._active_template = self._last_valid_template
+            self._set_template_status(
+                "操作已取消，已保留上一次有效模板：{0}".format(self._last_valid_template.display_label()),
+                is_error=False,
+            )
+        else:
+            self._active_template = self._last_valid_template
+            self._set_template_status(
+                detail or "模板处理失败，已保留原有效模板。",
+                is_error=True,
+            )
+
+    def _render_boundary_preview(self) -> None:
+        plan = self._word_plan
+        self._boundary_list.blockSignals(True)
+        self._boundary_list.clear()
+        selected_row = -1
+        if plan is not None:
+            for row, blk in enumerate(plan.blocks):
+                kept_marker = "✓ 保留" if blk.index < plan.cut_start_index else "✕ 清除"
+                text = "{0} | #{1} {2}".format(kept_marker, blk.index + 1, blk.label)
+                item = QListWidgetItem(text, self._boundary_list)
+                item.setData(Qt.ItemDataRole.UserRole, blk.index)
+                if blk.index >= plan.cut_start_index and selected_row < 0:
+                    selected_row = row
+            tail_idx = plan.total_body_children
+            if plan.blocks:
+                tail_idx = max(plan.blocks[-1].index + 1, plan.total_body_children - 1 if plan.total_body_children > 0 else 0)
+            tail_marker = "✕ 末尾" if plan.cut_start_index >= tail_idx else "✓ 前文含此处前"
+            tail_item = QListWidgetItem(
+                "{0} | （保留全部前文区块，仅从结尾起清空）".format(tail_marker),
+                self._boundary_list,
+            )
+            tail_item.setData(Qt.ItemDataRole.UserRole, tail_idx)
+            if selected_row < 0:
+                selected_row = self._boundary_list.count() - 1
+            if selected_row >= 0:
+                self._boundary_list.setCurrentRow(selected_row)
+            self._boundary_summary_label.setText(plan.boundary_summary())
+        else:
+            self._boundary_summary_label.setText(
+                "选择任意 .docx 文档后，将识别并预览待清除的旧正文起点，支持手动点击列表调整。"
+            )
+        self._boundary_list.blockSignals(False)
+
+    def _on_preview_source_done(self, plan) -> None:
+        self._word_plan = plan
+        if (
+            self._last_generated_template is not None
+            and self._last_generated_template.source_sha256 == plan.source_sha256
+            and self._last_generated_template.cut_start_index == plan.cut_start_index
+            and Path(self._last_generated_template.template_path).is_file()
+        ):
+            self._generated_stale = False
+            self._active_template = self._last_generated_template
+        else:
+            self._generated_stale = False
+            # 预览尚未生成模板前不切换生效底模，先等待点击“生成并选用此模板”
+            if self._active_template.kind == TEMPLATE_KIND_GENERATED:
+                self._active_template = self._default_project_template_selection()
+                self._last_valid_template = self._active_template
+        self._render_boundary_preview()
+        msg = plan.boundary_summary()
+        if plan.warnings:
+            msg += "（提醒：" + "；".join(plan.warnings[:2]) + "）"
+        self._set_template_status(msg, is_error=False)
+
+    def set_boundary_index(self, cut_start_index: int) -> None:
+        """调整正文清除起点，并在界面上同步保留/清除范围。"""
+        if self._word_plan is None:
+            return
+        self._word_plan = update_boundary_plan(self._word_plan, cut_start_index)
+        if self._last_generated_template is not None:
+            self._generated_stale = True
+        self._render_boundary_preview()
+        self._set_template_status(self._word_plan.boundary_summary() + "（请点击「生成并选用此模板」）")
+        self._sync_template_controls()
+
+    def _on_boundary_row_selected(self, row: int) -> None:
+        if row < 0 or self._word_plan is None:
+            return
+        item = self._boundary_list.item(row)
+        if item is None:
+            return
+        raw_idx = item.data(Qt.ItemDataRole.UserRole)
+        if raw_idx is None:
+            return
+        idx = int(raw_idx)
+        if idx != self._word_plan.cut_start_index:
+            self.set_boundary_index(idx)
+
+    def _on_restore_default_boundary(self) -> None:
+        if self._word_plan is not None:
+            self.set_boundary_index(self._word_plan.default_cut_index)
+
+    def _on_generate_template_clicked(self) -> None:
+        self.start_generate_template()
+
+    def start_generate_template(self) -> Optional[int]:
+        """在后台暂存目录中按当前确认边界生成并自动选用模板。"""
+        if self._word_plan is None:
+            self._set_template_status("请先选择源 Word (.docx) 文档并预览起点。", is_error=True)
+            return None
+        staging = self._ensure_staging_dir()
+        next_name = "derived-template-{0}.docx".format(self._template_task_seq + 1)
+        self._set_template_status("正在副本中清除旧正文并校验模板完整性…", is_error=False)
+        return self._start_template_task(
+            "generate",
+            generate_derived_template,
+            args=(self._word_plan,),
+            kwargs={"staging_dir": str(staging), "output_filename": next_name},
+            on_success=self._on_derived_template_ready,
+            on_error=self._on_template_task_failed,
+        )
+
+    def _on_derived_template_ready(self, res) -> None:
+        self._generated_stale = False
+        compat = analyze_template_style_compatibility(
+            res.template_path,
+            project_template_docx=self._project_template_path or None,
+            project_heading_styles=self._project_heading_styles,
+            project_body_style=self._project_body_style,
+        )
+        sel = TemplateSelection(
+            kind=TEMPLATE_KIND_GENERATED,
+            template_path=res.template_path,
+            template_sha256=res.template_sha256,
+            template_name="{0}-模板.docx".format(Path(res.source_docx).stem),
+            source_docx=res.source_docx,
+            source_sha256=res.source_sha256,
+            cut_start_index=res.cut_start_index,
+            start_reason=res.start_reason,
+            heading_styles=dict(compat["headingStyles"]),
+            body_style=str(compat["bodyStyle"] or ""),
+        )
+        self._active_template = sel
+        self._last_valid_template = sel
+        self._last_generated_template = sel
+        notes = list(compat.get("warnings") or res.warnings or [])
+        status_msg = "已生成并选用模板：{0}（保留前 {1} 块，清除 {2} 块，H1={3}）".format(
+            sel.template_name,
+            res.kept_blocks,
+            res.removed_blocks,
+            sel.heading_styles.get(1, "Heading1"),
+        )
+        if notes:
+            status_msg += "；" + "；".join(notes[:2])
+        self._set_template_status(status_msg, is_error=False)
+        self._sync_properties_for_active_template(quiet=False)
+        self._sync_template_controls()
+        self._refresh_summary()
+
+    def _on_save_generated_template(self) -> None:
+        active = self._active_template
+        if (
+            active is None
+            or active.kind != TEMPLATE_KIND_GENERATED
+            or not active.template_path
+            or not Path(active.template_path).is_file()
+        ):
+            self._set_template_status("请先生成可用的 Word 模板后再另存为。", is_error=True)
+            return
+        default_dir = self._project_root or ""
+        default_path = str(Path(default_dir) / (active.template_name or "导出模板.docx")) if default_dir else (active.template_name or "导出模板.docx")
+        chosen, _flt = QFileDialog.getSaveFileName(
+            self,
+            "将生成的模板另存为独立 DOCX",
+            default_path,
+            "Word 文档 (*.docx)",
+        )
+        if not chosen:
+            return
+        overwrite = False
+        dst = Path(chosen)
+        if dst.suffix.lower() != ".docx" and dst.suffix.lower() != ".doc":
+            dst = dst.with_suffix(".docx")
+        if dst.exists():
+            answer = QMessageBox.question(
+                self,
+                "覆盖确认",
+                "文件 {0} 已存在，是否覆盖？选择“否”可重新指定文件名。".format(dst.name),
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            overwrite = True
+        self.save_current_generated_template(dst, overwrite=overwrite)
+
+    def save_current_generated_template(self, destination_docx: Any, *, overwrite: bool = False) -> Optional[Path]:
+        active = self._active_template
+        if active is None or not active.template_path:
+            self._set_template_status("当前没有可另存的已生成模板。", is_error=True)
+            return None
+        try:
+            saved = save_derived_template(active.template_path, destination_docx, overwrite=overwrite)
+        except Exception as exc:
+            self._set_template_status(
+                "另存模板失败（当前已生成模板保持有效）：{0}".format(exc),
+                is_error=True,
+            )
+            return None
+        updated = replace(active, saved_as_path=str(saved))
+        self._active_template = updated
+        self._last_valid_template = updated
+        if updated.kind == TEMPLATE_KIND_GENERATED:
+            self._last_generated_template = updated
+        self._set_template_status(
+            "已另存为独立模板：{0}（可于「选择已有模板」入口再次选用）".format(saved.name),
+            is_error=False,
+        )
+        self._sync_template_controls()
+        return saved
+
+    def reject(self) -> None:
+        self._cancel_running_template_task(quiet=True)
+        self._dialog_closed = True
+        cleanup_template_staging_dir(self.take_staging_dir())
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._cancel_running_template_task(quiet=True)
+        self._dialog_closed = True
+        if self.result() != QDialog.DialogCode.Accepted:
+            cleanup_template_staging_dir(self.take_staging_dir())
+        super().closeEvent(event)
+
+    def _on_sync_from_template(self) -> None:
+        tpl_path = self._active_template_file()
+        if tpl_path is None:
+            if not self._project_root:
+                self._prop_sync_status.setText("未指定项目目录且未选择外部模板，无法重新扫描")
+            else:
+                self._prop_sync_status.setText("当前模板文件不存在，无法重新扫描底模")
             self._prop_sync_status.setVisible(True)
             return
+        from doc_tool.application.export.document_properties import inspect_document_properties
         try:
-            new_info = inspect_document_properties(paths.template_docx)
+            new_info = inspect_document_properties(tpl_path)
             for k in list(self._custom_keys_added):
                 if k not in new_info:
                     val = self._property_entries[k].text() if k in self._property_entries else ""
                     new_info[k] = {"label": k.removeprefix("custom:"), "value": val, "type": "lpwstr", "editable": True, "category": "custom"}
             self._property_info = new_info
             self._rebuild_property_groups()
-            self._prop_sync_status.setText("已重新扫描底模：共检测到 {0} 个属性与域代码".format(len(self._property_info)))
+            self._prop_sync_status.setText("已重新扫描底模（{0}）：共检测到 {1} 个属性与域代码".format(tpl_path.name, len(self._property_info)))
             self._prop_sync_status.setVisible(True)
             self._refresh_summary()
         except Exception as exc:
@@ -734,15 +1488,37 @@ class ExportSettingsDialog(QDialog):
         if chosen:
             self._destination_entry.setText(chosen)
 
+    def _filter_chapter_list(self) -> None:
+        needle = self._chapter_search.text().strip().casefold()
+        for row in range(self._chapter_list.count()):
+            item = self._chapter_list.item(row)
+            rel = str(item.data(Qt.ItemDataRole.UserRole) or "")
+            haystack = (rel + " " + item.text()).casefold()
+            item.setHidden(bool(needle and needle not in haystack))
+        self._refresh_summary()
+
+    def _check_filtered_chapters(self, checked: bool) -> None:
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        self._chapter_list.blockSignals(True)
+        for row in range(self._chapter_list.count()):
+            item = self._chapter_list.item(row)
+            if not item.isHidden():
+                item.setCheckState(state)
+        self._chapter_list.blockSignals(False)
+        self._refresh_summary()
+
     def _on_scope_changed(self, _index: int) -> None:
         kind = self.scope_kind()
         show_chapters = kind == SCOPE_CHAPTERS
+        self._chapter_toolbar.setVisible(show_chapters)
         self._chapter_list.setVisible(show_chapters)
         if show_chapters and not self._chapters:
             self._chapter_hint.setText("当前项目没有可用章节：将按整份文档回退。")
         elif show_chapters:
             self._chapter_hint.setText(
-                "按文档顺序导出所选章节；一个都不勾选时沿用整份文档回退。"
+                "已选 0 / {0} 章（请至少选择一章；若不选择任何章节，提交时将按整份文档回退）。".format(
+                    len(self._chapters)
+                )
             )
         else:
             self._chapter_hint.setText("")
@@ -820,6 +1596,7 @@ class ExportSettingsDialog(QDialog):
             include_original=self._include_original.isChecked(),
             strict=self._strict.isChecked(),
             refresh=self._refresh_box.isChecked() if hasattr(self, "_refresh_box") else True,
+            template_selection=self.selected_template_selection(),
         )
 
     def _refresh_summary(self, *_args) -> None:
@@ -878,15 +1655,28 @@ class ExportSettingsDialog(QDialog):
         else:
             self._source_hint.setText("当前没有未保存修改：两种来源内容一致。")
         if self.scope_kind() == SCOPE_CHAPTERS:
-            if self.selected_chapters():
+            total_chapters = len(self._chapters)
+            selected_count = len(self.selected_chapters())
+            visible_count = sum(
+                1 for r in range(self._chapter_list.count())
+                if not self._chapter_list.item(r).isHidden()
+            )
+            if selected_count:
+                filter_note = (
+                    "（当前匹配 {0} 项）".format(visible_count)
+                    if visible_count != total_chapters
+                    else ""
+                )
                 self._chapter_hint.setText(
-                    "已选 {0} 章，将按文档顺序导出。".format(
-                        len(self.selected_chapters())
+                    "已选 {0} / {1} 章{2}，将按文档顺序导出（父章节正文可独立勾选）。".format(
+                        selected_count, total_chapters, filter_note
                     )
                 )
-            elif self._chapters:
+            elif total_chapters:
                 self._chapter_hint.setText(
-                    "未勾选任何章节：将按整份文档回退（界面已明示，可直接提交或改选）。"
+                    "已选 0 / {0} 章（请至少选择一章；若不选择任何章节，提交时将按整份文档回退）。".format(
+                        total_chapters
+                    )
                 )
 
     def _clear_errors(self) -> None:
@@ -924,6 +1714,44 @@ class ExportSettingsDialog(QDialog):
 
     def _on_submit(self) -> None:
         self._clear_errors()
+        if self._template_runner is not None and self._template_runner.is_running:
+            self._set_field_error(
+                self._cancel_template_task_btn,
+                "正在解析或生成导出模板，请等待完成后再导出，或先点击「取消操作」。",
+            )
+            return
+        tpl_kind = self.template_kind()
+        if tpl_kind == TEMPLATE_KIND_EXISTING:
+            if (
+                self._active_template is None
+                or self._active_template.kind != TEMPLATE_KIND_EXISTING
+                or not self._active_template.template_path
+                or not Path(self._active_template.template_path).is_file()
+            ):
+                self._set_field_error(
+                    self._pick_existing_file_btn,
+                    "当前模式为「选择已有模板」，请先选择一个有效的 .docx 文件，或切回「使用项目模板」。",
+                )
+                return
+        elif tpl_kind == TEMPLATE_KIND_GENERATED:
+            if (
+                self._generated_stale
+                or self._active_template is None
+                or self._active_template.kind != TEMPLATE_KIND_GENERATED
+                or not self._active_template.template_path
+                or not Path(self._active_template.template_path).is_file()
+            ):
+                if self._word_plan is not None:
+                    self._set_field_error(
+                        self._generate_template_btn,
+                        "请先点击「生成并选用此模板」按当前起点生成可用模板，或切回项目/已有模板。",
+                    )
+                else:
+                    self._set_field_error(
+                        self._pick_source_word_btn,
+                        "请先选择源 Word (.docx) 文档并生成模板，或切回「使用项目模板」。",
+                    )
+                return
         if not self.source_mode():
             self._set_field_error(
                 self._source_combo,
@@ -997,6 +1825,58 @@ class ExportSettingsDialog(QDialog):
             self._name_entry.setText(request.output_name)
         if hasattr(request, "refresh") and hasattr(self, "_refresh_box"):
             self._refresh_box.setChecked(bool(request.refresh))
+        sel = request.effective_template_selection()
+        if sel.kind == TEMPLATE_KIND_PROJECT:
+            t_idx = self._template_mode_combo.findData(TEMPLATE_KIND_PROJECT)
+            if t_idx >= 0:
+                self._template_mode_combo.setCurrentIndex(t_idx)
+        elif sel.kind == TEMPLATE_KIND_EXISTING:
+            cand = sel.template_path or sel.saved_as_path
+            if cand and Path(cand).is_file():
+                self.select_existing_template(cand, show_errors=False)
+            else:
+                t_idx = self._template_mode_combo.findData(TEMPLATE_KIND_EXISTING)
+                if t_idx >= 0:
+                    self._template_mode_combo.setCurrentIndex(t_idx)
+                self._set_template_status(
+                    "原轮所用模板文件不存在：{0}，请重新选择或切回项目模板。".format(
+                        sel.template_name or cand or "未记录"
+                    ),
+                    is_error=True,
+                )
+        elif sel.kind == TEMPLATE_KIND_GENERATED:
+            if sel.template_path and Path(sel.template_path).is_file():
+                self._active_template = sel
+                self._last_valid_template = sel
+                self._last_generated_template = sel
+                t_idx = self._template_mode_combo.findData(TEMPLATE_KIND_GENERATED)
+                if t_idx >= 0:
+                    self._template_mode_combo.setCurrentIndex(t_idx)
+                self._sync_properties_for_active_template(quiet=True)
+            elif sel.saved_as_path and Path(sel.saved_as_path).is_file():
+                self.select_existing_template(sel.saved_as_path, show_errors=False)
+                self._set_template_status(
+                    "原轮临时生成的模板已清理，已自动载入当时另存的副本：{0}".format(
+                        Path(sel.saved_as_path).name
+                    ),
+                    is_error=False,
+                )
+            else:
+                t_idx = self._template_mode_combo.findData(TEMPLATE_KIND_GENERATED)
+                if t_idx >= 0:
+                    self._template_mode_combo.setCurrentIndex(t_idx)
+                self._set_template_status(
+                    "原轮临时生成的模板已清理（源文档：{0}），请重新生成或切换其他模板。".format(
+                        Path(sel.source_docx).name if sel.source_docx else "未记录"
+                    ),
+                    is_error=True,
+                )
+                self._recovery_notice.setText(
+                    (self._recovery_notice.text() + "\n" if self._recovery_notice.text() else "")
+                    + "原轮临时生成的导出模板已清理，请重新选择或生成模板。"
+                )
+                self._recovery_notice.setVisible(True)
+        self._sync_template_controls()
         if self._has_document_fields:
             if request.document_no is not None:
                 self._document_no.setText(request.document_no)

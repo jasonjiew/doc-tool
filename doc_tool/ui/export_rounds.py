@@ -25,6 +25,7 @@ from typing import Dict, List, Optional
 from doc_tool.application.intake_contract import (
     FORMAT_DOCX,
     ExportScope,
+    TemplateSelection,
     FORMAT_LABELS,
     FORMAT_STATUS_LABELS,
     STATUS_READY,
@@ -109,6 +110,8 @@ class ExportRoundView:
     failed_stage: str = ""
     error_code: str = ""
     locations: List[Dict[str, Any]] = field(default_factory=list)
+    template_selection: Optional[TemplateSelection] = None
+    template_label: str = ""
 
     @property
     def diagnostics_markdown(self) -> str:
@@ -246,6 +249,12 @@ def round_view_from_report(report) -> ExportRoundView:
         failed_stage=failed_stage,
         error_code=error_code,
         locations=locations,
+        template_selection=(
+            tpl_sel if (tpl_sel := getattr(report, "templateSelection", None)) is not None else TemplateSelection()
+        ),
+        template_label=(
+            getattr(getattr(report, "templateSelection", None), "display_label", lambda: "")() or ""
+        ),
     )
 
 

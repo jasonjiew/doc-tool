@@ -5002,6 +5002,7 @@ class MainWindow(QMainWindow):
             project_root=context["project_root"],
             destination=context["destination"],
             chapters=context["chapters"],
+            selectable_chapters=context.get("selectable_chapters"),
             current_chapter=context["current_chapter"],
             unsaved_count=context["unsaved_count"],
             variants=context["variants"],
@@ -5015,6 +5016,10 @@ class MainWindow(QMainWindow):
             refresh_default=self._default_export_refresh(),
             notice=notice,
             conflicts=conflicts,
+            project_template_path=context.get("project_template_path", ""),
+            project_template_name=context.get("project_template_name", ""),
+            project_heading_styles=context.get("project_heading_styles"),
+            project_body_style=context.get("project_body_style", ""),
             parent=self,
         )
         if preset_request is not None:
@@ -5026,6 +5031,13 @@ class MainWindow(QMainWindow):
             request = dialog.submitted_request()
             if request is None:
                 return
+            take_staging = getattr(dialog, "take_staging_dir", None)
+            if callable(take_staging):
+                staging_dir = take_staging()
+                if staging_dir is not None:
+                    if not hasattr(self, "_export_template_staging_dirs"):
+                        self._export_template_staging_dirs = []
+                    self._export_template_staging_dirs.append(staging_dir)
             self._submit_export_request(request)
         finally:
             if hasattr(dialog, 'deleteLater'):
@@ -5049,10 +5061,19 @@ class MainWindow(QMainWindow):
             proj_root = Path(self._project_summary.project_root)
             manifest = self._project_summary.manifest
             content_root = proj_root / manifest.relative_content_root()
-            from doc_tool.application.effective_snapshot import discover_chapters, _select_chapters
-            from doc_tool.application.intake_contract import ExportScope
-            chapters = discover_chapters(content_root)
-            selected, _ = _select_chapters(chapters, request.scope or ExportScope())
+            from doc_tool.application.effective_snapshot import (
+                discover_chapters,
+                discover_export_chapters,
+                _select_chapters,
+            )
+            from doc_tool.application.intake_contract import SCOPE_CHAPTERS, ExportScope
+            eff_scope = request.scope or ExportScope()
+            chapters = (
+                discover_export_chapters(content_root, manifest=manifest)
+                if eff_scope.kind == SCOPE_CHAPTERS
+                else discover_chapters(content_root)
+            )
+            selected, _ = _select_chapters(chapters, eff_scope)
             pool = [rel for rel, _ in selected]
 
             for ch in pool:
@@ -5172,6 +5193,7 @@ class MainWindow(QMainWindow):
             )
             self._present_export_report(report)
         finally:
+            self._cleanup_export_template_staging()
             self._refresh_recent_projects()
             self._refresh_interaction_state()
             if self._close_after_task:
@@ -5349,13 +5371,32 @@ class MainWindow(QMainWindow):
             )
         )
 
+    def _cleanup_export_template_staging(self) -> None:
+        dirs = getattr(self, "_export_template_staging_dirs", None)
+        if not dirs:
+            return
+        from doc_tool.application.export_template import cleanup_template_staging_dir
+
+        for item in list(dirs):
+            cleanup_template_staging_dir(item)
+        dirs.clear()
+
     def _round_request(self, view, report=None):
-        """由成果轮次重建出稿请求（原轮范围/来源/目录，不读新正文）。"""
-        from doc_tool.application.intake_contract import ExportRequest, ExportScope
+        """由成果轮次重建出稿请求（原轮范围/来源/目录/模板，不读新正文）。"""
+        from doc_tool.application.intake_contract import (
+            ExportRequest,
+            ExportScope,
+            TemplateSelection,
+        )
 
         if report is None:
             report = self._report_for_round(view)
         scope = self._scope_for_export_round(view, report)
+        tpl = getattr(report, "templateSelection", None)
+        if tpl is None:
+            tpl = getattr(view, "template_selection", None)
+        if isinstance(tpl, dict):
+            tpl = TemplateSelection.from_dict(tpl)
 
         return ExportRequest(
             project_root=view.project_root or str(self._project_summary.project_root),
@@ -5365,6 +5406,7 @@ class MainWindow(QMainWindow):
             destination=view.destination,
             output_name=str(getattr(report, "outputName", "") or ""),
             capture_id=str(getattr(report, "captureId", "") or ""),
+            template_selection=tpl if isinstance(tpl, TemplateSelection) and not tpl.is_project_default else None,
         )
 
     def _run_export_task(self, *, name: str, target, args, kwargs, message: str) -> None:
@@ -5512,7 +5554,8 @@ class MainWindow(QMainWindow):
             request.source_mode = SOURCE_MODE_CURRENT_BUFFER if buffers else SOURCE_MODE_SAVED
         missing = scope is None
         if scope is not None and scope.kind in (SCOPE_CHAPTERS, SCOPE_CURRENT_CHAPTER):
-            available = set(self._export_settings_context()["chapters"])
+            ctx = self._export_settings_context()
+            available = set(ctx.get("selectable_chapters") or ctx["chapters"])
             wanted = scope.chapters if scope.kind == SCOPE_CHAPTERS else [scope.current]
             missing = not wanted or any(chapter not in available for chapter in wanted)
         if missing:
@@ -5541,7 +5584,8 @@ class MainWindow(QMainWindow):
 
         missing = scope is None
         if scope is not None and scope.kind in (SCOPE_CHAPTERS, SCOPE_CURRENT_CHAPTER):
-            available = set(self._export_settings_context()["chapters"])
+            ctx = self._export_settings_context()
+            available = set(ctx.get("selectable_chapters") or ctx["chapters"])
             wanted = scope.chapters if scope.kind == SCOPE_CHAPTERS else [scope.current]
             missing = not wanted or any(chapter not in available for chapter in wanted)
 
@@ -5599,7 +5643,8 @@ class MainWindow(QMainWindow):
 
         missing = scope is None
         if scope is not None and scope.kind in (SCOPE_CHAPTERS, SCOPE_CURRENT_CHAPTER):
-            available = set(self._export_settings_context()["chapters"])
+            ctx = self._export_settings_context()
+            available = set(ctx.get("selectable_chapters") or ctx["chapters"])
             wanted = scope.chapters if scope.kind == SCOPE_CHAPTERS else [scope.current]
             missing = not wanted or any(chapter not in available for chapter in wanted)
 
@@ -7324,6 +7369,7 @@ class MainWindow(QMainWindow):
             if not self._confirm_close_with_unsaved():
                 event.ignore()
                 return
+            self._cleanup_export_template_staging()
             self._persist_workspace_session()
             self._persist_geometry()
             if hasattr(self, "_content_workspace") and self._content_workspace is not None:

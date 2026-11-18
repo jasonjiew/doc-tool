@@ -24,9 +24,10 @@ import posixpath
 import re
 import shutil
 import zipfile
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import yaml
 from lxml import etree
@@ -39,6 +40,7 @@ from doc_tool.domain.ooxml import (
     read_docx_package,
     resolve_heading_styles_from_xml,
 )
+from doc_tool.kernel_shared.toc_cache import _toc_fields
 from doc_tool.domain.smart_features import (
     bind_imported_captions_and_references,
     extract_paragraph_smart_text,
@@ -158,6 +160,37 @@ def _is_toc_element(el) -> bool:
     return False
 
 
+def toc_element_indices(children: Sequence) -> Set[int]:
+    """返回 body 直接子节点中所有属于目录容器或跨段落 TOC 复杂域的索引集合。"""
+    indices: Set[int] = set()
+    field_stack: List[Tuple[int, List[str]]] = []
+    for i, el in enumerate(children):
+        if _is_toc_element(el):
+            indices.add(i)
+        for node in el.iter():
+            tag = _local_tag(node)
+            if tag == "fldChar":
+                kind = node.get(_qn("fldCharType")) or node.get("fldCharType") or ""
+                if kind == "begin":
+                    field_stack.append((i, []))
+                elif kind == "end" and field_stack:
+                    start_i, instr_parts = field_stack.pop()
+                    if re.search(r"\bTOC\b", "".join(instr_parts), re.I):
+                        indices.update(range(start_i, i + 1))
+            elif tag == "instrText" and field_stack:
+                field_stack[-1][1].append(node.text or "")
+    for start_i, instr_parts in field_stack:
+        if re.search(r"\bTOC\b", "".join(instr_parts), re.I):
+            indices.update(range(start_i, len(children)))
+    return indices
+
+
+def normalize_template_body(body) -> List:
+    """按统一规则展开非目录块级 w:sdt，返回预览与清除共享的 body 子节点列表。"""
+    _unwrap_block_sdts(body)
+    return list(body)
+
+
 def _unwrap_block_sdts(body) -> None:
     """展开 body 下非目录的内容控件（w:sdt），使其内部段落与表格直接平铺为 body 的子节点。"""
     changed = True
@@ -205,6 +238,473 @@ def _find_pre_title_body_start(children: list, first_heading_idx: int) -> int:
     return start_idx
 
 
+def _collect_effective_section_after_cut(children: Sequence, cut_idx: int) -> Tuple[Optional[etree._Element], bool]:
+    """在删除 ``children[cut_idx:]`` 前收集切分点所属节的 ``w:sectPr``。
+
+    Returns:
+        ``(sectPr_copy, is_body_direct)``；``is_body_direct=True`` 表示命中的正是
+        末尾直属 ``w:body/w:sectPr``，无需从段落升级。
+    """
+    for el in children[cut_idx:]:
+        tag = _local_tag(el)
+        if tag == "sectPr":
+            return deepcopy(el), True
+        ppr = el.find(_qn("pPr"))
+        if ppr is not None:
+            sp = ppr.find(_qn("sectPr"))
+            if sp is not None:
+                return deepcopy(sp), False
+        any_sp = el.find(".//" + _qn("sectPr"))
+        if any_sp is not None:
+            return deepcopy(any_sp), False
+    return None, False
+
+
+def _clear_toc_caches(root) -> int:
+    """清除保留区目录域的旧条目缓存并标记为脏域（保留域指令、目录标题与分节属性）。"""
+    cleared = 0
+    for begin, separator, end, _instruction in _toc_fields(root):
+        begin.set(_qn("dirty"), "true")
+        if separator is None or end is None:
+            continue
+        sep_run = separator.getparent()
+        end_run = end.getparent()
+        if sep_run is None or end_run is None or sep_run.tag != _qn("r") or end_run.tag != _qn("r"):
+            continue
+        first_p = sep_run.getparent()
+        last_p = end_run.getparent()
+        if (
+            first_p is None
+            or last_p is None
+            or first_p.tag != _qn("p")
+            or last_p.tag != _qn("p")
+            or first_p.getparent() is None
+            or first_p.getparent() is not last_p.getparent()
+        ):
+            continue
+        container = first_p.getparent()
+        siblings = list(container)
+        start_idx = siblings.index(first_p)
+        end_idx = siblings.index(last_p)
+        sep_idx = list(first_p).index(sep_run)
+        end_run_idx = list(last_p).index(end_run)
+        if end_idx < start_idx or (first_p is last_p and end_run_idx <= sep_idx):
+            continue
+
+        if first_p is last_p:
+            for ch in list(first_p)[sep_idx + 1 : end_run_idx]:
+                first_p.remove(ch)
+            cleared += 1
+            continue
+
+        for ch in list(first_p)[sep_idx + 1 :]:
+            first_p.remove(ch)
+        suffix = list(last_p)[end_run_idx:]
+        for p in siblings[start_idx + 1 : end_idx + 1]:
+            has_sect = p.find(".//" + _qn("sectPr")) is not None
+            if has_sect:
+                for ch in list(p):
+                    if _local_tag(ch) != "pPr":
+                        p.remove(ch)
+                ppr = p.find(_qn("pPr"))
+                if ppr is not None:
+                    kept_sect = ppr.find(_qn("sectPr"))
+                    for pch in list(ppr):
+                        if pch is not kept_sect:
+                            ppr.remove(pch)
+            else:
+                container.remove(p)
+        for ch in suffix:
+            first_p.append(ch)
+        cleared += 1
+
+    for fld in root.iter(_qn("fldSimple")):
+        instr = fld.get(_qn("instr")) or fld.get("instr") or ""
+        if re.search(r"\bTOC\b", instr, re.I):
+            fld.set(_qn("dirty"), "true")
+            for ch in list(fld):
+                fld.remove(ch)
+            cleared += 1
+
+    for sdt in root.iter(_qn("sdt")):
+        if not _is_toc_element(sdt):
+            continue
+        sdt_content = sdt.find(_qn("sdtContent"))
+        if sdt_content is None:
+            continue
+        for p in list(sdt_content):
+            if _local_tag(p) != "p":
+                continue
+            if p.find(".//" + _qn("fldChar")) is not None or p.find(".//" + _qn("fldSimple")) is not None:
+                continue
+            if p.find(".//" + _qn("sectPr")) is not None:
+                continue
+            st = (_para_style(p) or "").strip()
+            instr_texts = "".join(n.text or "" for n in p.iter(_qn("instrText")))
+            if re.fullmatch(r"toc\s*[1-9]", st, re.I) or "PAGEREF" in instr_texts.upper():
+                sdt_content.remove(p)
+                cleared += 1
+    return cleared
+
+
+def _resolve_zip_rel_target(owner_part: str, target: str) -> str:
+    target_norm = (target or "").replace("\\", "/").lstrip("/")
+    if not owner_part:
+        return posixpath.normpath(target_norm)
+    base_dir = posixpath.dirname(owner_part)
+    joined = posixpath.join(base_dir, target_norm) if base_dir else target_norm
+    return posixpath.normpath(joined)
+
+
+def _owner_part_from_rels(rels_name: str) -> str:
+    if rels_name == "_rels/.rels":
+        return ""
+    parent, _, tail = rels_name.rpartition("/_rels/")
+    if tail.endswith(".rels"):
+        part = tail[:-5]
+        return f"{parent}/{part}" if parent else part
+    return ""
+
+
+def _rels_for_part(part_name: str) -> str:
+    if not part_name:
+        return "_rels/.rels"
+    parent, _, tail = part_name.rpartition("/")
+    return f"{parent}/_rels/{tail}.rels" if parent else f"_rels/{tail}.rels"
+
+
+def _strip_content_type_overrides(items: Dict[str, bytes], removed_parts: Set[str]) -> None:
+    if not removed_parts or "[Content_Types].xml" not in items:
+        return
+    try:
+        ct_root = parse_xml_safe(items["[Content_Types].xml"], "[Content_Types].xml")
+    except Exception:
+        return
+    normalized = {"/" + p.lstrip("/") for p in removed_parts}
+    changed = False
+    for node in list(ct_root):
+        if _local_tag(node) == "Override":
+            part_name = (node.get("PartName") or "").strip()
+            if part_name in normalized:
+                ct_root.remove(node)
+                changed = True
+    if changed:
+        items["[Content_Types].xml"] = etree.tostring(
+            ct_root, xml_declaration=True, encoding="UTF-8", standalone=True
+        )
+
+
+def _collect_rids(xml_root) -> Set[str]:
+    rids: Set[str] = set()
+    for node in xml_root.iter():
+        for attr, val in node.attrib.items():
+            if attr.startswith(R) and val:
+                rids.add(val)
+    return rids
+
+
+_PRUNABLE_REL_SUFFIXES = (
+    "/image",
+    "/hyperlink",
+    "/header",
+    "/footer",
+    "/oleObject",
+    "/package",
+    "/chart",
+    "/diagramData",
+    "/diagramColors",
+    "/diagramLayout",
+    "/diagramQuickStyle",
+)
+
+
+def _cleanup_unmatched_ranges(xml_root) -> None:
+    """清理单 XML 根内因跨截断点断裂而失效的成对范围标记。"""
+    paired_tags = [
+        ("bookmarkStart", "bookmarkEnd"),
+        ("moveFromRangeStart", "moveFromRangeEnd"),
+        ("moveToRangeStart", "moveToRangeEnd"),
+        ("customXmlInsRangeStart", "customXmlInsRangeEnd"),
+        ("customXmlDelRangeStart", "customXmlDelRangeEnd"),
+        ("customXmlMoveFromRangeStart", "customXmlMoveFromRangeEnd"),
+        ("customXmlMoveToRangeStart", "customXmlMoveToRangeEnd"),
+    ]
+    for start_local, end_local in paired_tags:
+        starts = list(xml_root.iter(_qn(start_local)))
+        ends = list(xml_root.iter(_qn(end_local)))
+        end_ids = {n.get(_qn("id")) for n in ends if n.get(_qn("id")) is not None}
+        start_ids = {n.get(_qn("id")) for n in starts if n.get(_qn("id")) is not None}
+        for n in starts:
+            nid = n.get(_qn("id"))
+            if nid is not None and nid not in end_ids:
+                parent = n.getparent()
+                if parent is not None:
+                    parent.remove(n)
+        for n in ends:
+            nid = n.get(_qn("id"))
+            if nid is not None and nid not in start_ids:
+                parent = n.getparent()
+                if parent is not None:
+                    parent.remove(n)
+
+
+def _clean_auxiliary_parts(items: Dict[str, bytes], root) -> Dict[str, etree._Element]:
+    """清理仅属于清除区的批注、脚注、尾注与跨区断裂标记，保留保留区对应记录。"""
+    content_roots: Dict[str, etree._Element] = {"word/document.xml": root}
+    for name in sorted(items):
+        if re.fullmatch(r"word/(?:header|footer)\d+\.xml", name):
+            try:
+                content_roots[name] = parse_xml_safe(items[name], name)
+            except Exception:
+                continue
+
+    retained_comment_refs: Set[str] = set()
+    retained_footnote_refs: Set[str] = set()
+    retained_endnote_refs: Set[str] = set()
+    for croot in content_roots.values():
+        _cleanup_unmatched_ranges(croot)
+        for n in croot.iter(_qn("commentReference")):
+            cid = n.get(_qn("id"))
+            if cid is not None:
+                retained_comment_refs.add(cid)
+        for n in croot.iter(_qn("footnoteReference")):
+            fid = n.get(_qn("id"))
+            if fid is not None:
+                retained_footnote_refs.add(fid)
+        for n in croot.iter(_qn("endnoteReference")):
+            eid = n.get(_qn("id"))
+            if eid is not None:
+                retained_endnote_refs.add(eid)
+
+    # 拆除跨区批注中已在保留区失联的 rangeStart/rangeEnd，并闭合保留下来的截断范围
+    for croot in content_roots.values():
+        for tag_local in ("commentRangeStart", "commentRangeEnd"):
+            for n in list(croot.iter(_qn(tag_local))):
+                cid = n.get(_qn("id"))
+                if cid is not None and cid not in retained_comment_refs:
+                    parent = n.getparent()
+                    if parent is not None:
+                        parent.remove(n)
+        starts_by_id = {n.get(_qn("id")) for n in croot.iter(_qn("commentRangeStart")) if n.get(_qn("id"))}
+        ends_by_id = {n.get(_qn("id")) for n in croot.iter(_qn("commentRangeEnd")) if n.get(_qn("id"))}
+        for cid in sorted(starts_by_id - ends_by_id):
+            closed = False
+            for ref in croot.iter(_qn("commentReference")):
+                if ref.get(_qn("id")) == cid:
+                    ref_run = ref.getparent()
+                    if ref_run is not None and ref_run.getparent() is not None:
+                        p = ref_run.getparent()
+                        idx = list(p).index(ref_run)
+                        p.insert(idx, etree.Element(_qn("commentRangeEnd"), {_qn("id"): cid}))
+                        closed = True
+                        break
+            if not closed:
+                for n in list(croot.iter(_qn("commentRangeStart"))):
+                    if n.get(_qn("id")) == cid and n.getparent() is not None:
+                        n.getparent().remove(n)
+        for cid in sorted(ends_by_id - starts_by_id):
+            for n in list(croot.iter(_qn("commentRangeEnd"))):
+                if n.get(_qn("id")) == cid and n.getparent() is not None:
+                    n.getparent().remove(n)
+
+    for part_name, croot in content_roots.items():
+        if part_name != "word/document.xml":
+            items[part_name] = etree.tostring(
+                croot, xml_declaration=True, encoding="UTF-8", standalone=True
+            )
+
+    cleaned_aux_roots: Dict[str, etree._Element] = {}
+    retained_comment_para_ids: Set[str] = set()
+    if "word/comments.xml" in items:
+        try:
+            cxml = parse_xml_safe(items["word/comments.xml"], "word/comments.xml")
+            changed = False
+            for comment in list(cxml.findall(_qn("comment"))):
+                cid = comment.get(_qn("id"))
+                if cid is not None and cid not in retained_comment_refs:
+                    cxml.remove(comment)
+                    changed = True
+                else:
+                    for node in comment.iter():
+                        for attr, val in node.attrib.items():
+                            if attr.endswith("paraId") and val:
+                                retained_comment_para_ids.add(val)
+            if changed:
+                items["word/comments.xml"] = etree.tostring(
+                    cxml, xml_declaration=True, encoding="UTF-8", standalone=True
+                )
+            cleaned_aux_roots["word/comments.xml"] = cxml
+        except Exception:
+            pass
+
+    for ext_name in ("word/commentsExtended.xml", "word/commentsIds.xml", "word/commentsExtensible.xml"):
+        if ext_name in items:
+            try:
+                ex_root = parse_xml_safe(items[ext_name], ext_name)
+                ex_changed = False
+                for node in list(ex_root):
+                    pid = ""
+                    for attr, val in node.attrib.items():
+                        if attr.endswith("paraId") and val:
+                            pid = val
+                            break
+                    if pid and pid not in retained_comment_para_ids:
+                        ex_root.remove(node)
+                        ex_changed = True
+                if ex_changed:
+                    items[ext_name] = etree.tostring(
+                        ex_root, xml_declaration=True, encoding="UTF-8", standalone=True
+                    )
+            except Exception:
+                pass
+
+    for part_name, tag_name, kept_refs in (
+        ("word/footnotes.xml", "footnote", retained_footnote_refs),
+        ("word/endnotes.xml", "endnote", retained_endnote_refs),
+    ):
+        if part_name in items:
+            try:
+                nroot = parse_xml_safe(items[part_name], part_name)
+                nchanged = False
+                for entry in list(nroot.findall(_qn(tag_name))):
+                    nid = entry.get(_qn("id"))
+                    ntype = entry.get(_qn("type"))
+                    is_special = bool(ntype) or nid in ("0", "-1")
+                    if not is_special and nid is not None and nid not in kept_refs:
+                        nroot.remove(entry)
+                        nchanged = True
+                if nchanged:
+                    items[part_name] = etree.tostring(
+                        nroot, xml_declaration=True, encoding="UTF-8", standalone=True
+                    )
+                cleaned_aux_roots[part_name] = nroot
+            except Exception:
+                pass
+
+    return cleaned_aux_roots
+
+
+def _prune_rels_for_root(items: Dict[str, bytes], owner_part: str, owner_root) -> Set[str]:
+    """清理指定 XML 部件 .rels 中不再被该部件引用的图片/超链接/页眉页脚等关系。"""
+    rels_name = _rels_for_part(owner_part)
+    if rels_name not in items or owner_root is None:
+        return set()
+    try:
+        rels_root = parse_xml_safe(items[rels_name], rels_name)
+    except Exception:
+        return set()
+    used_rids = _collect_rids(owner_root)
+    dropped_targets: Set[str] = set()
+    changed = False
+    for rel in list(rels_root):
+        rid = rel.get("Id") or ""
+        rtype = rel.get("Type") or ""
+        if rid in used_rids:
+            continue
+        if any(rtype.endswith(sfx) for sfx in _PRUNABLE_REL_SUFFIXES):
+            if rel.get("TargetMode") != "External":
+                target = _resolve_zip_rel_target(owner_part, rel.get("Target", ""))
+                if target:
+                    dropped_targets.add(target)
+            rels_root.remove(rel)
+            changed = True
+    if changed:
+        items[rels_name] = etree.tostring(
+            rels_root, xml_declaration=True, encoding="UTF-8", standalone=True
+        )
+    return dropped_targets
+
+
+def _prune_unreferenced_body_parts(items: Dict[str, bytes], root) -> None:
+    """仅删除因正文清除而失联的文档关系与废页眉页脚部件。"""
+    dropped_from_doc = _prune_rels_for_root(items, "word/document.xml", root)
+    removed_parts: Set[str] = set()
+    for target in dropped_from_doc:
+        if re.fullmatch(r"word/(?:header|footer)\d+\.xml", target):
+            items.pop(target, None)
+            removed_parts.add(target)
+            hf_rels = _rels_for_part(target)
+            items.pop(hf_rels, None)
+    _strip_content_type_overrides(items, removed_parts)
+
+
+def _finalize_pruned_media(items: Dict[str, bytes], aux_roots: Dict[str, etree._Element]) -> None:
+    """清理辅助部件的孤立 rels，并删除所有剩余关系都未引用的 word/media/* 文件。"""
+    for owner_part, aroot in aux_roots.items():
+        _prune_rels_for_root(items, owner_part, aroot)
+
+    referenced_targets: Set[str] = set()
+    for rels_name, data in items.items():
+        if not rels_name.endswith(".rels"):
+            continue
+        try:
+            rroot = parse_xml_safe(data, rels_name)
+        except Exception:
+            continue
+        owner_part = _owner_part_from_rels(rels_name)
+        for rel in rroot:
+            if rel.get("TargetMode") == "External":
+                continue
+            target = _resolve_zip_rel_target(owner_part, rel.get("Target", ""))
+            if target:
+                referenced_targets.add(target)
+
+    for name in list(items.keys()):
+        if name.startswith("word/media/") and name not in referenced_targets:
+            items.pop(name, None)
+
+
+def default_body_start_index(
+    children: Sequence,
+    heading_style_map: Dict[str, int],
+    *,
+    allow_missing_headings: bool = False,
+    paragraph_levels: Optional[Dict[int, int]] = None,
+    retain_pre_title_body: bool = False,
+) -> Tuple[Optional[int], Optional[int], str]:
+    """统一计算默认正文起点与实际截断起点，供预览与 ``generate_template`` 共用。
+
+    Returns:
+        ``(start_idx, cut_idx, reason)``，其中 reason 为
+        ``"first_heading1" | "fallback_heading" | "fallback_content" | "missing"``。
+    """
+    toc_indices = toc_element_indices(children)
+    reason = "first_heading1"
+    start_idx = _find_first_heading1(
+        list(children),
+        heading_style_map,
+        paragraph_levels=paragraph_levels,
+        exclude_indices=toc_indices,
+    )
+    if start_idx is None:
+        if allow_missing_headings:
+            start_idx = _find_first_heading(
+                list(children),
+                heading_style_map,
+                paragraph_levels=paragraph_levels,
+                exclude_indices=toc_indices,
+            )
+            if start_idx is not None:
+                reason = "fallback_heading"
+            else:
+                start_idx = _find_first_content(list(children), exclude_indices=toc_indices)
+                reason = "fallback_content"
+        else:
+            return None, None, "missing"
+
+    cut_idx = start_idx
+    if (
+        retain_pre_title_body
+        and start_idx is not None
+        and start_idx > 0
+        and _has_meaningful_content(children[:start_idx])
+    ):
+        pre_body_start = _find_pre_title_body_start(list(children), start_idx)
+        if pre_body_start < start_idx:
+            cut_idx = pre_body_start
+    return start_idx, cut_idx, reason
+
+
 def generate_template(
     source_docx: Union[str, Path],
     target_template: Union[str, Path],
@@ -213,24 +713,15 @@ def generate_template(
     paragraph_levels: Optional[Dict[int, int]] = None,
     split_policy: Optional[SplitPolicy] = None,
     retain_pre_title_body: bool = False,
+    cut_start_index: Optional[int] = None,
+    clean_auxiliary: bool = True,
+    prune_unreferenced_media: bool = False,
 ) -> TemplateMeta:
     """从源 DOCX 生成项目模板（任务 4.1）。
 
-    复制源文件到 ``target_template``，删除自第一个 Heading 1 起的正文可变内容
-    （保留 ``sectPr``），保留全部关系与媒体（复杂表格内嵌图片引用在重建时仍需
-    有效）。源文件永不被修改。
-
-    Args:
-        source_docx: 用户选择的源 DOCX 路径，文件名任意。
-        target_template: 目标模板路径，由调用方提供（通常位于暂存工作区）。
-        heading_style_map: 可选的用户样式映射覆盖（styleId -> 级别 1~6）；
-            传入时不自行解析 styles.xml，直接使用该映射定位第一个 Heading 1。
-
-    Returns:
-        模板元数据，含标题样式映射与正文样式。
-
-    Raises:
-        ValueError: 源文档缺少 body、Heading 1 或正文样式。
+    复制源文件到 ``target_template``，删除自 ``cut_start_index``（默认首个
+    非目录 Heading 1）起的正文可变内容，收集并保留截断点所属节属性，清理
+    旧目录缓存与清除区孤立辅助部件。源文件永不被修改。
     """
     src = Path(source_docx)
     out = Path(target_template)
@@ -247,11 +738,9 @@ def generate_template(
 
     root = parse_xml_safe(document_xml, "word/document.xml")
     body = root.find(_qn("body"))
-    if body is not None:
-        _unwrap_block_sdts(body)
     if body is None:
         raise ValueError("源文档 document.xml 缺少 w:body，无法生成模板。")
-    _unwrap_block_sdts(body)
+    children = normalize_template_body(body)
 
     user_heading_map: Optional[Dict[str, int]] = None
     if heading_style_map is None:
@@ -294,51 +783,64 @@ def generate_template(
         )
         paragraph_levels = build_paragraph_level_map(matches)
 
-    children = list(body)
-    start_idx = _find_first_heading1(children, heading_style_map, paragraph_levels=paragraph_levels)
-    if start_idx is None:
-        if allow_missing_headings:
-            start_idx = _find_first_heading(children, heading_style_map, paragraph_levels=paragraph_levels)
-            if start_idx is not None and not user_heading_map:
-                first_lvl = (
-                    (paragraph_levels or {}).get(start_idx)
-                    or _para_level(children[start_idx], heading_style_map)
-                )
-                if first_lvl and first_lvl > 1:
-                    offset = first_lvl - 1
-                    decisions = {
-                        max(1, lvl - offset): sid
-                        for lvl, sid in decisions.items()
-                        if lvl >= first_lvl
-                    }
-                    for lvl in range(1, 7):
-                        if lvl not in decisions:
-                            decisions[lvl] = 'Heading{0}'.format(lvl)
-            if start_idx is None:
-                start_idx = _find_first_content(children)
-        else:
+    if cut_start_index is not None:
+        if cut_start_index < 0 or cut_start_index > len(children):
+            raise ValueError(f"截断起始位置越界：{cut_start_index}（有效范围 0..{len(children)}）")
+        start_idx = cut_start_index
+        cut_idx = cut_start_index
+    else:
+        start_idx, cut_idx, reason = default_body_start_index(
+            children,
+            heading_style_map,
+            allow_missing_headings=allow_missing_headings,
+            paragraph_levels=paragraph_levels,
+            retain_pre_title_body=retain_pre_title_body,
+        )
+        if start_idx is None or cut_idx is None:
             raise ValueError("源文档未找到第一个 Heading 1，无法确定正文起点。")
+        if reason == "fallback_heading" and not user_heading_map:
+            first_lvl = (
+                (paragraph_levels or {}).get(start_idx)
+                or _para_level(children[start_idx], heading_style_map)
+            )
+            if first_lvl and first_lvl > 1:
+                offset = first_lvl - 1
+                decisions = {
+                    max(1, lvl - offset): sid
+                    for lvl, sid in decisions.items()
+                    if lvl >= first_lvl
+                }
+                for lvl in range(1, 7):
+                    if lvl not in decisions:
+                        decisions[lvl] = 'Heading{0}'.format(lvl)
 
-    cut_idx = start_idx
-    if retain_pre_title_body and start_idx is not None and start_idx > 0 and _has_meaningful_content(children[:start_idx]):
-        pre_body_start = _find_pre_title_body_start(children, start_idx)
-        if pre_body_start < start_idx:
-            cut_idx = pre_body_start
-
-    # 删除正文元素（从 cut_idx 开始，保留 sectPr）
-    removed = 0
+    # 先收集 cut_idx 所在节的有效 sectPr，再删除 cut_idx 起的正文内容
+    effective_sect_pr, is_body_direct_sect = _collect_effective_section_after_cut(children, cut_idx)
     for el in children[cut_idx:]:
         if _local_tag(el) == "sectPr":
             continue
         body.remove(el)
-        removed += 1
+    if effective_sect_pr is not None and not is_body_direct_sect:
+        for trailing_sect in list(body.findall(_qn("sectPr"))):
+            body.remove(trailing_sect)
+        body.append(effective_sect_pr)
 
-    new_xml = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    _clear_toc_caches(root)
+
     with zipfile.ZipFile(str(out), "r") as z:
         items = {n: z.read(n) for n in z.namelist()}
-    items["word/document.xml"] = new_xml
     if has_rels:
         items[rels_name] = rels_xml
+    if prune_unreferenced_media:
+        _prune_unreferenced_body_parts(items, root)
+    aux_roots: Dict[str, etree._Element] = {}
+    if clean_auxiliary:
+        aux_roots = _clean_auxiliary_parts(items, root)
+    if prune_unreferenced_media:
+        _finalize_pruned_media(items, aux_roots)
+
+    new_xml = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    items["word/document.xml"] = new_xml
     with zipfile.ZipFile(str(out), "w", zipfile.ZIP_DEFLATED) as z:
         for n, data in items.items():
             z.writestr(n, data)
@@ -346,7 +848,7 @@ def generate_template(
     return TemplateMeta(
         heading_styles=dict(heading_style_map),
         body_style=body_style,
-        body_start_index=start_idx,
+        body_start_index=cut_idx,
         heading_style_decisions=dict(decisions),
     )
 
@@ -406,9 +908,11 @@ def _find_first_heading1(
     children: List,
     heading_style_map: Dict[str, int],
     paragraph_levels: Optional[Dict[int, int]] = None,
+    exclude_indices: Optional[Set[int]] = None,
 ) -> Optional[int]:
+    skip = toc_element_indices(children) if exclude_indices is None else exclude_indices
     for i, el in enumerate(children):
-        if _local_tag(el) != 'p':
+        if i in skip or _local_tag(el) != 'p':
             continue
         lvl = (paragraph_levels or {}).get(i) if paragraph_levels else None
         if lvl is None:
@@ -423,9 +927,11 @@ def _find_first_heading(
     children: List,
     heading_style_map: Dict[str, int],
     paragraph_levels: Optional[Dict[int, int]] = None,
+    exclude_indices: Optional[Set[int]] = None,
 ) -> Optional[int]:
+    skip = toc_element_indices(children) if exclude_indices is None else exclude_indices
     for i, el in enumerate(children):
-        if _local_tag(el) != 'p':
+        if i in skip or _local_tag(el) != 'p':
             continue
         lvl = (paragraph_levels or {}).get(i) if paragraph_levels else None
         if lvl is None:
@@ -436,8 +942,11 @@ def _find_first_heading(
     return None
 
 
-def _find_first_content(children: List) -> int:
+def _find_first_content(children: List, exclude_indices: Optional[Set[int]] = None) -> int:
+    skip = toc_element_indices(children) if exclude_indices is None else exclude_indices
     for i, el in enumerate(children):
+        if i in skip:
+            continue
         local = _local_tag(el)
         if local == "tbl":
             return i

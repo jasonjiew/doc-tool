@@ -29,6 +29,7 @@ from doc_tool.application.effective_snapshot import (
 from doc_tool.domain.version import APP_VERSION
 from doc_tool.domain.export_diagnostics import (
     ExportDiagnostics,
+    desensitize_path,
     new_execution_id,
 )
 from doc_tool.application.intake_contract import (
@@ -39,6 +40,7 @@ from doc_tool.application.intake_contract import (
     FORMATS,
     SOURCE_MODE_CURRENT_BUFFER,
     SOURCE_MODE_SAVED,
+    SCOPE_CHAPTERS,
     SCOPE_KINDS,
     STATUS_CANCELLED,
     STATUS_FAILED,
@@ -50,6 +52,7 @@ from doc_tool.application.intake_contract import (
     ExportRequest,
     ExportScope,
     FormatResult,
+    TemplateSelection,
     format_label,
     fresh_output_path,
     new_round_id,
@@ -100,6 +103,8 @@ class ExportReport:
     diagnostics: Optional[Dict[str, Any]] = None
     diagnosticsPath: str = ""
     diagnosticsMdPath: str = ""
+    templateSelection: TemplateSelection = field(default_factory=TemplateSelection)
+    templateHash: str = ""
 
     # --- 查询 ---
 
@@ -131,10 +136,13 @@ class ExportReport:
     # --- 展示 ---
 
     def summary_lines(self, limit: int = 3) -> List[str]:
-        lines: List[str] = ["本轮范围：{0}（{1}）".format(
-            self.scope.describe(len(self.scope.chapters) or 0) if self.scopeKnown else "范围记录缺失",
-            "当前编辑内容" if self.sourceMode == SOURCE_MODE_CURRENT_BUFFER else "已保存版本",
-        )]
+        lines: List[str] = [
+            "本轮范围：{0}（{1}）".format(
+                self.scope.describe(len(self.scope.chapters) or 0) if self.scopeKnown else "范围记录缺失",
+                "当前编辑内容" if self.sourceMode == SOURCE_MODE_CURRENT_BUFFER else "已保存版本",
+            ),
+            "导出模板：{0}".format(self.templateSelection.display_label()),
+        ]
         for item in self.results:
             label = format_label(item.format)
             if item.usable:
@@ -192,6 +200,8 @@ class ExportReport:
             "diagnostics": self.diagnostics,
             "diagnosticsPath": self.diagnosticsPath,
             "diagnosticsMdPath": self.diagnosticsMdPath,
+            "templateSelection": self.templateSelection.to_dict(),
+            "templateHash": self.templateHash,
         }
 
     def to_dict(self) -> Dict[str, object]:
@@ -263,6 +273,10 @@ def read_export_index(path) -> Optional[ExportReport]:
         diagnostics=data.get("diagnostics"),
         diagnosticsPath=str(data.get("diagnosticsPath") or ""),
         diagnosticsMdPath=str(data.get("diagnosticsMdPath") or ""),
+        templateSelection=TemplateSelection.from_dict(
+            data.get("templateSelection") or data.get("template_selection")
+        ),
+        templateHash=str(data.get("templateHash") or ""),
     )
     return report
 
@@ -965,8 +979,12 @@ def run_project_export(
     if prior is not None:
         # 补原轮只恢复原输入；缺快照不能通过采集当前正文“修好”旧轮。
         request = replace(
-            request, project_root=str(project_root), scope=prior.scope,
-            source_mode=prior.sourceMode, output_name=prior.outputName or request.output_name,
+            request,
+            project_root=str(project_root),
+            scope=prior.scope,
+            source_mode=prior.sourceMode,
+            output_name=prior.outputName or request.output_name,
+            template_selection=prior.templateSelection or request.template_selection,
         )
         if origin_known:
             snapshot = _snapshot_from_prior(prior, request)
@@ -1000,6 +1018,7 @@ def run_project_export(
                 cancel_token=cancel_token,
                 variant_id=str(getattr(request, "variant_id", "") or ""),
                 expected_hashes=expected_hashes,
+                template_selection=request.effective_template_selection(),
             )
         except Exception as exc:
             fail_report = ExportReport(
@@ -1011,6 +1030,7 @@ def run_project_export(
                 scope=request.scope,
                 sourceMode=request.source_mode,
                 warnings=[str(exc)],
+                templateSelection=request.effective_template_selection(),
             )
             diag = ExportDiagnostics(
                 executionId=exec_id,
@@ -1063,6 +1083,8 @@ def run_project_export(
             sourceUpdated=snapshot.sourceUpdated,
             readonlyProject=snapshot.readonlyProject,
             warnings=list(snapshot.warnings) + list(getattr(snapshot, "variantWarnings", []) or []),
+            templateSelection=snapshot.templateSelection,
+            templateHash=snapshot.templateHash,
         )
         report.outputName = _output_stem(manifest, request, snapshot)
     if fallback_note:
@@ -1190,6 +1212,7 @@ def run_project_export(
         if note not in report.warnings:
             report.warnings.append(note)
     report.executionId = exec_id
+    tpl_sel = report.templateSelection
     diag = ExportDiagnostics(
         executionId=exec_id,
         roundId=report.roundId,
@@ -1200,6 +1223,16 @@ def run_project_export(
         message="本次导出执行完成（共 {0} 个格式）".format(len(report.results)),
         stages=[
             {"stage": "prepare", "status": "succeeded", "message": "正文与快照准备完成"},
+        ],
+        resources=[
+            {
+                "reference": tpl_sel.display_label(),
+                "source_kind": "template:{0}".format(tpl_sel.kind),
+                "resolved_path": desensitize_path(
+                    tpl_sel.saved_as_path or tpl_sel.template_path or "", str(project_root)
+                ),
+                "sha256": tpl_sel.template_sha256,
+            }
         ],
     )
     for r in report.results:
@@ -1264,7 +1297,7 @@ def _unavailable_original_result(fmt: str, previous: Optional[FormatResult]) -> 
 
 
 def _snapshot_from_prior(prior: ExportReport, request: ExportRequest) -> Optional[EffectiveSnapshot]:
-    """复用上一轮快照工作目录（补格式时保证仍用原轮内容）。"""
+    """复用上一轮快照工作目录（补格式时保证仍用原轮正文与冻结模板）。"""
     if not prior.snapshotWorkDir or not prior.roundId or not prior.captureId:
         return None
     work = Path(prior.snapshotWorkDir)
@@ -1273,9 +1306,19 @@ def _snapshot_from_prior(prior: ExportReport, request: ExportRequest) -> Optiona
     from doc_tool.domain.manifest import ProjectManifest
 
     try:
-        ProjectManifest.load(work)
+        work_manifest = ProjectManifest.load(work)
     except Exception:  # noqa: BLE001 - 旧快照不可读时保留已有成果及独立可补格式
         return None
+
+    # 校验原轮冻结的快照模板仍在且摘要未被篡改；缺失时绝不静默回退当前项目模板。
+    snap_tpl = work / "template" / "template.docx"
+    expected_tpl_sha = prior.templateHash or prior.templateSelection.template_sha256
+    if expected_tpl_sha:
+        if not snap_tpl.is_file() or sha256_file(snap_tpl) != expected_tpl_sha:
+            return None
+    elif not prior.templateSelection.is_project_default and not snap_tpl.is_file():
+        return None
+
     snapshot = EffectiveSnapshot(
         captureId=prior.captureId,
         scope=prior.scope,
@@ -1289,11 +1332,20 @@ def _snapshot_from_prior(prior: ExportReport, request: ExportRequest) -> Optiona
         warnings=list(prior.warnings),
         variantId=prior.variantId,
         variantApplied=prior.variantApplied,
+        templateSelection=prior.templateSelection,
+        templateHash=expected_tpl_sha,
+        headingStyles=dict(work_manifest.headingStyles or {}),
+        bodyStyle=work_manifest.bodyStyle or "",
     )
-    from doc_tool.application.effective_snapshot import discover_chapters
+    from doc_tool.application.effective_snapshot import discover_chapters, discover_export_chapters
 
     content_root = work / "content"
-    for rel_path, path in discover_chapters(content_root):
+    items = (
+        discover_export_chapters(content_root, manifest=work_manifest)
+        if prior.scope.kind == SCOPE_CHAPTERS
+        else discover_chapters(content_root)
+    )
+    for rel_path, path in items:
         snapshot.chapters.append(_chapter_stub(rel_path, path))
     return snapshot if snapshot.chapters else None
 
@@ -1329,6 +1381,7 @@ def retry_export_formats(
         project_root=report.projectRoot, formats=list(formats), scope=report.scope,
         source_mode=report.sourceMode, destination=report.destination,
         output_name=report.outputName, strict=report.strict,
+        template_selection=report.templateSelection,
     )
     if not effective.project_root:
         raise ValueError("补格式需要原轮项目位置：请从结果页或索引文件恢复报告。")

@@ -273,9 +273,13 @@ class ExportResultsView(QWidget):
             self._primary_btn.setVisible(True)
             self._primary_btn.setEnabled(True)
 
+        tpl_label = getattr(round_view, "template_label", "") or ""
+        tpl_line = "\n导出模板：{0}".format(tpl_label) if tpl_label else ""
         self._summary.setText(
-            "{0}\n输出位置：{1}".format(
-                round_view.summary_line(), round_view.destination or "（未记录）"
+            "{0}{1}\n输出位置：{2}".format(
+                round_view.summary_line(),
+                tpl_line,
+                round_view.destination or "（未记录）",
             )
         )
         unsaved = len(round_view.unsaved_chapters)

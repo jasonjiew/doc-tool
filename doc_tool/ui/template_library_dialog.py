@@ -134,13 +134,21 @@ class TemplateLibraryDialog(QDialog):
         project_root: object = "",
         project_chapters: Optional[List[object]] = None,
         project_writable: Optional[bool] = None,
+        selection_mode: bool = False,
         parent: Optional[QWidget] = None,
     ) -> None:
         if parent is None and isinstance(host, QWidget):
             parent = host
         super().__init__(parent)
+        self._selection_mode = bool(selection_mode)
+        self._selected_template_path: Optional[Path] = None
+        self._selected_template_entry: Optional[service.TemplateEntry] = None
         self.setObjectName("templateLibraryDialog")
-        self.setWindowTitle("本地模板目录（规范 / 模板 / 出稿）")
+        self.setWindowTitle(
+            "从本地模板库选择导出模板"
+            if self._selection_mode
+            else "本地模板目录（规范 / 模板 / 出稿）"
+        )
         self.setMinimumSize(880, 560)
         self._host = host
         self._project_root = str(project_root or "")
@@ -451,7 +459,15 @@ class TemplateLibraryDialog(QDialog):
         entry_id = item.data(Qt.ItemDataRole.UserRole)
         return self._library.get(str(entry_id))
 
+    def selected_template_path(self) -> Optional[Path]:
+        return self._selected_template_path
+
+    def selected_template_entry(self) -> Optional[service.TemplateEntry]:
+        return self._selected_template_entry
+
     def _primary_label(self, entry: service.TemplateEntry) -> str:
+        if self._selection_mode:
+            return "选用此模板"
         return _PRIMARY_LABELS.get(entry.use, "使用此条目…")
 
     def _on_selection_changed(self) -> None:
@@ -473,7 +489,12 @@ class TemplateLibraryDialog(QDialog):
             return
         self.details_view.setPlainText(self._details_text(entry))
         self.primary_btn.setText(self._primary_label(entry))
-        self.primary_btn.setEnabled(not entry.missing)
+        if self._selection_mode:
+            self.primary_btn.setEnabled(
+                not entry.missing and self._template_path_for(entry) is not None
+            )
+        else:
+            self.primary_btn.setEnabled(not entry.missing)
         self.relocate_btn.setEnabled(bool(entry.missing))
         self.copy_selected_btn.setEnabled(bool(entry.packRoot) and not entry.missing)
         self.open_source_btn.setEnabled(
@@ -544,6 +565,15 @@ class TemplateLibraryDialog(QDialog):
         entry = self.selected_entry()
         if entry is None:
             self.set_status("请先选择一条模板/规范条目。")
+            return
+        if self._selection_mode:
+            tpl = self._template_path_for(entry)
+            if entry.missing or tpl is None or not tpl.is_file():
+                self.set_status("所选条目不包含可用的 .docx 底模文件，请选择其他模板条目或先重新定位来源。")
+                return
+            self._selected_template_path = tpl
+            self._selected_template_entry = entry
+            self.accept()
             return
         if entry.use == service.USE_SKELETON:
             self._create_project(entry)

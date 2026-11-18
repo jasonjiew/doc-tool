@@ -60,6 +60,17 @@ SCOPE_CURRENT_CHAPTER = "current-chapter"
 SCOPE_CHAPTERS = "chapters"
 SCOPE_KINDS = (SCOPE_PROJECT, SCOPE_CURRENT_CHAPTER, SCOPE_CHAPTERS)
 
+# --- 导出模板来源 -----------------------------------------------------------
+
+TEMPLATE_KIND_PROJECT = "project"
+TEMPLATE_KIND_EXISTING = "existing"
+TEMPLATE_KIND_GENERATED = "generated"
+TEMPLATE_KINDS = (
+    TEMPLATE_KIND_PROJECT,
+    TEMPLATE_KIND_EXISTING,
+    TEMPLATE_KIND_GENERATED,
+)
+
 # --- 出稿格式 ---------------------------------------------------------------
 
 FORMAT_DOCX = "docx"
@@ -714,6 +725,94 @@ class ExportScope:
 
 
 @dataclass
+class TemplateSelection:
+    """本轮导出所使用的模板来源，随请求/快照/结果共同持久化。"""
+
+    kind: str = TEMPLATE_KIND_PROJECT
+    template_path: str = ""
+    template_sha256: str = ""
+    template_name: str = ""
+    source_docx: str = ""
+    source_sha256: str = ""
+    cut_start_index: Optional[int] = None
+    start_reason: str = ""
+    heading_styles: Dict[int, str] = field(default_factory=dict)
+    body_style: str = ""
+    saved_as_path: str = ""
+
+    def __post_init__(self) -> None:
+        if self.kind not in TEMPLATE_KINDS:
+            self.kind = TEMPLATE_KIND_PROJECT
+        self.template_path = str(self.template_path or "")
+        self.template_sha256 = str(self.template_sha256 or "")
+        self.template_name = str(self.template_name or "")
+        if not self.template_name and self.template_path:
+            self.template_name = Path(self.template_path).name
+        self.source_docx = str(self.source_docx or "")
+        self.source_sha256 = str(self.source_sha256 or "")
+        if self.cut_start_index is not None:
+            self.cut_start_index = int(self.cut_start_index)
+        self.start_reason = str(self.start_reason or "")
+        self.body_style = str(self.body_style or "")
+        self.saved_as_path = str(self.saved_as_path or "")
+        normalized_headings: Dict[int, str] = {}
+        for key, value in (self.heading_styles or {}).items():
+            try:
+                lvl = int(key)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= lvl <= 9 and str(value or "").strip():
+                normalized_headings[lvl] = str(value).strip()
+        self.heading_styles = normalized_headings
+
+    @property
+    def is_project_default(self) -> bool:
+        return self.kind == TEMPLATE_KIND_PROJECT
+
+    def display_label(self) -> str:
+        if self.kind == TEMPLATE_KIND_PROJECT:
+            return "项目模板{0}".format(
+                "（{0}）".format(self.template_name) if self.template_name else ""
+            )
+        if self.kind == TEMPLATE_KIND_GENERATED:
+            base = (
+                self.template_name
+                or (Path(self.saved_as_path).name if self.saved_as_path else "")
+                or (Path(self.source_docx).name if self.source_docx else "从 Word 生成模板")
+            )
+            return "从 Word 生成：{0}".format(base)
+        return "已有模板：{0}".format(
+            self.template_name or (Path(self.template_path).name if self.template_path else "未指定")
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = asdict(self)
+        data["heading_styles"] = {str(k): v for k, v in sorted(self.heading_styles.items())}
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "TemplateSelection":
+        if not data:
+            return cls()
+        raw_cut = data.get("cut_start_index")
+        if raw_cut is None:
+            raw_cut = data.get("cutStartIndex")
+        return cls(
+            kind=str(data.get("kind") or TEMPLATE_KIND_PROJECT),
+            template_path=str(data.get("template_path") or data.get("templatePath") or ""),
+            template_sha256=str(data.get("template_sha256") or data.get("templateSha256") or ""),
+            template_name=str(data.get("template_name") or data.get("templateName") or ""),
+            source_docx=str(data.get("source_docx") or data.get("sourceDocx") or ""),
+            source_sha256=str(data.get("source_sha256") or data.get("sourceSha256") or ""),
+            cut_start_index=int(raw_cut) if raw_cut is not None else None,
+            start_reason=str(data.get("start_reason") or data.get("startReason") or ""),
+            heading_styles=dict(data.get("heading_styles") or data.get("headingStyles") or {}),
+            body_style=str(data.get("body_style") or data.get("bodyStyle") or ""),
+            saved_as_path=str(data.get("saved_as_path") or data.get("savedAsPath") or ""),
+        )
+
+
+@dataclass
 class ExportRequest:
     """统一出稿请求（最小契约；CORE-F 在此基础上补执行细节）。"""
 
@@ -737,6 +836,8 @@ class ExportRequest:
     document_name: Optional[str] = None
     document_version: Optional[str] = None
     document_properties: Dict[str, str] = field(default_factory=dict)
+    #: 本轮使用的模板来源；缺省/None 时按项目当前模板导出（向后兼容旧请求）。
+    template_selection: Optional[TemplateSelection] = None
 
     def __post_init__(self) -> None:
         self.formats = normalize_formats(self.formats) or [FORMAT_DOCX]
@@ -746,10 +847,18 @@ class ExportRequest:
             self.document_properties = {}
         else:
             self.document_properties = dict(self.document_properties)
+        if isinstance(self.template_selection, dict):
+            self.template_selection = TemplateSelection.from_dict(self.template_selection)
+
+    def effective_template_selection(self) -> TemplateSelection:
+        return self.template_selection if self.template_selection is not None else TemplateSelection()
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
         data["scope"] = self.scope.to_dict()
+        data["template_selection"] = (
+            self.template_selection.to_dict() if self.template_selection is not None else None
+        )
         return data
 
     @property
@@ -759,6 +868,9 @@ class ExportRequest:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ExportRequest":
         data = data or {}
+        raw_tpl = data.get("template_selection")
+        if raw_tpl is None:
+            raw_tpl = data.get("templateSelection")
         return cls(
             variant_id=str(data.get("variant_id") or data.get("variantId") or ""),
             project_root=str(data.get("project_root") or ""),
@@ -777,6 +889,9 @@ class ExportRequest:
             strict=bool(data.get("strict", False)),
             include_original=bool(data.get("include_original", False)),
             capture_id=str(data.get("capture_id") or ""),
+            template_selection=(
+                TemplateSelection.from_dict(raw_tpl) if isinstance(raw_tpl, dict) else None
+            ),
         )
 
 

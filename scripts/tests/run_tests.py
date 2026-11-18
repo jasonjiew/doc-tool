@@ -209,6 +209,7 @@ DEFAULT_TESTS = [
     "test_export_results_refresh_action.py",
     "test_wps_word_refresh_guard.py",
     "test_hidden_process.py",
+    "test_export_template_from_word.py",
 ]
 
 

@@ -74,9 +74,17 @@ def collect_export_settings_context(
     active_chapter: Optional[str] = None,
 ) -> Dict[str, Any]:
     """收集导出设置对话框与 CLI 检查所需的完整上下文。"""
-    from doc_tool.application.effective_snapshot import discover_chapters
+    from doc_tool.application.effective_snapshot import (
+        discover_chapters,
+        discover_export_chapters,
+    )
 
     chapters = []
+    selectable_chapters = []
+    project_template_path = ""
+    project_template_name = ""
+    project_heading_styles: Dict[int, str] = {}
+    project_body_style = ""
     variants = []
     document_properties = {}
     property_notice = ""
@@ -93,8 +101,12 @@ def collect_export_settings_context(
         saved_ver = getattr(manifest, "documentVersion", "") or ""
         doc_ver = resolve_effective_export_version(manifest, summary.paths) or saved_ver
 
+        project_heading_styles = dict(getattr(manifest, "headingStyles", {}) or {})
+        project_body_style = getattr(manifest, "bodyStyle", "") or ""
         template_path = summary.paths.template_docx
         if template_path.exists():
+            project_template_path = str(template_path)
+            project_template_name = template_path.name
             try:
                 from doc_tool.application.export.document_properties import (
                     inspect_document_properties,
@@ -117,8 +129,15 @@ def collect_export_settings_context(
                 summary.manifest.relative_content_root()
             )
             chapters = [rel for rel, _path in discover_chapters(content_root)]
+            selectable_chapters = [
+                rel
+                for rel, _path in discover_export_chapters(
+                    content_root, manifest=summary.manifest
+                )
+            ]
         except Exception:  # noqa: BLE001
             chapters = []
+            selectable_chapters = list(chapters)
 
         try:
             from doc_tool.application.content.variants import VariantsConfig
@@ -135,6 +154,11 @@ def collect_export_settings_context(
         "project_root": str(getattr(summary, "project_root", "") or ""),
         "destination": str(summary.paths.output_dir) if summary is not None else "",
         "chapters": chapters,
+        "selectable_chapters": selectable_chapters or chapters,
+        "project_template_path": project_template_path,
+        "project_template_name": project_template_name,
+        "project_heading_styles": project_heading_styles,
+        "project_body_style": project_body_style,
         "current_chapter": active_chapter or "",
         "unsaved_count": buf_count,
         "variants": variants,
