@@ -15,16 +15,21 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -35,7 +40,9 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
+    QSplitter,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -199,7 +206,8 @@ class ExportSettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("导出设置")
-        self.resize(760, 720)
+        self.resize(960, 680)
+        self.setMinimumSize(620, 520)
         self._project_root = str(project_root or "")
         self._chapters = list(
             selectable_chapters if selectable_chapters is not None else (chapters or [])
@@ -246,74 +254,136 @@ class ExportSettingsDialog(QDialog):
 
         outer_layout = QVBoxLayout(self)
         outer_layout.setContentsMargins(12, 12, 12, 12)
-        outer_layout.setSpacing(12)
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        content = QWidget(scroll)
-        scroll.setWidget(content)
-        outer_layout.addWidget(scroll, 1)
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(10)
+
         self._recovery_notice = QLabel(str(notice), self)
+        self._recovery_notice.setObjectName("exportRecoveryNotice")
+        self._recovery_notice.setProperty("statusTone", "warning")
         self._recovery_notice.setWordWrap(True)
         self._recovery_notice.setVisible(bool(notice))
-        layout.addWidget(self._recovery_notice)
-        layout.setSpacing(12)
+        outer_layout.addWidget(self._recovery_notice)
+
+        # --- 双栏主工作区：左栏（模板 / 输出与来源 / 高级），右栏（范围与章节筛选） ---
+        splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        splitter.setObjectName("exportSettingsSplitter")
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(8)
+        outer_layout.addWidget(splitter, 1)
+
+        left_scroll = QScrollArea(splitter)
+        left_scroll.setObjectName("exportLeftScrollArea")
+        left_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setMinimumWidth(338)
+        left_content = QWidget(left_scroll)
+        left_content.setObjectName("exportLeftContent")
+        left_layout = QVBoxLayout(left_content)
+        left_layout.setContentsMargins(0, 0, 6, 0)
+        left_layout.setSpacing(10)
+        left_scroll.setWidget(left_content)
 
         # =====================================================================
-        # 基础常用项（优先呈现，可直接开始）
+        # 左栏 Card 1：导出模板与边界预览
         # =====================================================================
+        self._template_card = self._make_card("exportTemplateCard", left_content)
+        tpl_card_layout = QVBoxLayout(self._template_card)
+        tpl_card_layout.setContentsMargins(12, 10, 12, 10)
+        tpl_card_layout.setSpacing(8)
 
-        # --- 导出模板 ---
-        layout.addWidget(self._section_label("导出模板"))
-        tpl_row = QHBoxLayout()
-        self._template_mode_combo = QComboBox(self)
+        tpl_hdr = QHBoxLayout()
+        tpl_hdr.addWidget(self._section_label("1. 导出模板"))
+        tpl_hdr.addStretch(1)
+        self._template_current_label = QLabel("", self._template_card)
+        self._template_current_label.setObjectName("exportTemplateCurrentLabel")
+        self._template_current_label.setProperty("pill", True)
+        self._template_current_label.setProperty("pillTone", "muted")
+        self._template_current_label.setWordWrap(False)
+        tpl_hdr.addWidget(self._template_current_label)
+        tpl_card_layout.addLayout(tpl_hdr)
+
+        # 保留隐藏 ComboBox 以 100% 兼容既有接口与测试，同时以 3 选 1 分段按钮直观呈现
+        self._template_mode_combo = QComboBox(self._template_card)
         self._template_mode_combo.setObjectName("exportTemplateModeCombo")
         self._template_mode_combo.addItem("使用项目模板", TEMPLATE_KIND_PROJECT)
         self._template_mode_combo.addItem("选择已有模板", TEMPLATE_KIND_EXISTING)
         self._template_mode_combo.addItem("从 Word 生成模板", TEMPLATE_KIND_GENERATED)
+        self._template_mode_combo.setVisible(False)
         self._template_mode_combo.currentIndexChanged.connect(self._on_template_mode_changed)
-        tpl_row.addWidget(self._template_mode_combo, 1)
 
-        self._pick_existing_file_btn = QPushButton("选择模板文件…", self)
+        tpl_seg_layout, self._template_mode_group, self._template_mode_buttons = self._build_segmented_group(
+            (
+                (TEMPLATE_KIND_PROJECT, "项目模板"),
+                (TEMPLATE_KIND_EXISTING, "已有模板"),
+                (TEMPLATE_KIND_GENERATED, "生成模板"),
+            ),
+            self._template_mode_combo,
+            self._template_card,
+            prefix="exportTplModeBtn",
+        )
+        self._template_mode_buttons[TEMPLATE_KIND_PROJECT].setToolTip(
+            "使用当前项目默认模板（template/template.docx）"
+        )
+        self._template_mode_buttons[TEMPLATE_KIND_EXISTING].setToolTip(
+            "选择已有 .docx 模板文件或从模板库选取"
+        )
+        self._template_mode_buttons[TEMPLATE_KIND_GENERATED].setToolTip(
+            "从任意 Word (.docx) 清除正文并生成导出模板"
+        )
+        tpl_card_layout.addLayout(tpl_seg_layout)
+
+        self._tpl_project_hint = QLabel(
+            "默认沿用当前项目 template/template.docx 的封面、目录、页眉页脚与标题样式。",
+            self._template_card,
+        )
+        self._tpl_project_hint.setObjectName("statusMuted")
+        self._tpl_project_hint.setWordWrap(True)
+        tpl_card_layout.addWidget(self._tpl_project_hint)
+
+        self._tpl_existing_row = QWidget(self._template_card)
+        existing_row_layout = QHBoxLayout(self._tpl_existing_row)
+        existing_row_layout.setContentsMargins(0, 2, 0, 0)
+        existing_row_layout.setSpacing(6)
+        self._pick_existing_file_btn = QPushButton("选择模板文件…", self._tpl_existing_row)
         self._pick_existing_file_btn.setObjectName("exportPickExistingTemplateBtn")
+        self._pick_existing_file_btn.setProperty("btnRole", "secondary")
         self._pick_existing_file_btn.clicked.connect(self._on_pick_existing_file)
-        tpl_row.addWidget(self._pick_existing_file_btn)
+        existing_row_layout.addWidget(self._pick_existing_file_btn)
 
-        self._pick_library_btn = QPushButton("从模板库选择…", self)
+        self._pick_library_btn = QPushButton("从模板库选择…", self._tpl_existing_row)
         self._pick_library_btn.setObjectName("exportPickLibraryTemplateBtn")
+        self._pick_library_btn.setProperty("btnRole", "secondary")
         self._pick_library_btn.clicked.connect(self._on_pick_from_library)
-        tpl_row.addWidget(self._pick_library_btn)
+        existing_row_layout.addWidget(self._pick_library_btn)
+        existing_row_layout.addStretch(1)
+        self._tpl_existing_row.setVisible(False)
+        tpl_card_layout.addWidget(self._tpl_existing_row)
 
-        self._pick_source_word_btn = QPushButton("选择 Word 并预览起点…", self)
-        self._pick_source_word_btn.setObjectName("exportPickWordSourceBtn")
-        self._pick_source_word_btn.clicked.connect(self._on_pick_source_word)
-        tpl_row.addWidget(self._pick_source_word_btn)
-
-        self._save_generated_btn = QPushButton("另存为独立模板…", self)
-        self._save_generated_btn.setObjectName("exportSaveGeneratedTemplateBtn")
-        self._save_generated_btn.setEnabled(False)
-        self._save_generated_btn.clicked.connect(self._on_save_generated_template)
-        tpl_row.addWidget(self._save_generated_btn)
-        layout.addLayout(tpl_row)
-
-        self._template_current_label = QLabel("", self)
-        self._template_current_label.setObjectName("exportTemplateCurrentLabel")
-        self._template_current_label.setWordWrap(True)
-        layout.addWidget(self._template_current_label)
-
-        self._template_status_label = QLabel("", self)
-        self._template_status_label.setObjectName("exportTemplateStatusLabel")
-        self._template_status_label.setProperty("statusTone", "info")
-        self._template_status_label.setWordWrap(True)
-        self._template_status_label.setVisible(False)
-        layout.addWidget(self._template_status_label)
-
-        self._word_preview_panel = QGroupBox("从 Word 提取模板与正文清除边界", self)
+        self._word_preview_panel = QWidget(self._template_card)
         self._word_preview_panel.setObjectName("exportWordPreviewPanel")
         preview_layout = QVBoxLayout(self._word_preview_panel)
+        preview_layout.setContentsMargins(0, 2, 0, 0)
+        preview_layout.setSpacing(6)
+
+        word_src_row = QHBoxLayout()
+        word_src_row.setSpacing(6)
+        self._pick_source_word_btn = QPushButton("选择 Word…", self._word_preview_panel)
+        self._pick_source_word_btn.setObjectName("exportPickWordSourceBtn")
+        self._pick_source_word_btn.setProperty("btnRole", "secondary")
+        self._pick_source_word_btn.setToolTip("选择任意 .docx 作为来源，预览并调整正文清除起点")
+        self._pick_source_word_btn.clicked.connect(self._on_pick_source_word)
+        word_src_row.addWidget(self._pick_source_word_btn)
+
+        self._save_generated_btn = QPushButton("另存为独立模板…", self._word_preview_panel)
+        self._save_generated_btn.setObjectName("exportSaveGeneratedTemplateBtn")
+        self._save_generated_btn.setProperty("btnRole", "compact")
+        self._save_generated_btn.setEnabled(False)
+        self._save_generated_btn.clicked.connect(self._on_save_generated_template)
+        word_src_row.addWidget(self._save_generated_btn)
+        word_src_row.addStretch(1)
+        preview_layout.addLayout(word_src_row)
+
         self._boundary_summary_label = QLabel(
-            "选择任意 .docx 文档后，将识别并预览待清除的旧正文起点，支持手动点击列表调整。",
+            "选择任意 .docx 后自动识别正文首个一级标题；点击下方条目可调整清除起点。",
             self._word_preview_panel,
         )
         self._boundary_summary_label.setWordWrap(True)
@@ -322,121 +392,126 @@ class ExportSettingsDialog(QDialog):
 
         self._boundary_list = QListWidget(self._word_preview_panel)
         self._boundary_list.setObjectName("exportWordBoundaryList")
-        self._boundary_list.setMinimumHeight(130)
-        self._boundary_list.setMaximumHeight(190)
+        self._boundary_list.setAlternatingRowColors(True)
+        self._boundary_list.setMinimumHeight(140)
+        self._boundary_list.setMaximumHeight(210)
         self._boundary_list.currentRowChanged.connect(self._on_boundary_row_selected)
         preview_layout.addWidget(self._boundary_list)
 
         preview_actions = QHBoxLayout()
+        preview_actions.setSpacing(6)
         self._use_default_cut_btn = QPushButton("恢复默认起点", self._word_preview_panel)
         self._use_default_cut_btn.setObjectName("exportUseDefaultBoundaryBtn")
+        self._use_default_cut_btn.setProperty("btnRole", "compact")
         self._use_default_cut_btn.setEnabled(False)
         self._use_default_cut_btn.clicked.connect(self._on_restore_default_boundary)
         preview_actions.addWidget(self._use_default_cut_btn)
 
-        self._generate_template_btn = QPushButton("生成并选用此模板", self._word_preview_panel)
-        self._generate_template_btn.setObjectName("exportGenerateTemplateBtn")
-        self._generate_template_btn.setEnabled(False)
-        self._generate_template_btn.clicked.connect(self._on_generate_template_clicked)
-        preview_actions.addWidget(self._generate_template_btn)
-
         self._cancel_template_task_btn = QPushButton("取消操作", self._word_preview_panel)
         self._cancel_template_task_btn.setObjectName("exportCancelTemplateTaskBtn")
+        self._cancel_template_task_btn.setProperty("btnRole", "compact")
         self._cancel_template_task_btn.setVisible(False)
         self._cancel_template_task_btn.clicked.connect(self._cancel_running_template_task)
         preview_actions.addWidget(self._cancel_template_task_btn)
         preview_actions.addStretch(1)
+
+        self._generate_template_btn = QPushButton("生成并选用此模板", self._word_preview_panel)
+        self._generate_template_btn.setObjectName("exportGenerateTemplateBtn")
+        self._generate_template_btn.setProperty("btnRole", "secondary")
+        self._generate_template_btn.setEnabled(False)
+        self._generate_template_btn.clicked.connect(self._on_generate_template_clicked)
+        preview_actions.addWidget(self._generate_template_btn)
         preview_layout.addLayout(preview_actions)
         self._word_preview_panel.setVisible(False)
-        layout.addWidget(self._word_preview_panel)
+        tpl_card_layout.addWidget(self._word_preview_panel)
 
-        # --- 放在哪里 ---
-        layout.addWidget(self._section_label("放在哪里"))
-        dest_row = QHBoxLayout()
-        self._destination_entry = QLineEdit(self)
+        self._template_status_label = QLabel("", self._template_card)
+        self._template_status_label.setObjectName("exportTemplateStatusLabel")
+        self._template_status_label.setProperty("statusTone", "neutral")
+        self._template_status_label.setWordWrap(True)
+        self._template_status_label.setVisible(False)
+        tpl_card_layout.addWidget(self._template_status_label)
+        left_layout.addWidget(self._template_card)
+
+        # =====================================================================
+        # 左栏 Card 2：输出与内容来源（紧凑表单）
+        # =====================================================================
+        self._output_card = self._make_card("exportOutputCard", left_content)
+        out_card_layout = QVBoxLayout(self._output_card)
+        out_card_layout.setContentsMargins(12, 10, 12, 10)
+        out_card_layout.setSpacing(8)
+        out_card_layout.addWidget(self._section_label("2. 输出与内容"))
+
+        out_form = QFormLayout()
+        out_form.setContentsMargins(0, 0, 0, 0)
+        out_form.setHorizontalSpacing(10)
+        out_form.setVerticalSpacing(8)
+        out_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        out_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
+        formats_container = QWidget(self._output_card)
+        formats_box_layout = QVBoxLayout(formats_container)
+        formats_box_layout.setContentsMargins(0, 0, 0, 0)
+        formats_box_layout.setSpacing(4)
+        formats_grid = QGridLayout()
+        formats_grid.setContentsMargins(0, 0, 0, 0)
+        formats_grid.setHorizontalSpacing(14)
+        formats_grid.setVerticalSpacing(4)
+        self._format_boxes = {}
+        for idx, fmt in enumerate(FORMAT_CHOICES):
+            box = QCheckBox(format_label(fmt), formats_container)
+            box.setChecked(fmt == FORMAT_DOCX)
+            box.toggled.connect(self._refresh_summary)
+            self._format_boxes[fmt] = box
+            formats_grid.addWidget(box, idx // 2, idx % 2)
+        formats_grid.setColumnStretch(2, 1)
+        formats_box_layout.addLayout(formats_grid)
+
+        self._filename_preview = QLabel("", formats_container)
+        self._filename_preview.setProperty("strong", True)
+        self._filename_preview.setWordWrap(True)
+        formats_box_layout.addWidget(self._filename_preview)
+
+        self._format_hint = QLabel(
+            "PDF 需要本机可用的转换环境；缺少时其它格式仍会生成并单独标注。",
+            formats_container,
+        )
+        self._format_hint.setObjectName("statusMuted")
+        self._format_hint.setWordWrap(True)
+        formats_box_layout.addWidget(self._format_hint)
+        out_form.addRow("导出格式", formats_container)
+
+        dest_container = QWidget(self._output_card)
+        dest_row = QHBoxLayout(dest_container)
+        dest_row.setContentsMargins(0, 0, 0, 0)
+        dest_row.setSpacing(6)
+        self._destination_entry = QLineEdit(dest_container)
         self._destination_entry.setText(str(destination or ""))
         self._destination_entry.setPlaceholderText("默认项目 output 目录")
         self._destination_entry.textChanged.connect(self._refresh_summary)
         dest_row.addWidget(self._destination_entry, 1)
-        pick_btn = QDialogButtonBox(self)
-        browse = pick_btn.addButton("选择目录…", QDialogButtonBox.ButtonRole.ActionRole)
-        browse.clicked.connect(self._pick_destination)
-        dest_row.addWidget(pick_btn)
-        layout.addLayout(dest_row)
+        browse_btn = QPushButton("选择目录…", dest_container)
+        browse_btn.setObjectName("exportBrowseDestinationBtn")
+        browse_btn.setProperty("btnRole", "compact")
+        browse_btn.clicked.connect(self._pick_destination)
+        dest_row.addWidget(browse_btn)
+        out_form.addRow("输出目录", dest_container)
 
-        name_row = QHBoxLayout()
-        name_row.addWidget(QLabel("文件名（可选）：", self))
-        self._name_entry = QLineEdit(self)
+        self._name_entry = QLineEdit(self._output_card)
         self._name_entry.setPlaceholderText("留空＝按文档编号与版本自动命名")
         self._name_entry.setToolTip("留空使用文件编号、文件名称和版本；遇到同名文件时自动使用新文件名。")
         self._name_entry.textChanged.connect(self._refresh_summary)
-        name_row.addWidget(self._name_entry, 1)
-        layout.addLayout(name_row)
+        out_form.addRow("文件名", self._name_entry)
 
-        # --- 导出范围 ---
-        layout.addWidget(self._section_label("导出范围"))
-        scope_row = QHBoxLayout()
-        self._scope_combo = QComboBox(self)
-        self._scope_combo.addItem("整份文档", SCOPE_PROJECT)
-        self._scope_combo.addItem(
-            "当前章：{0}".format(Path(self._current_chapter).name or "（未打开章节）"),
-            SCOPE_CURRENT_CHAPTER,
+        source_container = QWidget(self._output_card)
+        source_col = QVBoxLayout(source_container)
+        source_col.setContentsMargins(0, 0, 0, 0)
+        source_col.setSpacing(4)
+        self._source_combo = QComboBox(source_container)
+        self._source_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        self._scope_combo.addItem("所选章节", SCOPE_CHAPTERS)
-        self._scope_combo.currentIndexChanged.connect(self._on_scope_changed)
-        scope_row.addWidget(self._scope_combo, 1)
-        layout.addLayout(scope_row)
-
-        self._chapter_toolbar = QWidget(self)
-        self._chapter_toolbar.setObjectName("exportChapterToolbar")
-        chap_bar = QHBoxLayout(self._chapter_toolbar)
-        chap_bar.setContentsMargins(0, 0, 0, 0)
-        chap_bar.setSpacing(6)
-        self._chapter_search = QLineEdit(self._chapter_toolbar)
-        self._chapter_search.setObjectName("exportChapterSearch")
-        self._chapter_search.setClearButtonEnabled(True)
-        self._chapter_search.setPlaceholderText("按章节标题或路径搜索（跨筛选保留已勾选项）…")
-        self._chapter_search.textChanged.connect(self._filter_chapter_list)
-        chap_bar.addWidget(self._chapter_search, 1)
-
-        self._check_filtered_btn = QPushButton("勾选筛选结果", self._chapter_toolbar)
-        self._check_filtered_btn.setObjectName("exportCheckFilteredBtn")
-        self._check_filtered_btn.clicked.connect(lambda: self._check_filtered_chapters(True))
-        chap_bar.addWidget(self._check_filtered_btn)
-
-        self._uncheck_filtered_btn = QPushButton("取消筛选结果", self._chapter_toolbar)
-        self._uncheck_filtered_btn.setObjectName("exportUncheckFilteredBtn")
-        self._uncheck_filtered_btn.clicked.connect(lambda: self._check_filtered_chapters(False))
-        chap_bar.addWidget(self._uncheck_filtered_btn)
-        self._chapter_toolbar.setVisible(False)
-        layout.addWidget(self._chapter_toolbar)
-
-        self._chapter_list = QListWidget(self)
-        self._chapter_list.setObjectName("exportChapterList")
-        self._chapter_list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
-        for chapter in self._chapters:
-            display = (
-                "{0}（章前言 / _index.md）".format(
-                    Path(chapter).parent.as_posix() if Path(chapter).parent.as_posix() != "." else "根目录"
-                )
-                if Path(chapter).name.lower() == "_index.md"
-                else chapter
-            )
-            item = QListWidgetItem(display, self._chapter_list)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Unchecked)
-            item.setData(Qt.ItemDataRole.UserRole, chapter)
-        self._chapter_list.itemChanged.connect(lambda _i: self._refresh_summary())
-        self._chapter_list.setVisible(False)
-        layout.addWidget(self._chapter_list, 2)
-        self._chapter_hint = QLabel("", self)
-        self._chapter_hint.setObjectName("statusMuted")
-        self._chapter_hint.setWordWrap(True)
-        layout.addWidget(self._chapter_hint)
-
-        # --- 内容来源 ---
-        layout.addWidget(self._section_label("内容来源"))
-        self._source_combo = QComboBox(self)
+        self._source_combo.setMinimumContentsLength(10)
         if self._conflicts:
             self._source_combo.addItem("请选择内容来源（检测到外部与窗口修改冲突）", "")
             self._source_combo.addItem("采用窗口修改（未纳入外部磁盘修改）", SOURCE_MODE_CURRENT_BUFFER)
@@ -450,41 +525,19 @@ class ExportSettingsDialog(QDialog):
                 if idx >= 0:
                     self._source_combo.setCurrentIndex(idx)
         self._source_combo.currentIndexChanged.connect(self._on_source_changed)
-        layout.addWidget(self._source_combo)
-        self._source_hint = QLabel("", self)
+        source_col.addWidget(self._source_combo)
+        self._source_hint = QLabel("", source_container)
         self._source_hint.setObjectName("statusMuted")
         self._source_hint.setWordWrap(True)
-        layout.addWidget(self._source_hint)
-
-        # --- 导出格式 ---
-        layout.addWidget(self._section_label("导出格式"))
-        formats_row = QHBoxLayout()
-        self._format_boxes = {}
-        for fmt in FORMAT_CHOICES:
-            box = QCheckBox(format_label(fmt), self)
-            box.setChecked(fmt == FORMAT_DOCX)
-            box.toggled.connect(self._refresh_summary)
-            self._format_boxes[fmt] = box
-            formats_row.addWidget(box)
-        formats_row.addStretch(1)
-        layout.addLayout(formats_row)
-
-        self._filename_preview = QLabel("", self)
-        self._filename_preview.setWordWrap(True)
-        layout.addWidget(self._filename_preview)
-
-        self._format_hint = QLabel(
-            "PDF 需要本机可用的转换环境；缺少时其它格式仍会生成并单独标注。",
-            self,
-        )
-        self._format_hint.setObjectName("statusMuted")
-        self._format_hint.setWordWrap(True)
-        layout.addWidget(self._format_hint)
+        source_col.addWidget(self._source_hint)
+        out_form.addRow("内容来源", source_container)
+        out_card_layout.addLayout(out_form)
+        left_layout.addWidget(self._output_card)
 
         # =====================================================================
-        # 高级设置（默认折叠：文档属性、域刷新、排版细节）
+        # 左栏 Card 3：高级设置（默认折叠）
         # =====================================================================
-        self._advanced_box = QGroupBox("高级设置（默认折叠）", self)
+        self._advanced_box = QGroupBox("高级设置（默认折叠）", left_content)
         self._advanced_box.setCheckable(True)
         self._advanced_box.setChecked(False)
         advanced_wrapper = QVBoxLayout(self._advanced_box)
@@ -496,9 +549,7 @@ class ExportSettingsDialog(QDialog):
         self._advanced_box.toggled.connect(self._on_advanced_toggled)
 
         # Word 字段刷新
-        self._refresh_box = QCheckBox("启用 Word 字段刷新（更新 TOC 目录、NUMPAGES 页码与域代码）", self._advanced_box)
-        # WPS 接管 Word.Application 时刷新不可靠：默认关闭，改用静态目录
-        # （条目正确、页码待刷新），用户仍可手动勾选。
+        self._refresh_box = QCheckBox("启用 Word 字段刷新", self._advanced_box)
         self._refresh_box.setChecked(bool(refresh_default))
         self._refresh_box.setToolTip("使用本机 Microsoft Word 刷新文档目录、页码及文档属性域；若当前机器未安装 Word 可取消勾选")
         self._refresh_box.toggled.connect(self._refresh_summary)
@@ -506,17 +557,20 @@ class ExportSettingsDialog(QDialog):
 
         # 文档属性设置（文件编号、名称、版本及 DOCPROPERTY 域）
         if self._has_document_fields:
-            prop_group = QGroupBox("文档属性设置（DOCPROPERTY 域代码与模板属性）", self._advanced_box)
+            prop_group = QGroupBox("文档属性设置", self._advanced_box)
+            prop_group.setToolTip("对应 Word 文档属性与 DOCPROPERTY 域代码")
             self._prop_group = prop_group
             prop_layout = QVBoxLayout(prop_group)
 
             sync_row = QHBoxLayout()
-            self._sync_template_btn = QPushButton("🔄 重新扫描底模", prop_group)
-            self._sync_template_btn.setToolTip("从 template.docx 重新扫描所有属性及正文/页眉页脚域代码")
+            self._sync_template_btn = QPushButton("重新扫描底模", prop_group)
+            self._sync_template_btn.setProperty("btnRole", "compact")
+            self._sync_template_btn.setToolTip("从当前所选模板重新扫描所有属性及正文/页眉页脚域代码")
             self._sync_template_btn.clicked.connect(self._on_sync_from_template)
             sync_row.addWidget(self._sync_template_btn)
 
-            self._sync_project_btn = QPushButton("📋 从项目资料带入", prop_group)
+            self._sync_project_btn = QPushButton("从项目资料带入", prop_group)
+            self._sync_project_btn.setProperty("btnRole", "compact")
             self._sync_project_btn.setToolTip("从当前项目的清单和修订记录一键回填编号、名称、版本与标题")
             self._sync_project_btn.clicked.connect(self._on_sync_from_project)
             sync_row.addWidget(self._sync_project_btn)
@@ -531,6 +585,7 @@ class ExportSettingsDialog(QDialog):
             prop_layout.addWidget(self._prop_sync_status)
 
             form = QFormLayout()
+            form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
             self._document_no = QLineEdit(str(document_no or ""), prop_group)
             self._document_name = QLineEdit(str(document_name or ""), prop_group)
             self._document_version = QLineEdit(self._current_document_version, prop_group)
@@ -563,38 +618,51 @@ class ExportSettingsDialog(QDialog):
             self._document_name = None
             self._document_version = None
 
-        layout_row = QHBoxLayout()
-        layout_row.addWidget(QLabel("版式：", self._advanced_box))
+        adv_form = QFormLayout()
+        adv_form.setContentsMargins(0, 0, 0, 0)
+        adv_form.setHorizontalSpacing(10)
+        adv_form.setVerticalSpacing(6)
+        adv_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+
         self._layout_combo = QComboBox(self._advanced_box)
+        self._layout_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._layout_combo.setMinimumContentsLength(8)
         for value, label in _LAYOUT_LABELS:
             self._layout_combo.addItem(label, value)
         self._layout_combo.currentIndexChanged.connect(self._refresh_summary)
-        layout_row.addWidget(self._layout_combo, 1)
-        layout_row.addWidget(QLabel("图片宽度：", self._advanced_box))
+        adv_form.addRow("版式策略", self._layout_combo)
+
         self._image_combo = QComboBox(self._advanced_box)
+        self._image_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._image_combo.setMinimumContentsLength(8)
         self._image_combo.addItem("自适应页宽", "auto-width")
         self._image_combo.addItem("保持原始", "keep")
         self._image_combo.currentIndexChanged.connect(self._refresh_summary)
-        layout_row.addWidget(self._image_combo, 1)
-        advanced_layout.addLayout(layout_row)
+        adv_form.addRow("图片宽度", self._image_combo)
 
-        table_row = QHBoxLayout()
-        table_row.addWidget(QLabel("普通表格列宽：", self._advanced_box))
         self._table_combo = QComboBox(self._advanced_box)
+        self._table_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._table_combo.setMinimumContentsLength(8)
         for value, label in _TABLE_LABELS:
             self._table_combo.addItem(label, value)
         self._table_combo.currentIndexChanged.connect(self._refresh_summary)
-        table_row.addWidget(self._table_combo, 1)
+        adv_form.addRow("表格列宽", self._table_combo)
+
+        table_flags_row = QHBoxLayout()
+        table_flags_row.setSpacing(10)
         self._repeat_header = QCheckBox("表头跨页重复", self._advanced_box)
         self._repeat_header.toggled.connect(self._refresh_summary)
-        table_row.addWidget(self._repeat_header)
+        table_flags_row.addWidget(self._repeat_header)
         self._allow_split = QCheckBox("允许行跨页", self._advanced_box)
         self._allow_split.setChecked(True)
         self._allow_split.toggled.connect(self._refresh_summary)
-        table_row.addWidget(self._allow_split)
-        advanced_layout.addLayout(table_row)
+        table_flags_row.addWidget(self._allow_split)
+        table_flags_row.addStretch(1)
+        advanced_layout.addLayout(adv_form)
+        advanced_layout.addLayout(table_flags_row)
 
         page_row = QHBoxLayout()
+        page_row.setSpacing(8)
         self._page_break = QCheckBox("章前分页", self._advanced_box)
         self._page_break.toggled.connect(self._refresh_summary)
         page_row.addWidget(self._page_break)
@@ -603,26 +671,37 @@ class ExportSettingsDialog(QDialog):
         self._landscape_count.setRange(0, len(self._chapters))
         self._landscape_count.valueChanged.connect(self._refresh_summary)
         page_row.addWidget(self._landscape_count)
-        self._landscape_hint = QLabel("仅对所选章节按文档顺序生效", self._advanced_box)
-        self._landscape_hint.setObjectName("statusMuted")
-        page_row.addWidget(self._landscape_hint, 1)
+        page_row.addStretch(1)
         advanced_layout.addLayout(page_row)
+        self._landscape_hint = QLabel("横向章节仅对所选章节按文档顺序生效。", self._advanced_box)
+        self._landscape_hint.setObjectName("statusMuted")
+        self._landscape_hint.setWordWrap(True)
+        advanced_layout.addWidget(self._landscape_hint)
 
-        option_row = QHBoxLayout()
-        option_row.addWidget(QLabel("变体：", self._advanced_box))
+        variant_form = QFormLayout()
+        variant_form.setContentsMargins(0, 0, 0, 0)
+        variant_form.setHorizontalSpacing(10)
+        variant_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self._variant_combo = QComboBox(self._advanced_box)
+        self._variant_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._variant_combo.setMinimumContentsLength(8)
         self._variant_combo.addItem("（不使用变体）", "")
         for variant in self._variants:
             self._variant_combo.addItem(str(variant), str(variant))
         self._variant_combo.setEnabled(bool(self._variants))
         self._variant_combo.currentIndexChanged.connect(self._refresh_summary)
-        option_row.addWidget(self._variant_combo, 1)
+        variant_form.addRow("文档变体", self._variant_combo)
+        advanced_layout.addLayout(variant_form)
+
+        option_row = QHBoxLayout()
+        option_row.setSpacing(10)
         self._include_original = QCheckBox("纳入原件", self._advanced_box)
         self._include_original.toggled.connect(self._refresh_summary)
         option_row.addWidget(self._include_original)
         self._strict = QCheckBox("严格模式", self._advanced_box)
         self._strict.toggled.connect(self._refresh_summary)
         option_row.addWidget(self._strict)
+        option_row.addStretch(1)
         advanced_layout.addLayout(option_row)
         self._advanced_hint = QLabel(
             "严格模式默认关闭：打开后未达标格式会在结果中单列，不阻断其它格式。",
@@ -631,9 +710,160 @@ class ExportSettingsDialog(QDialog):
         self._advanced_hint.setObjectName("statusMuted")
         self._advanced_hint.setWordWrap(True)
         advanced_layout.addWidget(self._advanced_hint)
-        layout.addWidget(self._advanced_box)
+        left_layout.addWidget(self._advanced_box)
+        left_layout.addStretch(1)
 
-        # --- 实时摘要与错误提示 ---
+        # =====================================================================
+        # 右栏 Card：导出范围与章节选择工作区
+        # =====================================================================
+        self._scope_card = self._make_card("exportScopeCard", splitter)
+        self._scope_card.setMinimumWidth(250)
+        scope_card_layout = QVBoxLayout(self._scope_card)
+        scope_card_layout.setContentsMargins(12, 10, 12, 10)
+        scope_card_layout.setSpacing(8)
+
+        scope_hdr = QHBoxLayout()
+        scope_hdr.addWidget(self._section_label("3. 导出范围与章节"))
+        scope_hdr.addStretch(1)
+        self._scope_count_pill = QLabel("", self._scope_card)
+        self._scope_count_pill.setObjectName("exportScopeCountPill")
+        self._scope_count_pill.setProperty("pill", True)
+        self._scope_count_pill.setProperty("pillTone", "accent")
+        scope_hdr.addWidget(self._scope_count_pill)
+        scope_card_layout.addLayout(scope_hdr)
+
+        self._scope_combo = QComboBox(self._scope_card)
+        self._scope_combo.addItem("整份文档", SCOPE_PROJECT)
+        self._scope_combo.addItem(
+            "当前章：{0}".format(Path(self._current_chapter).name or "（未打开章节）"),
+            SCOPE_CURRENT_CHAPTER,
+        )
+        self._scope_combo.addItem("所选章节", SCOPE_CHAPTERS)
+        self._scope_combo.setVisible(False)
+        self._scope_combo.currentIndexChanged.connect(self._on_scope_changed)
+
+        scope_seg_layout, self._scope_mode_group, self._scope_mode_buttons = self._build_segmented_group(
+            (
+                (SCOPE_PROJECT, "整份文档"),
+                (SCOPE_CURRENT_CHAPTER, "当前章节"),
+                (SCOPE_CHAPTERS, "指定章节"),
+            ),
+            self._scope_combo,
+            self._scope_card,
+            prefix="exportScopeModeBtn",
+        )
+        if not self._current_chapter:
+            self._scope_mode_buttons[SCOPE_CURRENT_CHAPTER].setToolTip("当前未打开任何章节")
+        else:
+            self._scope_mode_buttons[SCOPE_CURRENT_CHAPTER].setToolTip(self._current_chapter)
+        scope_card_layout.addLayout(scope_seg_layout)
+
+        # 非“指定章节”模式时在右栏显示本次范围概览（避免右栏空白）
+        self._scope_overview_panel = QWidget(self._scope_card)
+        self._scope_overview_panel.setObjectName("exportScopeOverviewPanel")
+        ov_layout = QVBoxLayout(self._scope_overview_panel)
+        ov_layout.setContentsMargins(0, 2, 0, 0)
+        ov_layout.setSpacing(6)
+        self._scope_overview_label = QLabel("", self._scope_overview_panel)
+        self._scope_overview_label.setObjectName("statusMuted")
+        self._scope_overview_label.setWordWrap(True)
+        ov_layout.addWidget(self._scope_overview_label)
+
+        self._scope_overview_list = QListWidget(self._scope_overview_panel)
+        self._scope_overview_list.setObjectName("exportScopeOverviewList")
+        self._scope_overview_list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
+        self._scope_overview_list.setAlternatingRowColors(True)
+        ov_layout.addWidget(self._scope_overview_list, 1)
+        scope_card_layout.addWidget(self._scope_overview_panel, 1)
+
+        # “指定章节”模式时的搜索、过滤、批处理与全高列表
+        self._chapter_toolbar = QWidget(self._scope_card)
+        self._chapter_toolbar.setObjectName("exportChapterToolbar")
+        chap_bar = QVBoxLayout(self._chapter_toolbar)
+        chap_bar.setContentsMargins(0, 2, 0, 0)
+        chap_bar.setSpacing(6)
+
+        search_row = QHBoxLayout()
+        search_row.setSpacing(6)
+        self._chapter_search = QLineEdit(self._chapter_toolbar)
+        self._chapter_search.setObjectName("exportChapterSearch")
+        self._chapter_search.setClearButtonEnabled(True)
+        self._chapter_search.setPlaceholderText("按章节标题或路径搜索（跨筛选保留已勾选）…")
+        self._chapter_search.textChanged.connect(self._filter_chapter_list)
+        search_row.addWidget(self._chapter_search, 1)
+
+        self._only_checked_btn = QToolButton(self._chapter_toolbar)
+        self._only_checked_btn.setObjectName("exportOnlyCheckedBtn")
+        self._only_checked_btn.setText("仅看已选")
+        self._only_checked_btn.setCheckable(True)
+        self._only_checked_btn.setToolTip("仅显示当前已勾选章节，便于长文档复核")
+        self._only_checked_btn.toggled.connect(self._filter_chapter_list)
+        search_row.addWidget(self._only_checked_btn)
+        chap_bar.addLayout(search_row)
+
+        batch_row = QHBoxLayout()
+        batch_row.setSpacing(6)
+        self._check_filtered_btn = QPushButton("全选筛选", self._chapter_toolbar)
+        self._check_filtered_btn.setObjectName("exportCheckFilteredBtn")
+        self._check_filtered_btn.setProperty("btnRole", "compact")
+        self._check_filtered_btn.setToolTip("勾选当前搜索筛选出的全部章节")
+        self._check_filtered_btn.clicked.connect(lambda: self._check_filtered_chapters(True))
+        batch_row.addWidget(self._check_filtered_btn)
+
+        self._uncheck_filtered_btn = QPushButton("取消筛选", self._chapter_toolbar)
+        self._uncheck_filtered_btn.setObjectName("exportUncheckFilteredBtn")
+        self._uncheck_filtered_btn.setProperty("btnRole", "compact")
+        self._uncheck_filtered_btn.setToolTip("取消勾选当前搜索筛选出的章节")
+        self._uncheck_filtered_btn.clicked.connect(lambda: self._check_filtered_chapters(False))
+        batch_row.addWidget(self._uncheck_filtered_btn)
+        batch_row.addStretch(1)
+
+        self._clear_chapters_btn = QPushButton("清空", self._chapter_toolbar)
+        self._clear_chapters_btn.setObjectName("exportClearChaptersBtn")
+        self._clear_chapters_btn.setProperty("btnRole", "compact")
+        self._clear_chapters_btn.setToolTip("清空全部已勾选项")
+        self._clear_chapters_btn.clicked.connect(self._clear_all_chapters)
+        batch_row.addWidget(self._clear_chapters_btn)
+        chap_bar.addLayout(batch_row)
+        self._chapter_toolbar.setVisible(False)
+        scope_card_layout.addWidget(self._chapter_toolbar)
+
+        self._chapter_list = QListWidget(self._scope_card)
+        self._chapter_list.setObjectName("exportChapterList")
+        self._chapter_list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
+        self._chapter_list.setAlternatingRowColors(True)
+        self._chapter_list.setMinimumHeight(200)
+        for chapter in self._chapters:
+            display = self._format_chapter_display(chapter)
+            item = QListWidgetItem(display, self._chapter_list)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked)
+            item.setData(Qt.ItemDataRole.UserRole, chapter)
+            item.setToolTip(chapter)
+        self._chapter_list.itemChanged.connect(self._on_chapter_item_changed)
+        self._chapter_list.setVisible(False)
+        scope_card_layout.addWidget(self._chapter_list, 1)
+
+        self._chapter_hint = QLabel("", self._scope_card)
+        self._chapter_hint.setObjectName("exportChapterHint")
+        self._chapter_hint.setProperty("statusTone", "neutral")
+        self._chapter_hint.setWordWrap(True)
+        scope_card_layout.addWidget(self._chapter_hint)
+
+        splitter.addWidget(left_scroll)
+        splitter.addWidget(self._scope_card)
+        splitter.setStretchFactor(0, 11)
+        splitter.setStretchFactor(1, 9)
+        splitter.setSizes([510, 410])
+
+        # =====================================================================
+        # 底部固定操作栏（始终可见，不随滚动区滚走）
+        # =====================================================================
+        footer_line = QFrame(self)
+        footer_line.setFrameShape(QFrame.Shape.HLine)
+        footer_line.setFrameShadow(QFrame.Shadow.Sunken)
+        outer_layout.addWidget(footer_line)
+
         self._summary = QLabel("", self)
         self._summary.setObjectName("statusMuted")
         self._summary.setWordWrap(True)
@@ -695,19 +925,22 @@ class ExportSettingsDialog(QDialog):
                 standard_items[key] = info
 
         # 1. 业务自定义属性分组 (Custom Properties)
-        custom_group = QGroupBox("业务自定义属性（底模自定义与新增属性）", self._properties_container)
+        custom_group = QGroupBox("业务自定义属性", self._properties_container)
         custom_layout = QVBoxLayout(custom_group)
         custom_top_row = QHBoxLayout()
-        custom_tip = QLabel("模板自定义属性（支持添加/删除，自动映射 Word 域）", custom_group)
+        custom_tip = QLabel("自定义属性（映射 Word 域）", custom_group)
         custom_tip.setObjectName("statusMuted")
-        custom_top_row.addWidget(custom_tip)
-        custom_top_row.addStretch(1)
-        self._add_custom_btn = QPushButton("+ 添加自定义属性", custom_group)
+        custom_tip.setWordWrap(True)
+        custom_top_row.addWidget(custom_tip, 1)
+        self._add_custom_btn = QPushButton("+ 添加", custom_group)
+        self._add_custom_btn.setProperty("btnRole", "compact")
+        self._add_custom_btn.setToolTip("添加新的自定义模板属性")
         self._add_custom_btn.clicked.connect(self._on_add_custom_property)
         custom_top_row.addWidget(self._add_custom_btn)
         custom_layout.addLayout(custom_top_row)
 
         self._custom_prop_form = QFormLayout()
+        self._custom_prop_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         custom_layout.addLayout(self._custom_prop_form)
 
         for key, info in custom_items.items():
@@ -719,6 +952,7 @@ class ExportSettingsDialog(QDialog):
         if standard_items:
             std_group = QGroupBox("Word 内置标准属性", self._properties_container)
             std_form = QFormLayout(std_group)
+            std_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
             for key, info in standard_items.items():
                 self._render_property_row(std_form, key, info, std_group, previous_values, is_custom=False)
             self._properties_container_layout.addWidget(std_group)
@@ -874,16 +1108,89 @@ class ExportSettingsDialog(QDialog):
             self._staging_dir = create_template_staging_dir()
         return self._staging_dir
 
-    def _set_template_status(self, message: str, *, is_error: bool = False) -> None:
+    def _make_card(self, object_name: str, parent: QWidget) -> QFrame:
+        card = QFrame(parent)
+        card.setObjectName(object_name)
+        card.setProperty("card", True)
+        card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        card.setFrameShape(QFrame.Shape.NoFrame)
+        return card
+
+    def _build_segmented_group(
+        self,
+        options: Sequence[Tuple[str, str]],
+        combo: QComboBox,
+        parent: QWidget,
+        *,
+        prefix: str,
+    ) -> Tuple[QHBoxLayout, QButtonGroup, Dict[str, QToolButton]]:
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        group = QButtonGroup(parent)
+        group.setExclusive(True)
+        buttons: Dict[str, QToolButton] = {}
+        for key, label in options:
+            btn = QToolButton(parent)
+            btn.setObjectName("{0}_{1}".format(prefix, key))
+            btn.setText(label)
+            btn.setCheckable(True)
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+            btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            btn.setMinimumWidth(74)
+            btn.setMinimumHeight(28)
+            btn.clicked.connect(
+                lambda _checked=False, k=key, cb=combo: self._select_combo_data(cb, k)
+            )
+            group.addButton(btn)
+            buttons[key] = btn
+            row.addWidget(btn, 1)
+        return row, group, buttons
+
+    @staticmethod
+    def _select_combo_data(combo: QComboBox, key: str) -> None:
+        idx = combo.findData(key)
+        if idx >= 0 and combo.currentIndex() != idx:
+            combo.setCurrentIndex(idx)
+
+    @staticmethod
+    def _sync_segmented_buttons(buttons: Dict[str, QToolButton], active_key: str) -> None:
+        for key, btn in buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(key == active_key)
+            btn.blockSignals(False)
+
+    @staticmethod
+    def _apply_dynamic_prop(widget: QWidget, name: str, value: Any) -> None:
+        widget.setProperty(name, value)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+
+    @staticmethod
+    def _format_chapter_display(chapter: str) -> str:
+        if Path(chapter).name.lower() == "_index.md":
+            parent = Path(chapter).parent.as_posix()
+            return "{0}（章前言 / _index.md）".format(parent if parent != "." else "根目录")
+        return chapter
+
+    def _set_template_status(
+        self,
+        message: str,
+        *,
+        is_error: bool = False,
+        tone: Optional[str] = None,
+    ) -> None:
         text = str(message or "").strip()
         self._template_status_label.setText(text)
-        self._template_status_label.setProperty("statusTone", "failure" if is_error else "info")
-        self._template_status_label.style().unpolish(self._template_status_label)
-        self._template_status_label.style().polish(self._template_status_label)
+        eff_tone = tone or ("failure" if is_error else "neutral")
+        self._apply_dynamic_prop(self._template_status_label, "statusTone", eff_tone)
         self._template_status_label.setVisible(bool(text))
 
     def _sync_template_controls(self) -> None:
         kind = self.template_kind()
+        self._sync_segmented_buttons(self._template_mode_buttons, kind)
+        self._tpl_project_hint.setVisible(kind == TEMPLATE_KIND_PROJECT)
+        self._tpl_existing_row.setVisible(kind == TEMPLATE_KIND_EXISTING)
         self._pick_existing_file_btn.setVisible(kind == TEMPLATE_KIND_EXISTING)
         self._pick_library_btn.setVisible(kind == TEMPLATE_KIND_EXISTING)
         self._pick_source_word_btn.setVisible(kind == TEMPLATE_KIND_GENERATED)
@@ -894,13 +1201,21 @@ class ExportSettingsDialog(QDialog):
             and bool(self._active_template.template_path)
             and Path(self._active_template.template_path).is_file()
         )
-        self._save_generated_btn.setVisible(kind == TEMPLATE_KIND_GENERATED or has_generated)
+        self._save_generated_btn.setVisible(has_generated or kind == TEMPLATE_KIND_GENERATED)
         self._save_generated_btn.setEnabled(has_generated)
         running = self._template_runner is not None and self._template_runner.is_running
         self._cancel_template_task_btn.setVisible(running)
         self._pick_source_word_btn.setEnabled(not running)
-        self._generate_template_btn.setEnabled(
-            (not running) and (self._word_plan is not None)
+        can_generate = (not running) and (self._word_plan is not None)
+        self._generate_template_btn.setEnabled(can_generate)
+        needs_generate_cta = can_generate and (self._generated_stale or not has_generated)
+        self._generate_template_btn.setText(
+            "重新生成并选用" if (can_generate and self._generated_stale) else "生成并选用此模板"
+        )
+        self._apply_dynamic_prop(
+            self._generate_template_btn,
+            "btnRole",
+            "primary" if needs_generate_cta else "secondary",
         )
         self._use_default_cut_btn.setEnabled(
             (not running)
@@ -909,14 +1224,23 @@ class ExportSettingsDialog(QDialog):
         )
         active = self._active_template or self._default_project_template_selection()
         saved_note = (
-            "（已另存：{0}）".format(Path(active.saved_as_path).name)
+            " · 已另存:{0}".format(Path(active.saved_as_path).name)
             if active.saved_as_path
             else ""
         )
-        stale_note = "（已修改起点，请重新生成模板）" if self._generated_stale and kind == TEMPLATE_KIND_GENERATED else ""
-        self._template_current_label.setText(
-            "当前生效模板：{0}{1}{2}".format(active.display_label(), saved_note, stale_note)
+        stale_note = " · 待重生成" if self._generated_stale and kind == TEMPLATE_KIND_GENERATED else ""
+        full_badge = "{0}{1}{2}".format(active.display_label(), saved_note, stale_note)
+        elided_badge = self._template_current_label.fontMetrics().elidedText(
+            full_badge, Qt.TextElideMode.ElideMiddle, 136
         )
+        self._template_current_label.setText(elided_badge)
+        self._template_current_label.setToolTip(full_badge)
+        pill_tone = "muted"
+        if self._generated_stale and kind == TEMPLATE_KIND_GENERATED:
+            pill_tone = "warning"
+        elif not active.is_project_default:
+            pill_tone = "success" if kind == TEMPLATE_KIND_GENERATED else "accent"
+        self._apply_dynamic_prop(self._template_current_label, "pillTone", pill_tone)
 
     def _on_template_mode_changed(self, _idx: int) -> None:
         self._cancel_running_template_task()
@@ -1031,7 +1355,7 @@ class ExportSettingsDialog(QDialog):
         )
         if notes:
             status_msg += "；" + "；".join(notes[:2])
-        self._set_template_status(status_msg, is_error=False)
+        self._set_template_status(status_msg, tone="success")
         self._sync_properties_for_active_template(quiet=False)
         self._sync_template_controls()
         self._refresh_summary()
@@ -1207,22 +1531,63 @@ class ExportSettingsDialog(QDialog):
         self._boundary_list.clear()
         selected_row = -1
         if plan is not None:
+            from doc_tool.ui.styles import SEMANTIC_COLORS, SEMANTIC_COLORS_DARK, is_dark_theme
+
+            app = QApplication.instance()
+            dark = is_dark_theme(app) if app is not None else False
+            sem = SEMANTIC_COLORS_DARK if dark else SEMANTIC_COLORS
+            kept_brush = QBrush(QColor(sem["success"]))
+            cut_brush = QBrush(QColor(sem["accent"]))
+            drop_brush = QBrush(QColor(sem["muted"]))
+            cut_bg = QBrush(QColor("#26334a" if dark else "#eff6ff"))
+            first_cut_marked = False
+
             for row, blk in enumerate(plan.blocks):
-                kept_marker = "✓ 保留" if blk.index < plan.cut_start_index else "✕ 清除"
-                text = "{0} | #{1} {2}".format(kept_marker, blk.index + 1, blk.label)
+                is_kept = blk.index < plan.cut_start_index
+                is_cut_start = (not is_kept) and (not first_cut_marked)
+                if is_kept:
+                    prefix = "✓ 保留"
+                elif is_cut_start:
+                    prefix = "▸ 清除起点"
+                    first_cut_marked = True
+                else:
+                    prefix = "✕ 清除"
+                text = "{0} | #{1} {2}".format(prefix, blk.index + 1, blk.label)
                 item = QListWidgetItem(text, self._boundary_list)
                 item.setData(Qt.ItemDataRole.UserRole, blk.index)
-                if blk.index >= plan.cut_start_index and selected_row < 0:
+                item.setToolTip("点击可将正文清除起点调整为此处（此项之前保留，此项及之后清除）")
+                if is_kept:
+                    item.setForeground(kept_brush)
+                elif is_cut_start:
                     selected_row = row
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                    item.setForeground(cut_brush)
+                    item.setBackground(cut_bg)
+                else:
+                    item.setForeground(drop_brush)
+
             tail_idx = plan.total_body_children
             if plan.blocks:
                 tail_idx = max(plan.blocks[-1].index + 1, plan.total_body_children - 1 if plan.total_body_children > 0 else 0)
-            tail_marker = "✕ 末尾" if plan.cut_start_index >= tail_idx else "✓ 前文含此处前"
+            is_tail_cut = plan.cut_start_index >= tail_idx
+            tail_marker = "▸ 起点(末尾)" if is_tail_cut else "✓ 保留全部前文"
             tail_item = QListWidgetItem(
                 "{0} | （保留全部前文区块，仅从结尾起清空）".format(tail_marker),
                 self._boundary_list,
             )
             tail_item.setData(Qt.ItemDataRole.UserRole, tail_idx)
+            tail_item.setToolTip("选择此项将保留全部前文区块，仅清空末尾占位")
+            if is_tail_cut:
+                font = tail_item.font()
+                font.setBold(True)
+                tail_item.setFont(font)
+                tail_item.setForeground(cut_brush)
+                tail_item.setBackground(cut_bg)
+            else:
+                tail_item.setForeground(kept_brush if selected_row < 0 else drop_brush)
+
             if selected_row < 0:
                 selected_row = self._boundary_list.count() - 1
             if selected_row >= 0:
@@ -1230,7 +1595,7 @@ class ExportSettingsDialog(QDialog):
             self._boundary_summary_label.setText(plan.boundary_summary())
         else:
             self._boundary_summary_label.setText(
-                "选择任意 .docx 文档后，将识别并预览待清除的旧正文起点，支持手动点击列表调整。"
+                "选择任意 .docx 后自动识别正文首个一级标题；点击下方条目可调整清除起点。"
             )
         self._boundary_list.blockSignals(False)
 
@@ -1336,7 +1701,7 @@ class ExportSettingsDialog(QDialog):
         )
         if notes:
             status_msg += "；" + "；".join(notes[:2])
-        self._set_template_status(status_msg, is_error=False)
+        self._set_template_status(status_msg, tone="success")
         self._sync_properties_for_active_template(quiet=False)
         self._sync_template_controls()
         self._refresh_summary()
@@ -1490,12 +1855,30 @@ class ExportSettingsDialog(QDialog):
 
     def _filter_chapter_list(self) -> None:
         needle = self._chapter_search.text().strip().casefold()
+        only_checked = hasattr(self, "_only_checked_btn") and self._only_checked_btn.isChecked()
         for row in range(self._chapter_list.count()):
             item = self._chapter_list.item(row)
             rel = str(item.data(Qt.ItemDataRole.UserRole) or "")
             haystack = (rel + " " + item.text()).casefold()
-            item.setHidden(bool(needle and needle not in haystack))
+            text_hidden = bool(needle and needle not in haystack)
+            checked_hidden = only_checked and item.checkState() != Qt.CheckState.Checked
+            item.setHidden(text_hidden or checked_hidden)
         self._refresh_summary()
+
+    def _on_chapter_item_changed(self, _item: QListWidgetItem) -> None:
+        if hasattr(self, "_only_checked_btn") and self._only_checked_btn.isChecked():
+            self._filter_chapter_list()
+            return
+        self._refresh_summary()
+
+    def _clear_all_chapters(self) -> None:
+        self._chapter_list.blockSignals(True)
+        for row in range(self._chapter_list.count()):
+            self._chapter_list.item(row).setCheckState(Qt.CheckState.Unchecked)
+        self._chapter_list.blockSignals(False)
+        if hasattr(self, "_only_checked_btn") and self._only_checked_btn.isChecked():
+            self._only_checked_btn.setChecked(False)
+        self._filter_chapter_list()
 
     def _check_filtered_chapters(self, checked: bool) -> None:
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
@@ -1505,23 +1888,57 @@ class ExportSettingsDialog(QDialog):
             if not item.isHidden():
                 item.setCheckState(state)
         self._chapter_list.blockSignals(False)
+        if hasattr(self, "_only_checked_btn") and self._only_checked_btn.isChecked() and not checked:
+            self._filter_chapter_list()
+            return
         self._refresh_summary()
+
+    def _refresh_scope_overview(self) -> None:
+        kind = self.scope_kind()
+        self._scope_overview_list.clear()
+        total = len(self._chapters)
+        if kind == SCOPE_PROJECT:
+            self._scope_overview_label.setText(
+                "将按项目顺序导出全部 {0} 个章节及封面/目录；如需筛选特定章节，请切换至「指定章节」。".format(total)
+            )
+            for ch in self._chapters:
+                QListWidgetItem(self._format_chapter_display(ch), self._scope_overview_list)
+        elif kind == SCOPE_CURRENT_CHAPTER:
+            if self._current_chapter:
+                self._scope_overview_label.setText(
+                    "仅导出当前章节，并自动合成所属父章节标题以保持结构完整："
+                )
+                QListWidgetItem(
+                    self._format_chapter_display(self._current_chapter),
+                    self._scope_overview_list,
+                )
+            else:
+                self._scope_overview_label.setText(
+                    "当前未打开特定章节；提交时将自动回退为整份文档导出。"
+                )
 
     def _on_scope_changed(self, _index: int) -> None:
         kind = self.scope_kind()
+        self._sync_segmented_buttons(self._scope_mode_buttons, kind)
         show_chapters = kind == SCOPE_CHAPTERS
+        self._scope_overview_panel.setVisible(not show_chapters)
         self._chapter_toolbar.setVisible(show_chapters)
         self._chapter_list.setVisible(show_chapters)
+        if not show_chapters:
+            self._refresh_scope_overview()
         if show_chapters and not self._chapters:
             self._chapter_hint.setText("当前项目没有可用章节：将按整份文档回退。")
+            self._apply_dynamic_prop(self._chapter_hint, "statusTone", "warning")
         elif show_chapters:
             self._chapter_hint.setText(
                 "已选 0 / {0} 章（请至少选择一章；若不选择任何章节，提交时将按整份文档回退）。".format(
                     len(self._chapters)
                 )
             )
+            self._apply_dynamic_prop(self._chapter_hint, "statusTone", "warning")
         else:
             self._chapter_hint.setText("")
+            self._apply_dynamic_prop(self._chapter_hint, "statusTone", "neutral")
         self._refresh_summary()
 
     def _on_advanced_toggled(self, checked: bool) -> None:
@@ -1654,16 +2071,26 @@ class ExportSettingsDialog(QDialog):
             )
         else:
             self._source_hint.setText("当前没有未保存修改：两种来源内容一致。")
-        if self.scope_kind() == SCOPE_CHAPTERS:
-            total_chapters = len(self._chapters)
+        source_tone = "warning" if (self._conflicts or (self.source_mode() == SOURCE_MODE_SAVED and self._unsaved_count)) else "neutral"
+        self._apply_dynamic_prop(self._source_hint, "statusTone", source_tone)
+
+        kind = self.scope_kind()
+        total_chapters = len(self._chapters)
+        if kind == SCOPE_CHAPTERS:
             selected_count = len(self.selected_chapters())
             visible_count = sum(
                 1 for r in range(self._chapter_list.count())
                 if not self._chapter_list.item(r).isHidden()
             )
+            self._scope_count_pill.setText("已选 {0} / {1} 章".format(selected_count, total_chapters))
+            self._apply_dynamic_prop(
+                self._scope_count_pill,
+                "pillTone",
+                "success" if selected_count else "warning",
+            )
             if selected_count:
                 filter_note = (
-                    "（当前匹配 {0} 项）".format(visible_count)
+                    "（仅显示匹配 {0} 项）".format(visible_count)
                     if visible_count != total_chapters
                     else ""
                 )
@@ -1672,12 +2099,24 @@ class ExportSettingsDialog(QDialog):
                         selected_count, total_chapters, filter_note
                     )
                 )
+                self._apply_dynamic_prop(self._chapter_hint, "statusTone", "neutral")
             elif total_chapters:
                 self._chapter_hint.setText(
                     "已选 0 / {0} 章（请至少选择一章；若不选择任何章节，提交时将按整份文档回退）。".format(
                         total_chapters
                     )
                 )
+                self._apply_dynamic_prop(self._chapter_hint, "statusTone", "warning")
+        elif kind == SCOPE_CURRENT_CHAPTER:
+            self._scope_count_pill.setText("当前章节" if self._current_chapter else "未打开章节")
+            self._apply_dynamic_prop(
+                self._scope_count_pill,
+                "pillTone",
+                "accent" if self._current_chapter else "warning",
+            )
+        else:
+            self._scope_count_pill.setText("整份（{0} 章）".format(total_chapters))
+            self._apply_dynamic_prop(self._scope_count_pill, "pillTone", "accent")
 
     def _clear_errors(self) -> None:
         self._error_label.setVisible(False)
@@ -1687,6 +2126,10 @@ class ExportSettingsDialog(QDialog):
             getattr(self, "_name_entry", None),
             getattr(self, "_scope_combo", None),
             getattr(self, "_source_combo", None),
+            getattr(self, "_pick_existing_file_btn", None),
+            getattr(self, "_pick_source_word_btn", None),
+            getattr(self, "_generate_template_btn", None),
+            getattr(self, "_cancel_template_task_btn", None),
             getattr(self, "_document_no", None),
             getattr(self, "_document_name", None),
             getattr(self, "_document_version", None),
@@ -1808,6 +2251,10 @@ class ExportSettingsDialog(QDialog):
             self._scope_combo.setItemText(
                 index, "当前章：{0}".format(Path(self._current_chapter).name or "（原章节已不可用，可改选范围）"),
             )
+            self._scope_mode_buttons[SCOPE_CURRENT_CHAPTER].setToolTip(
+                self._current_chapter or "原章节已不可用，可改选范围"
+            )
+            self._refresh_scope_overview()
         chosen = set(request.scope.chapters or [])
         if chosen:
             for row in range(self._chapter_list.count()):
@@ -1953,8 +2400,10 @@ class ExportSettingsDialog(QDialog):
                         "、".join(missing[:3])
                     )
                 )
+                self._apply_dynamic_prop(self._chapter_hint, "statusTone", "warning")
         elif request.scope.kind == SCOPE_CURRENT_CHAPTER and not self._current_chapter:
             self._chapter_hint.setText("原请求的当前章已不可用：请改选章节或整份；直接提交将按整份文档回退。")
+            self._apply_dynamic_prop(self._chapter_hint, "statusTone", "warning")
 
     def submitted_request(self) -> Optional[ExportRequest]:
         return self._request

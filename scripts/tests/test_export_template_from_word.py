@@ -39,7 +39,7 @@ for _p in (str(REPO_ROOT), str(REPO_ROOT / "scripts")):
 
 from scripts.tests import core_fixtures as fixtures  # noqa: E402
 from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QScrollArea, QSplitter  # noqa: E402
 
 from doc_tool.adapters.importer import generate_template  # noqa: E402
 from doc_tool.application.effective_snapshot import (  # noqa: E402
@@ -63,6 +63,7 @@ from doc_tool.application.intake_contract import (  # noqa: E402
     FORMAT_HTML,
     FORMAT_PDF,
     SCOPE_CHAPTERS,
+    SCOPE_CURRENT_CHAPTER,
     SCOPE_PROJECT,
     SOURCE_MODE_CURRENT_BUFFER,
     SOURCE_MODE_SAVED,
@@ -84,6 +85,7 @@ from doc_tool.application.project_export import (  # noqa: E402
 from doc_tool.domain.manifest import ProjectManifest  # noqa: E402
 from doc_tool.ui.export_settings_dialog import ExportSettingsDialog  # noqa: E402
 from doc_tool.ui.main_window import MainWindow  # noqa: E402
+from doc_tool.ui.styles import apply_theme  # noqa: E402
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -1130,6 +1132,147 @@ class DesktopExportTemplateUiTests(unittest.TestCase):
         self.assertIsNotNone(round_req.template_selection)
         self.assertEqual(round_req.template_selection.kind, TEMPLATE_KIND_GENERATED)
         self.assertEqual(round_req.scope.chapters, ["1 功能/1.1 登录.md"])
+
+
+
+    def test_two_column_workspace_segmented_controls_and_narrow_responsive(self):
+        from doc_tool.domain.paths import ProjectPaths
+
+        rich_src = _write_rich_word_docx(self.work / "ui-plan-a.docx")
+        manifest = ProjectManifest.load(self.project)
+        content_dir = ProjectPaths(self.project).resolve(manifest.relative_content_root())
+        selectable = [rel for rel, _ in discover_export_chapters(content_dir, manifest=manifest)]
+
+        dlg = ExportSettingsDialog(
+            project_root=str(self.project),
+            destination=str(self.work / "plan-a-out"),
+            chapters=selectable,
+            selectable_chapters=selectable,
+            current_chapter="1 功能/1.1 登录.md",
+            unsaved_count=1,
+            project_template_path=str(self.project / "template" / "template.docx"),
+            project_template_name="template.docx",
+            project_heading_styles=dict(manifest.headingStyles),
+            project_body_style=manifest.bodyStyle,
+            document_no="DEMO-001",
+            document_name="方案A布局测试",
+            document_version="1.0",
+            document_type="general",
+            document_properties={
+                "custom:阶段": {
+                    "label": "阶段",
+                    "value": "试产",
+                    "type": "lpwstr",
+                    "editable": True,
+                }
+            },
+        )
+        try:
+            self.addCleanup(lambda: apply_theme(self._app, dark=False))
+            self.assertEqual(dlg.layout().contentsMargins().left(), 12)
+            splitter = dlg.findChild(QSplitter, "exportSettingsSplitter")
+            self.assertIsNotNone(splitter)
+            self.assertEqual(splitter.count(), 2)
+            self.assertFalse(dlg._scope_overview_panel.isHidden())
+            self.assertEqual(dlg._scope_overview_list.count(), len(selectable))
+
+            # 分段按钮与隐藏 ComboBox 双向同步（模板模式 + 范围模式）
+            dlg._template_mode_buttons[TEMPLATE_KIND_GENERATED].click()
+            self._app.processEvents()
+            self.assertEqual(dlg.template_kind(), TEMPLATE_KIND_GENERATED)
+            self.assertFalse(dlg._word_preview_panel.isHidden())
+
+            dlg.start_preview_source(rich_src)
+            ok = self._pump_until(
+                lambda: dlg._word_plan is not None and not dlg._template_runner.is_running
+            )
+            self.assertTrue(ok)
+            self.assertEqual(dlg._generate_template_btn.property("btnRole"), "primary")
+            preview_lines = [
+                dlg._boundary_list.item(i).text() for i in range(dlg._boundary_list.count())
+            ]
+            self.assertTrue(any(line.startswith("✓ 保留") for line in preview_lines))
+            self.assertTrue(any(line.startswith("▸ 清除起点") for line in preview_lines))
+            self.assertTrue(any(line.startswith("✕ 清除") for line in preview_lines))
+
+            dlg.start_generate_template()
+            ok2 = self._pump_until(
+                lambda: dlg._active_template is not None
+                and dlg._active_template.kind == TEMPLATE_KIND_GENERATED
+                and not dlg._template_runner.is_running
+            )
+            self.assertTrue(ok2)
+            self.assertEqual(dlg._generate_template_btn.property("btnRole"), "secondary")
+            self.assertEqual(dlg._template_current_label.property("pillTone"), "success")
+
+            dlg._scope_mode_buttons[SCOPE_CURRENT_CHAPTER].click()
+            self._app.processEvents()
+            self.assertEqual(dlg.scope_kind(), SCOPE_CURRENT_CHAPTER)
+            self.assertEqual(dlg._scope_count_pill.text(), "当前章节")
+            self.assertEqual(dlg._scope_overview_list.count(), 1)
+
+            dlg._scope_mode_buttons[SCOPE_CHAPTERS].click()
+            self._app.processEvents()
+            self.assertEqual(dlg.scope_kind(), SCOPE_CHAPTERS)
+            self.assertTrue(dlg._scope_overview_panel.isHidden())
+            self.assertEqual(dlg._chapter_hint.property("statusTone"), "warning")
+
+            # 勾选 2 项后测试「仅看已选」与「清空」
+            dlg._chapter_list.item(0).setCheckState(Qt.CheckState.Checked)
+            dlg._chapter_list.item(2).setCheckState(Qt.CheckState.Checked)
+            self._app.processEvents()
+            self.assertEqual(dlg._chapter_hint.property("statusTone"), "neutral")
+            self.assertEqual(
+                dlg._scope_count_pill.text(),
+                "已选 2 / {0} 章".format(len(selectable)),
+            )
+
+            dlg._only_checked_btn.click()
+            self._app.processEvents()
+            visible_rows = [
+                r for r in range(dlg._chapter_list.count())
+                if not dlg._chapter_list.item(r).isHidden()
+            ]
+            self.assertEqual(len(visible_rows), 2)
+
+            dlg._only_checked_btn.click()
+            dlg._clear_chapters_btn.click()
+            self._app.processEvents()
+            self.assertEqual(dlg.selected_chapters(), [])
+            self.assertEqual(dlg._chapter_hint.property("statusTone"), "warning")
+
+            # apply_request 编程式回填也必须同步分段按钮
+            dlg.apply_request(
+                ExportRequest(
+                    project_root=str(self.project),
+                    formats=[FORMAT_DOCX],
+                    scope=ExportScope(kind=SCOPE_PROJECT),
+                    template_selection=TemplateSelection(kind=TEMPLATE_KIND_PROJECT),
+                )
+            )
+            self._app.processEvents()
+            self.assertTrue(dlg._template_mode_buttons[TEMPLATE_KIND_PROJECT].isChecked())
+            self.assertTrue(dlg._scope_mode_buttons[SCOPE_PROJECT].isChecked())
+
+            # 宽/窄窗口与浅/深色主题下展开高级区检查：无横向溢出、文字不裁切
+            dlg._advanced_box.setChecked(True)
+            dlg._template_mode_buttons[TEMPLATE_KIND_GENERATED].click()
+            dlg._scope_mode_buttons[SCOPE_CHAPTERS].click()
+            left_scroll = dlg.findChild(QScrollArea, "exportLeftScrollArea")
+            self.assertIsNotNone(left_scroll)
+            for dark in (False, True):
+                apply_theme(self._app, dark=dark)
+                for width, height in ((960, 680), (620, 520)):
+                    dlg.resize(width, height)
+                    dlg.show()
+                    self._app.processEvents()
+                    self.assertEqual(left_scroll.horizontalScrollBar().maximum(), 0)
+                    for btn in list(dlg._template_mode_buttons.values()) + list(dlg._scope_mode_buttons.values()):
+                        self.assertGreaterEqual(btn.width(), btn.fontMetrics().horizontalAdvance(btn.text()) + 8)
+        finally:
+            cleanup_template_staging_dir(dlg.take_staging_dir())
+            dlg.close()
+            dlg.deleteLater()
 
 
 class RealWordComTemplateVerificationTests(unittest.TestCase):
