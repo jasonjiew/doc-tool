@@ -129,6 +129,15 @@ class DiagnosticDialogTests(unittest.TestCase):
         self.assertEqual(quit_calls, [True])
         self.assertEqual(restarted, [True])
 
+    def test_open_app_dir_and_diagnose_button_presence(self) -> None:
+        from doc_tool.ui.fidelity_diagnostic_dialog import FidelityDiagnosticDialog
+
+        dialog = FidelityDiagnosticDialog(report=self._report())
+        self.assertIsNotNone(dialog._btn_open_app_dir)
+        self.assertIsNotNone(dialog._btn_run_diagnose)
+        app_dir = dialog._app_directory()
+        self.assertTrue(app_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

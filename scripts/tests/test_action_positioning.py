@@ -49,25 +49,32 @@ class TestActionPositioningAndLogic(unittest.TestCase):
         self.assertEqual(bar._diag_btn.property("btnRole"), "secondary")
         self.assertEqual(bar._merge_btn.property("btnRole"), "secondary")
 
-        # 检查布局中的相对位置：日常快速导出最前，其后项目检查→快速构建→正式出稿
+        # 检查布局中的相对位置：日常快速导出最前，其后项目检查→快速构建→正式出稿。
+        # 3.1.0 起「导出 Word」是 Split Button（主按钮 + ▾ 菜单），主按钮位于嵌套
+        # 的 export_group 中，因此用递归路径而不是只扫描第一层布局。
+        def _path_in_layout(layout, target, prefix=()):
+            for i in range(layout.count()):
+                item = layout.itemAt(i)
+                if item.widget() is target:
+                    return prefix + (i,)
+                child = item.layout()
+                if child is not None:
+                    found = _path_in_layout(child, target, prefix + (i,))
+                    if found is not None:
+                        return found
+            return None
+
         main_layout = bar.layout().itemAt(0).layout()
-        idx_quick = -1
-        idx_validate = -1
-        idx_diag = -1
-        idx_merge = -1
-        for i in range(main_layout.count()):
-            w = main_layout.itemAt(i).widget()
-            if w == bar._quick_export_btn:
-                idx_quick = i
-            elif w == bar._validate_btn:
-                idx_validate = i
-            elif w == bar._diag_btn:
-                idx_diag = i
-            elif w == bar._merge_btn:
-                idx_merge = i
+        idx_quick = _path_in_layout(main_layout, bar._quick_export_btn)
+        idx_validate = _path_in_layout(main_layout, bar._validate_btn)
+        idx_diag = _path_in_layout(main_layout, bar._diag_btn)
+        idx_merge = _path_in_layout(main_layout, bar._merge_btn)
 
         self.assertTrue(
-            idx_quick != -1 and idx_validate != -1 and idx_diag != -1 and idx_merge != -1
+            idx_quick is not None
+            and idx_validate is not None
+            and idx_diag is not None
+            and idx_merge is not None
         )
         self.assertLess(idx_quick, idx_validate, "日常导出 Word 应排在项目检查之前")
         self.assertLess(idx_validate, idx_diag, "项目检查应排在快速构建之前")

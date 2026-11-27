@@ -242,6 +242,18 @@ class SessionStateTests(unittest.TestCase):
         self.assertEqual(restored.scroll_positions, {"b.md": 7})
         self.assertEqual(restored.preview_enabled, {"b.md": True})
 
+    def test_branch_name_roundtrip_and_legacy_missing(self):
+        from doc_tool.application.content.workspace_state import SessionState
+
+        s = SessionState(open_tabs=["a.md"], branch_name="feat/doc-work")
+        data = s.to_dict()
+        self.assertEqual(data["branchName"], "feat/doc-work")
+        restored = SessionState.from_dict(data)
+        self.assertEqual(restored.branch_name, "feat/doc-work")
+        # 旧会话无 branchName 字段时安全回退空串
+        data.pop("branchName")
+        self.assertEqual(SessionState.from_dict(data).branch_name, "")
+
     def test_empty_when_no_tabs(self):
         from doc_tool.application.content.workspace_state import SessionState
 

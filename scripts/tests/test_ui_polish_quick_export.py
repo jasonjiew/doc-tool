@@ -83,7 +83,7 @@ class ProjectBarQuickExportTests(unittest.TestCase):
     def test_tooltip_reports_unsaved_source_and_count(self):
         bar = ProjectBar()
         bar.set_pending_edits(0)
-        self.assertIn("整份已保存内容", bar._quick_export_tooltip())
+        self.assertIn("当前编辑内容", bar._quick_export_tooltip())
         bar.set_pending_edits(3)
         tooltip = bar._quick_export_tooltip()
         self.assertIn("当前编辑内容", tooltip)
@@ -188,7 +188,7 @@ class QuickExportWiringTests(unittest.TestCase):
         self.assertEqual(captured["buffer_texts"], {"01-x.md": "改过的正文"})
         self.assertTrue(captured.get("presented"))
 
-    def test_quick_export_without_buffers_falls_back_to_saved(self):
+    def test_quick_export_without_buffers_defaults_to_current_content(self):
         from doc_tool.application import project_export as export_mod
 
         captured = {}
@@ -205,7 +205,7 @@ class QuickExportWiringTests(unittest.TestCase):
             while self.window.runner.is_running and time.monotonic() < deadline:
                 QApplication.processEvents()
                 time.sleep(0.02)
-        self.assertEqual(captured["request"].source_mode, SOURCE_MODE_SAVED)
+        self.assertEqual(captured["request"].source_mode, SOURCE_MODE_CURRENT_BUFFER)
         self.assertEqual(captured["request"].scope.kind, SCOPE_PROJECT)
 
     def test_busy_runner_refuses_second_start_and_keeps_state(self):
@@ -490,6 +490,42 @@ class QuickExportWiringTests(unittest.TestCase):
                 QApplication.processEvents()
                 time.sleep(0.02)
         self.assertEqual(len(captured), 1, "确认后应且仅提交一次任务")
+
+    def test_compact_confirmation_keeps_details_and_checks_chapter_selection(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from doc_tool.application.intake_contract import FORMAT_PDF, SCOPE_CHAPTERS
+
+        dialog = ExportSettingsDialog(
+            compact=True, project_root=str(self.work), destination=str(self.out),
+            chapters=["a.md", "b.md"], document_no="DOC-001",
+            document_name="确认试稿", document_version="1.0",
+        )
+        self.addCleanup(dialog.close)
+        dialog.show()
+        QApplication.processEvents()
+        self.assertTrue(dialog._compact_page.isVisible())
+        self.assertFalse(dialog._details_splitter.isVisible())
+        self.assertEqual(dialog.source_mode(), SOURCE_MODE_CURRENT_BUFFER)
+
+        dialog._focus_chapter_settings()
+        self.assertTrue(dialog._details_splitter.isVisible())
+        self.assertTrue(dialog._chapter_search.hasFocus())
+        self.assertEqual(dialog.scope_kind(), SCOPE_CHAPTERS)
+        dialog._on_submit()
+        self.assertIsNone(dialog.submitted_request())
+        self.assertIn("至少选择一章", dialog._error_label.text())
+
+        dialog._chapter_list.item(1).setCheckState(Qt.CheckState.Checked)
+        dialog._format_boxes[FORMAT_PDF].setChecked(True)
+        dialog._toggle_details.click()
+        self.assertTrue(dialog._compact_page.isVisible())
+        self.assertEqual(dialog.selected_chapters(), ["b.md"])
+        self.assertIn("PDF", dialog._summary.text())
+        self.assertEqual(dialog.request().scope.chapters, ["b.md"])
+        dialog._compact_name.setText("交付文件")
+        QTest.keyClick(dialog, Qt.Key.Key_Return)
+        self.assertEqual(dialog.submitted_request().output_name, "交付文件")
 
     def test_quick_export_real_events_button_and_shortcut(self):
         """Task 9.2: 用真实 Qt 按钮点击和 Ctrl+E 快捷键驱动打开→取消→重开→确认。"""

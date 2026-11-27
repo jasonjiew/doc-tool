@@ -198,11 +198,14 @@ class MainWindowResultsTests(unittest.TestCase):
         editor_focus_before = self._app.focusWidget()
         self.window._present_export_report(report)
         self._app.processEvents()
-        # 成果进入非模态页；普通完成不得弹阻塞模态框，也不夺走编辑焦点。
-        self.assertEqual(
-            self.window._task_dock._stack.currentWidget().__class__.__name__,
-            "ExportResultsView",
+        # 成果进入非模态渐进页；普通完成不得弹阻塞模态框，也不夺走编辑焦点。
+        self.assertTrue(
+            self.window._task_dock._stack.currentWidget().isAncestorOf(
+                self.window._task_dock.results_view()
+            )
+            or self.window._task_dock._stack.currentWidget() is self.window._task_dock.results_view()
         )
+        self.assertFalse(self.window._task_dock.results_view().isHidden())
         view = self.window._task_dock.results_view()
         self.assertIsNotNone(view.current_round())
         self.assertIn("轮", view.current_round().summary_line())

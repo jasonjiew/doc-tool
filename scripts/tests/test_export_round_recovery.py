@@ -193,6 +193,56 @@ class OriginalRoundRecoveryTests(_ProjectCase):
         self.assertEqual(word.attempts, 2)
         self.assertIn("内核临时失败", word.message)
 
+    def test_word_is_published_before_pdf_conversion_starts(self):
+        from doc_tool.application import project_export
+        from doc_tool.application.intake_contract import FormatResult
+
+        snapshots = []
+        destination = self.work / "progress"
+        destination.mkdir()
+        word = destination / "ready.docx"
+        word.write_bytes(b"published word")
+
+        def docx(*args, **kwargs):
+            return FormatResult(format=FORMAT_DOCX, status=STATUS_READY, path=str(word)), str(word)
+
+        def pdf(*args, **kwargs):
+            published = snapshots[-1]
+            self.assertEqual(published.result_for(FORMAT_DOCX).path, str(word))
+            self.assertEqual(published.result_for(FORMAT_PDF).status, "in-progress")
+            return FormatResult(format=FORMAT_PDF, status="failed", message="fixture conversion failed")
+
+        with patch.object(project_export, "_run_docx", docx), patch.object(project_export, "_run_pdf", pdf):
+            final = run_project_export(ExportRequest(
+                project_root=str(self.project), destination=str(destination),
+                formats=[FORMAT_DOCX, FORMAT_PDF], refresh=False,
+            ), on_round_progress=snapshots.append)
+        self.assertEqual(final.result_for(FORMAT_DOCX).path, str(word))
+        self.assertEqual(final.result_for(FORMAT_PDF).status, "failed")
+
+    def test_durable_history_keeps_same_directory_and_other_directory_rounds(self):
+        from doc_tool.application.project_export import ExportReport, read_export_history, read_export_index
+
+        first_dir = self.work / "same-output"
+        second_dir = self.work / "different-output"
+        reports = []
+        for index, destination in enumerate((first_dir, first_dir, second_dir)):
+            report = ExportReport(
+                roundId=f"round-{index}", captureId=f"capture-{index}",
+                projectRoot=str(self.project), destination=str(destination), sourceBranch="feature/example",
+            )
+            write_export_index(report)
+            reports.append(report)
+
+        self.assertEqual(read_export_index(first_dir).roundId, reports[1].roundId)
+        restored = read_export_history(str(self.project))
+        self.assertCountEqual(
+            [(item.roundId, item.captureId, item.destination) for item in restored],
+            [(item.roundId, item.captureId, item.destination) for item in reports],
+        )
+        self.assertTrue(all(item.sourceBranch == "feature/example" for item in restored))
+        self.assertEqual(len({item.indexPath for item in restored}), 3)
+
 
 class RoundIdentityTests(unittest.TestCase):
     def test_known_capture_requires_matching_nonempty_report_identity(self):
@@ -337,8 +387,11 @@ class RoundRegenerationTests(_ProjectCase):
     def test_view_retains_scope_for_new_round_when_latest_index_is_overwritten(self):
         first = self._export(ExportScope(kind=SCOPE_CHAPTERS, chapters=[self.selected]))
         view = self.window._record_export_round(first)
-        self._export()  # 最新索引属于另一轮，不能用来补原轮。
-        self.assertIsNone(self.window._report_for_round(view))
+        second = self._export()
+        self.assertNotEqual(first.roundId, second.roundId)
+        recovered = self.window._report_for_round(view)
+        self.assertEqual(recovered.captureId, first.captureId)
+        self.assertEqual(recovered.scope.to_dict(), first.scope.to_dict())
         submissions = []
         self.window._run_export_task = lambda **task: submissions.append(task)
         self._confirm_settings()
@@ -500,6 +553,96 @@ class RoundRegenerationTests(_ProjectCase):
         retry_report = captured[0]
         self.assertEqual(retry_report.captureId, first.captureId, "原内容重试必须复用原 captureId")
         self.assertEqual(retry_report.roundId, first.roundId, "原内容重试必须保持原 roundId")
+
+    def test_row_actions_cover_pdf_retry_word_refresh_source_locate_and_missing_origin(self):
+        from doc_tool.application.intake_contract import (
+            FORMAT_PDF,
+            STATUS_FAILED,
+            STATUS_PENDING_CONVERT,
+            STATUS_PENDING_REFRESH,
+            FormatResult,
+        )
+        from doc_tool.ui.export_rounds import ExportRoundView, RoundFormatView
+
+        first = self._old_docx(self._export(ExportScope(kind=SCOPE_CHAPTERS, chapters=[self.selected])))
+        first = replace(
+            first,
+            results=[
+                FormatResult(
+                    format=FORMAT_DOCX,
+                    status=STATUS_PENDING_REFRESH,
+                    path=first.docxPath,
+                    sha256=sha256_file(Path(first.docxPath)),
+                    formal=False,
+                    message="目录与页码待刷新",
+                ),
+                FormatResult(
+                    format=FORMAT_PDF,
+                    status=STATUS_PENDING_CONVERT,
+                    path="",
+                    message="本机缺少 Word 转换后端",
+                ),
+            ],
+        )
+        write_export_index(first)
+        self.window._refresh_export_results(first)
+        view = self.window._task_dock.results_view()
+
+        # 修改磁盘正文与编辑缓冲后点击 PDF 行的「补 PDF（原轮）」：不得混入新正文，且仅补 PDF
+        (self.content / self.selected).write_text("修改后的新正文内容", encoding="utf-8")
+        self.window._collect_buffer_texts = lambda: {self.selected: "未保存的新缓冲内容"}
+
+        retried_calls = []
+        refreshed_calls = []
+        original_retry = self.window._run_export_task
+        self.window._run_export_task = lambda **task: retried_calls.append(task)
+        view._on_refresh_fields = lambda rv: refreshed_calls.append(rv)
+        self.window._refresh_export_results(first)
+
+        docx_row = view._format_rows[FORMAT_DOCX]
+        pdf_row = view._format_rows[FORMAT_PDF]
+        self.assertFalse(docx_row.recover.isHidden())
+        self.assertEqual(docx_row.recover.text(), "更新目录")
+        self.assertFalse(pdf_row.recover.isHidden())
+        self.assertEqual(pdf_row.recover.text(), "补 PDF（原轮）")
+
+        docx_row.recover.click()
+        self.assertEqual(len(refreshed_calls), 1)
+        self.assertEqual(refreshed_calls[0].round_id, first.roundId)
+
+        pdf_row.recover.click()
+        self.assertEqual(len(retried_calls), 1)
+        prior_report, pending_formats = retried_calls[0]["args"]
+        self.assertEqual(pending_formats, [FORMAT_PDF])
+        self.assertEqual(prior_report.roundId, first.roundId)
+        self.assertEqual(prior_report.captureId, first.captureId)
+        self.assertEqual(prior_report.docxPath, first.docxPath)
+        self.assertNotIn("buffer_texts", retried_calls[0]["kwargs"])
+        self.window._run_export_task = original_retry
+
+        # 缺失原轮身份且失败带可核实源位置时：隐藏「补 PDF（原轮）」，展示行内「定位问题」
+        located = []
+        view._on_locate_source = lambda path, line: located.append((path, line))
+        legacy_failed = ExportRoundView(
+            round_id="legacy-fail",
+            capture_id="",
+            project_root=str(self.project),
+            destination=str(self.work / "output"),
+            formats=[
+                RoundFormatView(
+                    format=FORMAT_PDF,
+                    status=STATUS_FAILED,
+                    message="缺图失败",
+                    locations=[{"path": self.selected, "line": 3}],
+                )
+            ],
+        )
+        view.render([legacy_failed], "legacy-fail")
+        fail_row = view._format_rows[FORMAT_PDF]
+        self.assertTrue(fail_row.recover.isHidden())
+        self.assertFalse(fail_row.locate_source.isHidden())
+        fail_row.locate_source.click()
+        self.assertEqual(located, [(self.selected, 3)])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

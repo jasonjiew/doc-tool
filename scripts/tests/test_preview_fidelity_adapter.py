@@ -174,6 +174,64 @@ class PreviewAdapterFidelityLifecycleTests(unittest.TestCase):
         self.assertEqual(adapter._current_text, "# 正在编辑的重要章节\n\n正文文字不能丢失。")
         self.assertGreater(adapter._crash_count, 0)
 
+    def test_multiple_writing_tabs_share_one_browser_when_preview_opens(self):
+        from PySide6.QtTest import QTest
+        from doc_tool.ui.content.tabs_host import TabsHost
+
+        tabs = TabsHost(DummyWriter())
+        self.addCleanup(tabs.close)
+        tabs.resize(1024, 640)
+        tabs.show()
+        for index in range(3):
+            tabs.open_file(f"chapter-{index}.md", f"# Chapter {index}")
+        self.assertIsNone(tabs._workspace_preview.browser)
+
+        current = tabs.current_editor()
+        current.set_view_mode(EditorPanel.VIEW_COMPARE)
+        browser = tabs._workspace_preview.browser
+        self.assertIsNotNone(browser)
+        for _ in range(100):
+            if current._preview._stack.currentWidget() is browser:
+                break
+            QTest.qWait(50)
+        self.assertIs(current._preview._stack.currentWidget(), browser)
+
+        tabs.activate("chapter-0.md")
+        first = tabs.current_editor()
+        self.assertIsNone(first._preview._fidelity_browser)
+        first.set_view_mode(EditorPanel.VIEW_COMPARE)
+        self.assertIs(first._preview._fidelity_browser, browser)
+        self.assertIsNone(current._preview._fidelity_browser)
+        self.assertIn("Chapter 0", first._preview.toPlainText())
+        for _ in range(100):
+            if first._preview._stack.currentWidget() is browser:
+                break
+            QTest.qWait(50)
+        self.assertIs(first._preview._stack.currentWidget(), browser)
+        self.assertIn("Chapter 0", browser.document().toPlainText())
+
+        browser.renderProcessCrashed.emit("test renderer failure")
+        self.assertEqual(first._preview.mode(), PreviewMode.LIGHTWEIGHT)
+        self.assertIn("Chapter 0", first._preview.toPlainText())
+        self.assertIsNone(tabs._workspace_preview.browser)
+
+    def test_2_5_retry_fidelity_and_retry_button(self):
+        """验证高保真模式重试加载与按钮状态切换。"""
+        adapter = PreviewAdapter()
+        # 初始高保真可用，强制模拟降级
+        adapter._fidelity_available = False
+        adapter.set_mode(PreviewMode.LIGHTWEIGHT)
+        self.assertFalse(adapter._btn_retry.isHidden())
+        self.assertFalse(adapter._btn_diag.isHidden())
+
+        # 触发重试
+        res = adapter.retry_fidelity()
+        self.assertTrue(res)
+        self.assertTrue(adapter.is_fidelity_available())
+        self.assertEqual(adapter.mode(), PreviewMode.FIDELITY)
+        self.assertTrue(adapter._btn_retry.isHidden())
+        self.assertTrue(adapter._btn_diag.isHidden())
+
 
 if __name__ == "__main__":
     unittest.main()

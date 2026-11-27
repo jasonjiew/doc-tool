@@ -376,6 +376,103 @@ class MultiWindowIsolationTests(BaseWindowCase):
         self.assertEqual(wsB._status_map(), {"b.md": "modified"})
         wB.close()
 
+    def test_switching_theme_updates_open_windows_and_new_chapter_previews(self):
+        from doc_tool.ui.styles import apply_theme
+
+        self.addCleanup(apply_theme, self.app, False)
+        apply_theme(self.app, False)
+        a = make_project(self._tmp, "theme-a", {"content/a.md": "# A"})
+        b = make_project(self._tmp, "theme-b", {"content/b.md": "# B"})
+        factory = self._factory()
+        first, second = factory(), factory()
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        wa = self._open_in_window(first, a)
+        wb = self._open_in_window(second, b)
+        wa.tabs_host.open_file("a.md", "# A")
+        active = wa.tabs_host.current_editor()
+        first._toggle_theme()
+        self.assertTrue(first._dark)
+        self.assertTrue(second._dark)
+        self.assertTrue(active._preview._is_dark)
+        wb.tabs_host.open_file("b.md", "# B")
+        self.assertTrue(wb.tabs_host.current_editor()._preview._is_dark)
+
+    def test_document_picker_discards_outdated_open_completion(self):
+        from threading import Event
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from PySide6.QtTest import QTest
+
+        window = self._factory()()
+        self.addCleanup(window.close)
+        started, release = Event(), Event()
+        first = self._tmp / "older"
+        second = self._tmp / "latest"
+        shown = []
+        window.show_project = lambda summary: shown.append(summary.project_root)
+
+        def load(path):
+            root = Path(path)
+            if root == first:
+                started.set()
+                release.wait(5)
+            return SimpleNamespace(project_root=root)
+
+        with patch("doc_tool.application.project_service.open_project", side_effect=load):
+            window._open_document_choice(str(first), False)
+            self.assertTrue(started.wait(2))
+            window._open_document_choice(str(second), False)
+            try:
+                for _ in range(100):
+                    if shown:
+                        break
+                    QTest.qWait(20)
+                self.assertEqual(shown, [second])
+            finally:
+                release.set()
+            QTest.qWait(100)
+            self.assertEqual(shown, [second])
+
+    def test_document_picker_keeps_same_titles_and_missing_recent_records(self):
+        from unittest.mock import patch
+        from doc_tool.application.project_service import RecentEntry
+        from doc_tool.ui.content.document_picker import _scan_documents
+
+        first = make_project(self._tmp, "same-title", {"content/general/a.md": "# A"})
+        second = make_project(self._tmp / "elsewhere", "same-title", {"content/general/b.md": "# B"})
+        missing = self._tmp / "offline"
+        with patch(
+            "doc_tool.ui.content.document_picker.load_recent_projects",
+            return_value=[RecentEntry(str(first), "recent"), RecentEntry(str(missing), "offline")],
+        ):
+            choices = _scan_documents([str(first), str(second), str(first / ".")])
+        self.assertEqual(len(choices), 3)
+        self.assertEqual(sum(item.title == "same-title" for item in choices), 2)
+        self.assertEqual({item.path for item in choices if item.available}, {str(first), str(second)})
+        offline = next(item for item in choices if not item.available)
+        self.assertEqual(offline.path, str(missing))
+
+    def test_late_export_progress_does_not_repaint_another_project(self):
+        from queue import SimpleQueue
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        window = self._factory()()
+        self.addCleanup(window.close)
+        first = self._tmp / "previous"
+        current = self._tmp / "current"
+        window._project_summary = SimpleNamespace(project_root=current)
+        window._export_progress_queue = SimpleQueue()
+        window._refresh_export_results = Mock()
+        window._export_progress_queue.put(SimpleNamespace(projectRoot=str(first)))
+        window._drain_export_progress()
+        window._refresh_export_results.assert_not_called()
+        report = SimpleNamespace(projectRoot=str(current))
+        window._export_progress_queue.put(report)
+        window._drain_export_progress()
+        window._refresh_export_results.assert_called_once_with(report)
+
     def test_duplicate_project_open_activates_existing_window(self):
         """同一项目重复打开：复用已有窗口，不产生第二个可写窗口。"""
         repo = self._tmp / "repo"
@@ -734,6 +831,174 @@ class VcsBackupPolicyTests(BaseWindowCase):
             (pb / "content/b.md").read_text(encoding="utf-8"), "v2"
         )
         ws.shutdown()
+
+
+class SessionHubHotSwitchTests(unittest.TestCase):
+    """任务 2.3：应用级 SessionRegistry + TaskHub 同窗热切换与后台导出归属。"""
+
+    def setUp(self):
+        self._tmp = Path(tempfile.mkdtemp(prefix="doc_tool_hot_switch_"))
+        from PySide6.QtWidgets import QApplication
+        self._app = QApplication.instance() or QApplication([])
+
+    def tearDown(self):
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def _wait_project_ready(self, window, target_root: Path, timeout: float = 10.0) -> None:
+        deadline = time.monotonic() + timeout
+        target_key = str(target_root.resolve()).casefold()
+        while time.monotonic() < deadline:
+            self._app.processEvents()
+            summary = getattr(window, "_project_summary", None)
+            ws = getattr(window, "_content_workspace", None)
+            if (
+                summary is not None
+                and str(Path(summary.project_root).resolve()).casefold() == target_key
+                and ws is not None
+                and ws.is_index_ready()
+            ):
+                self._app.processEvents()
+                return
+            time.sleep(0.02)
+        self.fail(f"项目未在 {timeout}s 内就绪：{target_root}")
+
+    def test_same_window_hot_switch_preserves_tabs_draft_cursor_scroll_without_writing_disk(self):
+        from doc_tool.application.project_service import open_project
+        from doc_tool.ui.main_window import MainWindow
+        from doc_tool.ui.window_registry import WindowRegistry
+
+        pa = make_project(
+            self._tmp,
+            "proj_a",
+            {
+                "content/1.md": "行1\n行2\n行3\n" + "\n".join(f"内容行 {i}" for i in range(4, 120)),
+                "content/2.md": "第二章初始内容\n",
+            },
+        )
+        pb = make_project(self._tmp, "proj_b", {"content/b.md": "文档 B 初始内容\n"})
+        disk_before = (pa / "content/1.md").read_text(encoding="utf-8")
+
+        registry = WindowRegistry()
+        created = []
+
+        def factory():
+            w = MainWindow(window_registry=registry, window_factory=factory)
+            registry.register(w)
+            created.append(w)
+            return w
+
+        win = factory()
+        win.show_project(open_project(str(pa)))
+        self._wait_project_ready(win, pa)
+        ws_a = win._content_workspace
+        ws_a.open_file("1.md")
+        ws_a.open_file("2.md")
+        ws_a.tabs_host.activate("1.md")
+        ed1 = ws_a.tabs_host.editor_for("1.md")
+        ed1._editor.setPlainText(disk_before + "\n未保存的热切换草稿标记")
+        ed1.set_cursor_position(12)
+        ed1.set_scroll_position(20)
+        saved_scroll = ed1.scroll_position()
+        self.assertTrue(ed1.is_dirty())
+
+        # 同窗热切至 B（不弹保存提示、不新建第二窗口、不写正式磁盘文件）
+        win._open_document_choice(str(pb), False)
+        self._wait_project_ready(win, pb)
+        self.assertEqual(len(created), 1)
+        self.assertEqual((pa / "content/1.md").read_text(encoding="utf-8"), disk_before)
+
+        # 同窗热切回 A：页签、活跃章、草稿、光标、滚动均保留
+        win._open_document_choice(str(pa), False)
+        self._wait_project_ready(win, pa)
+        self.assertEqual(len(created), 1)
+        ws_a2 = win._content_workspace
+        self.assertEqual(ws_a2.tabs_host.open_rel_paths(), ["1.md", "2.md"])
+        self.assertEqual(ws_a2.tabs_host.current_rel_path(), "1.md")
+        ed1_restored = ws_a2.tabs_host.editor_for("1.md")
+        self.assertTrue(ed1_restored.is_dirty())
+        self.assertIn("未保存的热切换草稿标记", ed1_restored.plain_text())
+        self.assertEqual(ed1_restored.cursor_position(), 12)
+        self.assertEqual(ed1_restored.scroll_position(), saved_scroll)
+        self.assertEqual((pa / "content/1.md").read_text(encoding="utf-8"), disk_before)
+
+        for ed in ws_a2.tabs_host.editors():
+            ed._dirty = False
+        win.close()
+
+    def test_background_export_survives_hot_switch_and_records_only_to_origin_project(self):
+        import threading
+        from doc_tool.application.intake_contract import (
+            FORMAT_DOCX,
+            FormatResult,
+            STATUS_READY,
+        )
+        from doc_tool.application.project_export import ExportReport
+        from doc_tool.application.project_service import open_project
+        from doc_tool.ui.main_window import MainWindow
+        from doc_tool.ui.window_registry import WindowRegistry
+
+        pa = make_project(self._tmp, "proj_a", {"content/a.md": "A 正文\n"})
+        pb = make_project(self._tmp, "proj_b", {"content/b.md": "B 正文\n"})
+        fake_docx = pa / "output" / "a-out.docx"
+        fake_docx.parent.mkdir(parents=True, exist_ok=True)
+        fake_docx.write_bytes(b"PK\x03\x04")
+
+        registry = WindowRegistry()
+        win = MainWindow(window_registry=registry)
+        registry.register(win)
+        win.show_project(open_project(str(pa)))
+        self._wait_project_ready(win, pa)
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_export(*_args, **_kwargs):
+            started.set()
+            release.wait(timeout=5.0)
+            return ExportReport(
+                roundId="round-a-detached",
+                captureId="cap-a-detached",
+                createdAt="2026-11-27T19:40:00",
+                projectRoot=str(pa),
+                destination=str(fake_docx.parent),
+                docxPath=str(fake_docx),
+                results=[FormatResult(format=FORMAT_DOCX, status=STATUS_READY, path=str(fake_docx))],
+            )
+
+        win._run_export_task(
+            name="project-export",
+            target=slow_export,
+            args=(),
+            kwargs={},
+            message="正在导出 A…",
+        )
+        self.assertTrue(started.wait(timeout=3.0))
+
+        # A 正在后台导出时，同窗热切到 B
+        win._open_document_choice(str(pb), False)
+        self._wait_project_ready(win, pb)
+        self.assertFalse(win.runner.is_running)
+
+        # 放行 A 的后台导出完成
+        release.set()
+        deadline = time.monotonic() + 5.0
+        while registry.tasks.is_project_running(pa) and time.monotonic() < deadline:
+            self._app.processEvents()
+            time.sleep(0.02)
+        self._app.processEvents()
+
+        # 当前在 B：B 成果不应被 A 污染
+        self.assertIsNone(win._task_dock.results_view().current_round())
+        self.assertEqual(registry.rounds.for_project(str(pb)), [])
+        self.assertEqual(len(registry.rounds.for_project(str(pa))), 1)
+
+        # 切回 A：立即可见 A 的新成果轮次
+        win._open_document_choice(str(pa), False)
+        self._wait_project_ready(win, pa)
+        cur = win._task_dock.results_view().current_round()
+        self.assertIsNotNone(cur)
+        self.assertEqual(cur.round_id, "round-a-detached")
+        win.close()
 
 
 if __name__ == "__main__":

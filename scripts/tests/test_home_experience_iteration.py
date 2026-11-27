@@ -225,7 +225,7 @@ class HomeExperienceIterationTests(unittest.TestCase):
         """测试 MainWindow.close_project 闭环回到 EmptyState 视图。"""
         window = MainWindow()
         self.addCleanup(window.close)
-        window._init_content_workspace = lambda s: None
+        window._init_content_workspace = lambda s, **kwargs: None
 
         self.assertEqual(window._stack.currentWidget(), window._empty_state)
         self.assertIsNone(window.project)
@@ -252,13 +252,14 @@ class HomeExperienceIterationTests(unittest.TestCase):
         window.show_project(summary)
 
         self.assertEqual(window._stack.currentWidget(), window._ide_page)
-        self.assertFalse(window._project_bar._close_btn.isHidden())
+        # 3.1.0 紧凑顶栏把「关闭项目」收进「更多」菜单：以 QAction 可用性断言入口存在。
+        self.assertTrue(window._project_bar._close_action.isEnabled())
 
         success = window.close_project()
         self.assertTrue(success)
         self.assertIsNone(window.project)
         self.assertEqual(window._stack.currentWidget(), window._empty_state)
-        self.assertTrue(window._project_bar._close_btn.isHidden())
+        self.assertFalse(window._project_bar._close_action.isEnabled())
 
     def test_responsive_scroll_container_wrapping(self):
         """测试首页任务页被 QScrollArea 容器完整包裹，防止小屏截断。"""
@@ -375,7 +376,7 @@ class HomeExperienceIterationTests(unittest.TestCase):
         """测试当任务正在运行中时，MainWindow.close_project 拒绝关闭并保护工作区。"""
         window = MainWindow()
         self.addCleanup(window.close)
-        window._init_content_workspace = lambda s: None
+        window._init_content_workspace = lambda s, **kwargs: None
 
         summary = type("FakeSummary", (), {
             "manifest": type("Manifest", (), {
@@ -411,7 +412,7 @@ class HomeExperienceIterationTests(unittest.TestCase):
         """测试文件菜单中关闭项目动作的启用与禁用状态。"""
         window = MainWindow()
         self.addCleanup(window.close)
-        window._init_content_workspace = lambda s: None
+        window._init_content_workspace = lambda s, **kwargs: None
 
         # 无项目时动作禁用
         self.assertFalse(window._close_action.isEnabled())

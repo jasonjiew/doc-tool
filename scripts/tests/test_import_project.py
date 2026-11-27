@@ -950,5 +950,64 @@ class RoundtripGateTests(unittest.TestCase):
         self.assertIn("批注", text)
 
 
+
+class TableOptimizationTests(unittest.TestCase):
+    """测试表格优化：消除 gridSpan=1 / vMerge=none 误伤，以及两列功能表智能对齐康尚标准样式。"""
+
+    def test_gridspan_1_is_treated_as_simple(self):
+        from lxml import etree
+        from doc_tool.adapters.importer import _table_is_simple
+        xml = """<w:tbl xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:tr>
+                <w:tc>
+                    <w:tcPr><w:gridSpan w:val="1"/></w:tcPr>
+                    <w:p><w:r><w:t>A</w:t></w:r></w:p>
+                </w:tc>
+            </w:tr>
+        </w:tbl>"""
+        tbl = etree.fromstring(xml)
+        self.assertTrue(_table_is_simple(tbl))
+
+    def test_gridspan_2_is_treated_as_complex(self):
+        from lxml import etree
+        from doc_tool.adapters.importer import _table_is_simple
+        xml = """<w:tbl xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:tr>
+                <w:tc>
+                    <w:tcPr><w:gridSpan w:val="2"/></w:tcPr>
+                    <w:p><w:r><w:t>A</w:t></w:r></w:p>
+                </w:tc>
+            </w:tr>
+        </w:tbl>"""
+        tbl = etree.fromstring(xml)
+        self.assertFalse(_table_is_simple(tbl))
+
+    def test_feature_table_standardized_to_style_43(self):
+        from lxml import etree
+        from doc_tool.adapters.importer import _emit_table
+        xml = """<w:tbl xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:tr>
+                <w:tc><w:p><w:r><w:t>功能编号</w:t></w:r></w:p></w:tc>
+                <w:tc><w:p><w:r><w:t>Function-001</w:t></w:r></w:p></w:tc>
+            </w:tr>
+            <w:tr>
+                <w:tc><w:p><w:r><w:t>功能描述</w:t></w:r></w:p></w:tc>
+                <w:tc><w:p><w:r><w:t>测试描述信息</w:t></w:r></w:p></w:tc>
+            </w:tr>
+        </w:tbl>"""
+        tbl = etree.fromstring(xml)
+        cur_lines = []
+        tbl_map = []
+        with tempfile.TemporaryDirectory() as td:
+            counter, tbl_map, cur_lines = _emit_table(
+                tbl, Path(td), 0, tbl_map, "第1章", "requirement", cur_lines, emit_complex_table_proxy=False
+            )
+        self.assertEqual(len(cur_lines), 3)
+        expected_meta = "<!-- TBL:style=43 type=dxa tw=9859 trh=553 cols=1810,8049 cm=0,108,0,108 ind=0:dxa lay=autofit bd=single:auto:4:0 va=center -->"
+        self.assertEqual(cur_lines[0], expected_meta)
+        self.assertIn("| 功能编号 | Function-001 |", cur_lines[1])
+
+
 if __name__ == "__main__":
+
     unittest.main(verbosity=2)

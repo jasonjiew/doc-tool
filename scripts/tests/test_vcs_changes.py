@@ -1911,5 +1911,103 @@ class GitBranchAndWorkflowTests(RepoFixtureMixin, unittest.TestCase):
         self.assertIn("本地存在未跟踪的新增文件与远端冲突", res_untracked.error)
 
 
+
+    def test_commit_files_preserves_other_doc_staged_files_and_excludes_state_dir(self):
+        """勾选当前文档单文件提交时，另一文档已暂存文件原样保留在暂存区，且 .state/ 绝不被提交。"""
+        import subprocess
+        doc_a = make_project(self.repo, "req", {"content/a.md": "a1\n", "content/b.md": "b1\n"})
+        doc_b = make_project(self.repo, "design", {"content/d1.md": "d1\n"})
+        commit_all(self.repo, "init two docs")
+
+        # 另一文档已有 staged 修改与 staged 新增文件
+        (doc_b / "content" / "d1.md").write_text("d1-staged\n", encoding="utf-8")
+        (doc_b / "content" / "new_staged.md").write_text("new-staged\n", encoding="utf-8")
+        subprocess.run(["git", "add", "design/content/d1.md", "design/content/new_staged.md"], cwd=self.repo, check=True)
+
+        # 当前文档修改 a.md、b.md，并产生应用状态文件 .state/autosave.json
+        (doc_a / "content" / "a.md").write_text("a2-commit\n", encoding="utf-8")
+        (doc_a / "content" / "b.md").write_text("b2-keep-unchecked\n", encoding="utf-8")
+        (doc_a / ".state").mkdir(exist_ok=True)
+        (doc_a / ".state" / "autosave.json").write_text("{\"draft\": true}", encoding="utf-8")
+
+        svc = self.service(doc_a)
+        report = svc.detect()
+        # 故意混入 .state/ 路径，验证应用层强拦截排除
+        failures = vcs_commit_files(
+            report,
+            ["content/a.md", ".state/autosave.json"],
+            "commit only req a.md",
+        )
+        self.assertEqual(failures, [])
+
+        # HEAD 提交必须只包含 req/content/a.md
+        head_files = subprocess.run(
+            ["git", "show", "--pretty=", "--name-only", "HEAD"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        self.assertEqual([f.strip() for f in head_files if f.strip()], ["req/content/a.md"])
+
+        # design 的两个已暂存文件保持 staged，req/content/b.md 保持未暂存，.state/ 未入库
+        st = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.assertIn("M  design/content/d1.md", st)
+        self.assertIn("A  design/content/new_staged.md", st)
+        self.assertIn(" M req/content/b.md", st)
+        self.assertNotIn("A  req/.state", st)
+
+    def test_worktree_scope_commit_across_two_docs_leaves_unchecked_and_state_untouched(self):
+        """工作树范围检测排除 .state/，跨文档勾选提交后未勾选文件与状态目录保持原状。"""
+        import subprocess
+        doc_a = make_project(self.repo, "req", {"content/a.md": "a1\n", "content/b.md": "b1\n"})
+        doc_b = make_project(self.repo, "design", {"content/d1.md": "d1\n", "content/d2.md": "d2\n"})
+        commit_all(self.repo, "init two docs")
+
+        (doc_a / "content" / "a.md").write_text("a2\n", encoding="utf-8")
+        (doc_a / "content" / "b.md").write_text("b2\n", encoding="utf-8")
+        (doc_b / "content" / "d1.md").write_text("d1-v2\n", encoding="utf-8")
+        (doc_b / "content" / "d2.md").write_text("d2-v2\n", encoding="utf-8")
+        (doc_b / ".state").mkdir(exist_ok=True)
+        (doc_b / ".state" / "session.json").write_text("{}", encoding="utf-8")
+
+        svc = self.service(doc_a)
+        wt_report = svc.detect_worktree()
+        wt_paths = [f.path for f in wt_report.files]
+        self.assertIn("req/content/a.md", wt_paths)
+        self.assertIn("design/content/d1.md", wt_paths)
+        self.assertFalse(any(".state" in p for p in wt_paths))
+
+        failures = vcs_commit_files(
+            wt_report,
+            ["req/content/a.md", "design/content/d1.md"],
+            "commit selected across two docs",
+        )
+        self.assertEqual(failures, [])
+
+        head_files = sorted(
+            f.strip()
+            for f in subprocess.run(
+                ["git", "show", "--pretty=", "--name-only", "HEAD"],
+                cwd=self.repo,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.splitlines()
+            if f.strip()
+        )
+        self.assertEqual(head_files, ["design/content/d1.md", "req/content/a.md"])
+
+        svc.invalidate_cache()
+        remaining = sorted(f.path for f in svc.detect_worktree().files)
+        self.assertEqual(remaining, ["design/content/d2.md", "req/content/b.md"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

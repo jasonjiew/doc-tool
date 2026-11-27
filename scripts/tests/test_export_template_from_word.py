@@ -837,6 +837,152 @@ class ExportPipelineTemplateAndScopeTests(unittest.TestCase):
         self.assertIsNotNone(rep)
         self.assertEqual(rep.templateSelection.kind, TEMPLATE_KIND_PROJECT)
 
+    def test_existing_template_with_body_content_auto_stripped_and_pure_template_untouched(self):
+        """已有模板入口同时兼容「带完整正文的成品文档」与「已清正文的纯模板」。"""
+        rich_src = _write_rich_word_docx(self.work / "full-doc-as-existing-tpl.docx")
+        rich_sha_before = sha256_file(rich_src)
+        proj_tpl_before = (self.project / "template" / "template.docx").read_bytes()
+
+        # 1. 直接选用带完整正文/旧目录/旧图片的 Word 作为「已有模板」：应自动剥离旧正文并导出成功
+        req_full = ExportRequest(
+            project_root=str(self.project),
+            formats=[FORMAT_DOCX],
+            scope=ExportScope(kind=SCOPE_PROJECT),
+            source_mode=SOURCE_MODE_SAVED,
+            destination=str(self.work / "out-existing-full"),
+            template_selection=TemplateSelection(
+                kind=TEMPLATE_KIND_EXISTING,
+                template_path=str(rich_src),
+                template_sha256=rich_sha_before,
+                template_name=rich_src.name,
+            ),
+        )
+        report = run_project_export(req_full, skip_word_refresh=True)
+        docx_res = report.result_for(FORMAT_DOCX)
+        self.assertTrue(docx_res.usable, docx_res.message)
+        self.assertEqual(report.templateSelection.kind, TEMPLATE_KIND_EXISTING)
+        self.assertEqual(report.templateSelection.template_sha256, rich_sha_before)
+        self.assertEqual(sha256_file(rich_src), rich_sha_before, "原文件不得被改写")
+        self.assertTrue(
+            any("自动清除旧正文" in w for w in report.warnings),
+            f"应提示自动清除了旧正文: {report.warnings}",
+        )
+
+        with zipfile.ZipFile(docx_res.path, "r") as z:
+            doc_xml = etree.fromstring(z.read("word/document.xml"))
+            hdr_text = "".join(etree.fromstring(z.read("word/header1.xml")).itertext())
+        body_text = "".join(doc_xml.itertext())
+        self.assertIn("Custom Header Logo", hdr_text)
+        self.assertIn("项目方案说明书", body_text)
+        self.assertIn("登录节磁盘正文", body_text)
+        self.assertNotIn("旧正文内容", body_text)
+        self.assertNotIn("待删旧文", body_text)
+        self.assertNotIn("附录 横向章节", body_text)
+        self.assertEqual((self.project / "template" / "template.docx").read_bytes(), proj_tpl_before)
+
+        # 冻结快照内的 template.docx 已清理且 templateHash 与之匹配，补格式重试仍成功
+        retry_rep = retry_export_formats(report, [FORMAT_DOCX], skip_word_refresh=True)
+        self.assertTrue(retry_rep.result_for(FORMAT_DOCX).usable)
+
+        # 2. 选用已清除正文的纯模板：不触发误清除、无多余清除提醒、封面/目录完整保留
+        plan = inspect_word_template_source(rich_src)
+        derived = generate_derived_template(plan, staging_dir=self.staging)
+        pure_tpl = self.work / "pure-existing-tpl.docx"
+        shutil.copy2(derived.template_path, pure_tpl)
+        pure_sha = sha256_file(pure_tpl)
+        req_pure = ExportRequest(
+            project_root=str(self.project),
+            formats=[FORMAT_DOCX],
+            scope=ExportScope(kind=SCOPE_PROJECT),
+            source_mode=SOURCE_MODE_SAVED,
+            destination=str(self.work / "out-existing-pure"),
+            template_selection=TemplateSelection(
+                kind=TEMPLATE_KIND_EXISTING,
+                template_path=str(pure_tpl),
+                template_sha256=pure_sha,
+                template_name=pure_tpl.name,
+            ),
+        )
+        pure_rep = run_project_export(req_pure, skip_word_refresh=True)
+        self.assertTrue(pure_rep.result_for(FORMAT_DOCX).usable)
+        self.assertFalse(any("自动清除旧正文" in w for w in pure_rep.warnings))
+
+        # 3. 含目录且正文未套用 Heading 样式（纯文本编号章节）的文档同样可自动识别并剥离
+        unstyled_doc = self.work / "unstyled-post-toc.docx"
+        body_xml = (
+            "<w:p><w:r><w:t>无样式封面标题</w:t></w:r></w:p>"
+            "<w:sdt><w:sdtContent>"
+            '<w:p><w:fldSimple w:instr="TOC \\o &quot;1-3&quot;"><w:r><w:t>1 旧章</w:t></w:r></w:fldSimple></w:p>'
+            "</w:sdtContent></w:sdt>"
+            "<w:p><w:r><w:t>第1章 旧章节标题</w:t></w:r></w:p>"
+            "<w:p><w:r><w:t>应当被清除的纯文本旧正文</w:t></w:r></w:p>"
+            "<w:sectPr/>"
+        )
+        with zipfile.ZipFile(str(rich_src), "r") as zin, zipfile.ZipFile(str(unstyled_doc), "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename == "word/document.xml":
+                    data = (
+                        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                        '<w:document xmlns:w="' + W_NS + '"><w:body>' + body_xml + "</w:body></w:document>"
+                    ).encode("utf-8")
+                zout.writestr(item, data)
+        req_unstyled = ExportRequest(
+            project_root=str(self.project),
+            formats=[FORMAT_DOCX],
+            scope=ExportScope(kind=SCOPE_PROJECT),
+            source_mode=SOURCE_MODE_SAVED,
+            destination=str(self.work / "out-existing-unstyled"),
+            template_selection=TemplateSelection(
+                kind=TEMPLATE_KIND_EXISTING,
+                template_path=str(unstyled_doc),
+                template_sha256=sha256_file(unstyled_doc),
+            ),
+        )
+        unstyled_rep = run_project_export(req_unstyled, skip_word_refresh=True)
+        self.assertTrue(unstyled_rep.result_for(FORMAT_DOCX).usable)
+        with zipfile.ZipFile(unstyled_rep.result_for(FORMAT_DOCX).path, "r") as z:
+            u_text = "".join(etree.fromstring(z.read("word/document.xml")).itertext())
+        self.assertIn("无样式封面标题", u_text)
+        self.assertNotIn("应当被清除的纯文本旧正文", u_text)
+
+    def test_validate_pre_failure_surfaces_details_locations_and_report_ref(self):
+        """前校验失败时诊断报告必须透出具体失败项、定位与校验报告引用。"""
+        from unittest.mock import patch
+        from doc_tool.adapters import kernel as kernel_mod
+
+        def _fake_validate(manifest, paths, **kwargs):
+            report_override = Path(kwargs["report_override"])
+            report_override.parent.mkdir(parents=True, exist_ok=True)
+            md_target = paths.content_root / "1 功能" / "1.1 登录.md"
+            report_override.write_text(
+                "# general 严格校验报告\n\n"
+                "- [FAIL] 目录/Markdown 与 Word 元素顺序、上下文严格一致 — 元素数量不一致: expected=5, actual=9；"
+                "#1 内容/位置不一致: expected P='登录' ({0}:1); actual H=(1, '错位') (body[2])\n".format(md_target),
+                encoding="utf-8",
+            )
+            return False
+
+        req = ExportRequest(
+            project_root=str(self.project),
+            formats=[FORMAT_DOCX],
+            scope=ExportScope(kind=SCOPE_PROJECT),
+            source_mode=SOURCE_MODE_SAVED,
+            destination=str(self.work / "out-val-fail"),
+        )
+        with patch.object(kernel_mod, "validate_with_project", side_effect=_fake_validate):
+            rep = run_project_export(req, skip_word_refresh=True)
+        docx_res = rep.result_for(FORMAT_DOCX)
+        self.assertFalse(docx_res.usable)
+        self.assertEqual(docx_res.error_code, "E2002")
+        self.assertEqual(docx_res.failed_stage, "validate_pre")
+        self.assertIn("元素数量不一致", docx_res.message)
+        self.assertTrue(docx_res.locations, "应提取 Markdown 问题位置")
+        self.assertEqual(docx_res.locations[0].get("line"), 1)
+        diag_md = Path(rep.diagnosticsMdPath).read_text(encoding="utf-8")
+        self.assertIn("general-validation-pre.md", diag_md)
+        self.assertIn("1.1 登录.md:1", diag_md)
+
 
 class DesktopExportTemplateUiTests(unittest.TestCase):
     @classmethod
@@ -903,6 +1049,13 @@ class DesktopExportTemplateUiTests(unittest.TestCase):
             # 1. 非 .docx 错误拦截，不覆盖原有效模板（项目模板）
             self.assertFalse(dlg.select_existing_template(bad_doc, show_errors=True))
             self.assertEqual(dlg._active_template.kind, TEMPLATE_KIND_PROJECT)
+
+            # 1b. 「已有模板」选用含正文的 Word 文档应允许直接选中并提示导出时自动清除旧正文
+            self.assertTrue(dlg.select_existing_template(rich_src, show_errors=True))
+            self.assertEqual(dlg.template_kind(), TEMPLATE_KIND_EXISTING)
+            self.assertIn("自动清除旧正文", dlg._template_status_label.text())
+            dlg._template_mode_buttons[TEMPLATE_KIND_PROJECT].click()
+            self._app.processEvents()
 
             # 2. 异步预览 -> 手动调整起点 -> 生成并自动选中 -> 另存为独立模板
             dlg.start_preview_source(rich_src)

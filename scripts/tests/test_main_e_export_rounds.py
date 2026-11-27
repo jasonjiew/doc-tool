@@ -255,8 +255,11 @@ class ExportRoundTests(unittest.TestCase):
             ],
         )
         view.render([round1], "R1")
-        self.assertFalse(view._primary_btn.isHidden())
-        self.assertEqual(view._primary_btn.text(), "打开 Word")
+        self.assertTrue(view._primary_btn.isHidden())
+        word_row = view._format_rows[FORMAT_DOCX]
+        self.assertFalse(word_row.open.isHidden())
+        self.assertEqual(word_row.open.text(), "打开 Word")
+        self.assertEqual(word_row.open.property("btnRole"), "primary")
 
         # 2. Word 待刷新：主要操作为「打开 Word (待刷新)」
         round2 = ExportRoundView(
@@ -267,7 +270,9 @@ class ExportRoundTests(unittest.TestCase):
             ],
         )
         view.render([round2], "R2")
-        self.assertEqual(view._primary_btn.text(), "打开 Word (待刷新)")
+        self.assertIs(view._format_rows[FORMAT_DOCX], word_row)
+        self.assertTrue(view._primary_btn.isHidden())
+        self.assertEqual(word_row.open.property("btnRole"), "primary")
 
         # 3. 失败且有确切源定位：主要操作为「定位问题」
         round3 = ExportRoundView(

@@ -133,13 +133,17 @@ class ProjectBarOverflowTests(unittest.TestCase):
         self.assertEqual(calls, ["validate"], "更多菜单必须触发原 handler")
         self._app.processEvents()
 
-    def test_wide_bar_has_no_overflow(self):
+    def test_wide_bar_keeps_export_options_in_the_split_menu(self):
         bar = self._bar(1920)
-        # 精简后：主按钮「导出 Word」、次级「检查 (F5)」与「成果」常驻；开发诊断/老出稿动作收纳进「更多 ▾」
         self.assertTrue(bar._quick_export_btn.isVisible())
-        self.assertTrue(bar._validate_btn.isVisible())
+        self.assertFalse(bar._validate_btn.isVisible())
         self.assertTrue(bar._results_btn.isVisible())
-        self.assertTrue(bar._more_btn.isVisible(), "快速构建与正式出稿常驻于「更多 ▾」中")
+        self.assertTrue(bar._more_btn.isVisible())
+        self.assertTrue(bar._changes_btn.isVisible())
+        self.assertTrue(bar._export_menu_btn.isVisible())
+        self.assertIn(bar._validate_action, bar._export_menu.actions())
+        self.assertIn(bar._merge_action, bar._export_menu.actions())
+        self.assertFalse(bar._summary_frame.isVisible())
         self.assertIn("diag_build", bar._overflow.hidden_keys)
         self.assertIn("merge", bar._overflow.hidden_keys)
         self.assertFalse(bar._diag_btn.isVisible())
