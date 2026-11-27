@@ -144,6 +144,7 @@ all_hiddenimports = (
         "build_docx",
         "validate_docx",
         "refresh_fields",
+        "PySide6.QtNetwork",
     ]
 )
 
@@ -163,8 +164,7 @@ a = Analysis(
         "unittest.test",
         "test",  # Python 标准库 test 套件
         "tests",
-        # 排除未使用的 PySide6 Addons 大件（仅保留 QtCore/QtGui/QtWidgets/QtPdf）
-        "PySide6.QtNetwork",
+        # 排除未使用的 PySide6 Addons 大件（仅保留 QtCore/QtGui/QtWidgets/QtPdf 与 WebEngine 必需的 QtNetwork）
         "PySide6.QtQml",
         "PySide6.QtQuick",
         "PySide6.QtQuickWidgets",

@@ -30,7 +30,7 @@
 
 #define MyAppName "Doc Tool"
 #define MyAppNameEn "DocTool"
-#define MyAppVersion "3.0.4"
+#define MyAppVersion "3.1.0"
 #define MyAppPublisher "Doc Tool Project"
 #define MyAppURL "https://github.com/wangjie0721666-web/doc-tool"
 #define MyAppExeName "DocTool.exe"
@@ -109,8 +109,8 @@ Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{userdesktop}\{#MyAppName}"; Filename: "{app}\启动DocTool.cmd"; WorkingDir: "{app}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-; 安装完成后可选启动应用（经启动器）
-Filename: "{app}\启动DocTool.cmd"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent
+; 安装完成后可选启动应用（经启动器，使用原始用户身份启动避免提权引发 Chromium 沙箱禁止管理员运行冲突）
+Filename: "{app}\启动DocTool.cmd"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
 ; 卸载前确保应用已关闭

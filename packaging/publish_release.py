@@ -1,7 +1,7 @@
 """GitLab Release 手动发布与资产同步脚本。
 
 项目规范（docs/release/06-gitlab-release-specification.md）：
-内网 GitLab (http://192.168.0.242:8899/application/ai/doc-tool) 的正式 Release 统一通过本脚本
+内网 GitLab (http://192.168.0.242:8899/aigc/dr-management/ai-application/doc-tool) 的正式 Release 统一通过本脚本
 手动执行上传与发布，无需依赖或等待 GitLab CI 流水线。
 
 使用方式：
@@ -37,9 +37,10 @@ _force_utf8_stdio()
 
 # 内网 GitLab 地址与项目信息一律由环境变量注入，避免把内部主机名/项目 id 固化进源码。
 GITLAB_BASE = os.getenv("GITLAB_BASE", "http://192.168.0.242:8899").rstrip("/")
-PROJECT_PATH = os.getenv("GITLAB_PROJECT_PATH", "application/ai/doc-tool")
+PROJECT_PATH = os.getenv("GITLAB_PROJECT_PATH", "aigc/dr-management/ai-application/doc-tool")
 PROJECT_ID_RAW = os.getenv("GITLAB_PROJECT_ID", "119")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from doc_tool.domain.branding import PUBLIC_URL
 from doc_tool.domain.version import APP_VERSION
 VERSION = APP_VERSION
 TAG_NAME = "v" + VERSION
@@ -69,11 +70,21 @@ def get_project_path() -> str:
     """返回 GitLab 项目路径；未配置时给出明确报错。"""
     path = os.getenv("GITLAB_PROJECT_PATH", PROJECT_PATH).strip("/")
     if not path:
-        raise RuntimeError("请设置 GITLAB_PROJECT_PATH 环境变量（GitLab 项目路径，如 application/ai/doc-tool）")
+        raise RuntimeError("请设置 GITLAB_PROJECT_PATH 环境变量（GitLab 项目路径，如 aigc/dr-management/ai-application/doc-tool）")
     return path
 
 
 PROJECT_ID = int(PROJECT_ID_RAW) if PROJECT_ID_RAW.strip().isdigit() else 0
+
+
+def github_release_api_url(version: str) -> str:
+    """由 branding.PUBLIC_URL 推导 GitHub Release API 地址，仓库地址只保留一处真源。"""
+    repo_path = urllib.parse.urlsplit(PUBLIC_URL).path.strip("/")
+    owner, _, repo = repo_path.partition("/")
+    repo = repo[:-4] if repo.endswith(".git") else repo
+    if not owner or not repo or "/" in repo:
+        raise RuntimeError(f"无法从 PUBLIC_URL 解析 GitHub 仓库：{PUBLIC_URL}")
+    return f"https://api.github.com/repos/{owner}/{repo}/releases/tags/v{version}"
 
 
 def get_token() -> str:
@@ -92,21 +103,32 @@ def get_token() -> str:
     return token
 
 
-def ensure_release_assets(out_dir: str, version: str) -> None:
-    """若本地缺少发布资产或指定了 --from-github，则自动从 GitHub Release 下载同步。"""
+def ensure_release_assets(out_dir: str, version: str) -> list[str]:
+    """若本地缺少发布资产或指定了 --from-github，则自动从 GitHub Release 下载同步。
+
+    返回同步后仍缺失的必需资产文件名；调用方据此决定是否中止发布。
+    """
     required = [
         f"DocTool-Setup-{version}.exe",
         f"DocTool-Setup-{version}.exe.sha256",
         f"DocTool-{version}-portable.zip",
         f"DocTool-{version}-portable.zip.sha256",
+        f"DocTool-{version}-sbom.txt",
+        f"DocTool-{version}.cdx.json",
+        f"DocTool-{version}.spdx.json",
+        "latest.json",
     ]
-    missing = [f for f in required if not os.path.exists(os.path.join(out_dir, f))]
+
+    def _missing() -> list[str]:
+        return [f for f in required if not os.path.exists(os.path.join(out_dir, f))]
+
+    missing = _missing()
     sync_requested = "--from-github" in sys.argv or "--sync" in sys.argv
     if not missing and not sync_requested:
-        return
+        return []
 
     print(f"正在从 GitHub Release v{version} 同步发布资产...", flush=True)
-    api_url = f"https://api.github.com/repos/jasonjiew/doc-tool/releases/tags/v{version}"
+    api_url = github_release_api_url(version)
     try:
         req = urllib.request.Request(api_url, headers={"User-Agent": "doc-tool-sync"})
         rel_data = json.loads(urllib.request.urlopen(req).read())
@@ -127,6 +149,7 @@ def ensure_release_assets(out_dir: str, version: str) -> None:
         print("GitHub Release 资产同步完成。", flush=True)
     except Exception as e:
         print(f"从 GitHub 同步资产提示（若本地已有产物将直接使用）: {e}", flush=True)
+    return _missing()
 
 
 def calc_sha256(filepath: str) -> str:
@@ -307,7 +330,14 @@ def main():
     from doc_tool.domain.version import get_commit_id
     commit_sha = get_commit_id()[:7]
     out_dir = os.path.join(repo_root, "packaging", "Output")
-    ensure_release_assets(out_dir, VERSION)
+    release_only = "--release-only" in sys.argv
+    missing_assets = ensure_release_assets(out_dir, VERSION)
+    if missing_assets and not release_only:
+        print("缺少必需的发布资产，拒绝创建空版本 Release：", flush=True)
+        for name in missing_assets:
+            print(f"  - {name}", flush=True)
+        print("请先完成打包，或加 --release-only 仅更新发布说明后重试。", flush=True)
+        raise SystemExit(1)
 
     files_to_upload = [
         (f"DocTool-Setup-{VERSION}.exe", os.path.join(out_dir, f"DocTool-Setup-{VERSION}.exe")),
@@ -325,8 +355,20 @@ def main():
     if os.path.exists(cer_path):
         files_to_upload.append(("codesign.cer", cer_path))
 
-    release_only = "--release-only" in sys.argv
     existing_files = [item for item in files_to_upload if os.path.exists(item[1])]
+    latest_path = os.path.join(out_dir, "latest.json")
+    if not release_only and os.path.exists(latest_path):
+        try:
+            with open(latest_path, "r", encoding="utf-8") as handle:
+                latest_data = json.load(handle)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"latest.json 无法解析，拒绝发布：{exc}")
+        latest_version = str(latest_data.get("version") or "")
+        if latest_version != VERSION:
+            raise SystemExit(
+                f"latest.json 记录的版本为 {latest_version or '（空）'}，与本次发布版本 {VERSION} 不一致；"
+                "请先执行 python packaging/generate_latest_json.py --output packaging/Output/latest.json 重新生成。"
+            )
     links = []
 
     if not release_only and existing_files:
@@ -583,6 +625,8 @@ def main():
             asset_table_lines.append(f"| `{fn}` | {type_label} | {sz_mb} | {sha} | [直接下载]({lk['url']}) |")
         description += "\n" + "\n".join(asset_table_lines) + "\n"
 
+    if not links and not release_only:
+        raise SystemExit("未上传任何发布资产，拒绝创建空版本 Release")
     rel = create_or_update_release(token, description, links)
     print("\nRelease 发布成功！")
     print(f"Release URL: {base}/{project_path}/-/releases/{TAG_NAME}")
