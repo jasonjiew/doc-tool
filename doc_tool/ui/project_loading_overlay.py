@@ -327,7 +327,6 @@ class ProjectLoadingOverlay(QWidget):
         self._spinner.start()
         self.show()
         self.raise_()
-        QApplication.processEvents()
 
     def show_stage(self, stage_text: str) -> None:
         """更新当前执行阶段文字并步进进度。"""
@@ -351,7 +350,6 @@ class ProjectLoadingOverlay(QWidget):
             self._progress_bar.setValue(25)
 
         self._update_step_pills()
-        QApplication.processEvents()
 
     def finish(self, on_finished: Optional[Callable[[], None]] = None, *args) -> None:
         """平滑淡出并隐藏遮罩。"""

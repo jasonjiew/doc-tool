@@ -22,6 +22,26 @@ class WindowRegistry:
     def __init__(self) -> None:
         # 强引用列表：防止顶层窗口被 GC（PySide6 顶层窗口不持有 parent）。
         self._windows: List[object] = []
+        self._context = None
+
+    @property
+    def context(self):
+        if self._context is None:
+            from doc_tool.ui.workbench_context import WorkbenchContext
+            self._context = WorkbenchContext()
+        return self._context
+
+    @property
+    def sessions(self):
+        return self.context.sessions
+
+    @property
+    def tasks(self):
+        return self.context.tasks
+
+    @property
+    def rounds(self):
+        return self.context.rounds
 
     # --- 注册 / 注销 ---
 

@@ -42,6 +42,8 @@ class SessionState:
     #: UI2-C 3.3：阅读视图与字号档位（个人偏好）。
     view_mode: str = "write"
     font_step: float = 1.0
+    #: Git 项目会话所属分支名（可选扩展，旧会话缺省为空串）。
+    branch_name: str = ""
 
     @property
     def empty(self) -> bool:
@@ -83,6 +85,7 @@ class SessionState:
             "cursorPositions": self.cursor_positions,
             "viewMode": self.view_mode,
             "fontStep": self.font_step,
+            **({"branchName": self.branch_name} if self.branch_name else {}),
         }
 
     @classmethod
@@ -102,6 +105,7 @@ class SessionState:
             cursor_positions=_str_int_dict(data.get("cursorPositions")),
             view_mode=str(data.get("viewMode") or "write"),
             font_step=_coerce_float(data.get("fontStep"), 1.0),
+            branch_name=str(data.get("branchName") or ""),
         )
 
 

@@ -58,7 +58,7 @@ from doc_tool.domain.version import APP_VERSION, get_build_info
 from doc_tool.ui.content.unsaved_prompt import confirm_unsaved_dialog
 from doc_tool.ui.project_bar import ProjectBar
 from doc_tool.ui.empty_state import EmptyState
-from doc_tool.ui.styles import apply_theme, is_dark_theme
+from doc_tool.ui.styles import apply_theme, is_dark_theme, theme_events
 from doc_tool.ui.task_dock import TaskDock
 from doc_tool.ui.operation_loading_overlay import run_async_operation
 from doc_tool.ui.task_bridge import (
@@ -191,11 +191,19 @@ class MainWindow(QMainWindow):
         window_factory=None,
     ) -> None:
         super().__init__(parent)
-        self.runner = TaskRunner()
+        self._local_runner = TaskRunner()
+        self.runner = self._local_runner
         self._unsaved_resolver = unsaved_resolver or confirm_unsaved_dialog
         # 多窗口：注册表保存强引用；工厂回调用于「在新窗口打开项目」。
         self._window_registry = window_registry
         self._window_factory = window_factory
+        from doc_tool.ui.workbench_context import WorkbenchContext
+
+        self._workbench_ctx = (
+            window_registry.context if window_registry is not None else WorkbenchContext()
+        )
+        self._session_registry = self._workbench_ctx.sessions
+        self._task_hub = self._workbench_ctx.tasks
         self._closed = False
         self._pending_session: Optional[SessionState] = None
         self._project_summary = None
@@ -205,9 +213,10 @@ class MainWindow(QMainWindow):
         self._workbench_state = derive_workbench_state(None, running=False)
         self._result_state = ResultState()
         # UI 包 UI-C：本项目最近轮次（只保留引用，不复制文件，不提升正式状态）。
-        from doc_tool.ui.export_rounds import RoundStore
-
-        self._export_rounds = RoundStore()
+        self._export_rounds = self._workbench_ctx.rounds
+        self._task_hub.job_progress.connect(self._on_hub_export_progress)
+        self._task_hub.job_stage.connect(self._on_hub_export_stage)
+        self._task_hub.job_finished.connect(self._on_hub_export_finished)
         self._selected_round_id = ""
         self._last_export_round = None
         # 批量交付：表单校验后的预览缓存（新建批次路径直接复用，不重复解析）。
@@ -220,8 +229,10 @@ class MainWindow(QMainWindow):
         self._last_error_detail = ""
         self._task_terminal_kind = ""
         self._close_after_task = False
+        # 后台任务退出确认已通过：_finish_close 触发的二次 closeEvent 不再重复询问未保存。
+        self._close_confirmed = False
         self._task_started_at: Optional[float] = None
-        self._dark = False
+        self._dark = is_dark_theme(QApplication.instance())
         self._zen_mode = False
         self._zen_prev_state: dict[str, bool] = {}
         # 2.2：首用默认布局是否已套用 / 用户是否已显式选择布局（用于会话持久化）。
@@ -238,6 +249,8 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._build_menu()
+        theme_events(QApplication.instance()).changed.connect(self._on_theme_changed)
+        self._on_theme_changed(self._dark)
         self._refresh_recent_projects()
         self._apply_workbench_state(self._workbench_state)
 
@@ -256,14 +269,6 @@ class MainWindow(QMainWindow):
         self._status_label.setObjectName("statusMuted")
         status_bar.addWidget(self._status_label)
 
-        self._branch_btn = QPushButton("", self)
-        self._branch_btn.setObjectName("statusBranchBtn")
-        self._branch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._branch_btn.setToolTip("当前 Git 分支（点击切换分支）")
-        self._branch_btn.setVisible(False)
-        self._branch_btn.clicked.connect(self._on_switch_branch_clicked)
-        status_bar.addWidget(self._branch_btn)
-
         # 在线自升级胶囊按钮（默认隐藏，发现新版本时显示）
         self._available_update_manifest = None
         self._update_capsule = QPushButton("", self)
@@ -277,50 +282,6 @@ class MainWindow(QMainWindow):
         self._update_capsule.clicked.connect(self._on_update_capsule_clicked)
         status_bar.addPermanentWidget(self._update_capsule)
 
-        # 构建成功产物动作胶囊条（默认隐藏，构建完成有产物时显示）
-        self._output_capsules_widget = QWidget(self)
-        capsule_layout = QHBoxLayout(self._output_capsules_widget)
-        capsule_layout.setContentsMargins(6, 0, 0, 0)
-        capsule_layout.setSpacing(4)
-
-        self._capsule_open_btn = QPushButton("📄 打开最新导出 Word", self._output_capsules_widget)
-        self._capsule_open_btn.setProperty("btnRole", "compact")
-        self._capsule_open_btn.setToolTip("用系统默认程序打开 Word 产物")
-        self._capsule_open_btn.clicked.connect(
-            lambda: self._current_output_path and self._on_open_result_output(self._current_output_path)
-        )
-        capsule_layout.addWidget(self._capsule_open_btn)
-
-        self._capsule_locate_btn = QPushButton("📁 定位文件", self._output_capsules_widget)
-        self._capsule_locate_btn.setProperty("btnRole", "compact")
-        self._capsule_locate_btn.setToolTip("在资源管理器中选中并高亮该产物")
-        self._capsule_locate_btn.clicked.connect(
-            lambda: self._current_output_path and self._locate_file(self._current_output_path)
-        )
-        self._capsule_locate_btn.setVisible(False)
-        capsule_layout.addWidget(self._capsule_locate_btn)
-
-        self._capsule_copy_btn = QPushButton("📋 复制路径", self._output_capsules_widget)
-        self._capsule_copy_btn.setProperty("btnRole", "compact")
-        self._capsule_copy_btn.setToolTip("复制生成文件的绝对路径到剪贴板")
-        self._capsule_copy_btn.clicked.connect(
-            lambda: self._current_output_path and self._copy_output_path(self._current_output_path)
-        )
-        self._capsule_copy_btn.setVisible(False)
-        capsule_layout.addWidget(self._capsule_copy_btn)
-
-        self._capsule_export_btn = QPushButton("📤 另存为…", self._output_capsules_widget)
-        self._capsule_export_btn.setProperty("btnRole", "compact")
-        self._capsule_export_btn.setToolTip("将文档另存/复制到外部交付目录")
-        self._capsule_export_btn.clicked.connect(
-            lambda: self._current_output_path and self._export_output_to_external(self._current_output_path)
-        )
-        self._capsule_export_btn.setVisible(False)
-        capsule_layout.addWidget(self._capsule_export_btn)
-
-        self._current_output_path: Optional[str] = None
-        self._output_capsules_widget.setVisible(False)
-        status_bar.addWidget(self._output_capsules_widget)
         history_btn = QPushButton("交付历史", self)
         history_btn.clicked.connect(self._on_build_history)
         status_bar.addWidget(history_btn)
@@ -362,6 +323,8 @@ class MainWindow(QMainWindow):
             on_export_settings=self._on_export_settings,
             on_show_results=self._on_show_results,
             on_switch_branch=self._on_switch_branch_clicked,
+            on_select_document=self._show_document_picker,
+            on_show_changes=self._show_document_changes,
             on_close_project=self.close_project,
         )
         ide_layout.addWidget(self._project_bar)
@@ -428,7 +391,6 @@ class MainWindow(QMainWindow):
         """
         bar = QWidget(self._ide_page)
         bar.setObjectName("editorNavBar")
-        bar.setFixedHeight(28)
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(6, 1, 6, 1)
         layout.setSpacing(4)
@@ -913,11 +875,17 @@ class MainWindow(QMainWindow):
     def _toggle_theme(self) -> None:
         from doc_tool.ui.styles import toggle_theme
 
-        self._dark = toggle_theme(QApplication.instance())
-        self._task_dock.set_dark(self._dark)
-        if getattr(self, "_content_workspace", None) is not None:
-            self._content_workspace.set_dark(self._dark)
-        self._theme_action.setText("切换浅色主题" if self._dark else "切换深色主题")
+        app = QApplication.instance()
+        app.setProperty("docToolThemeChosen", True)
+        toggle_theme(app)
+
+    def _on_theme_changed(self, dark: bool) -> None:
+        self._dark = dark
+        self._task_dock.set_dark(dark)
+        self._loading_overlay.set_dark(dark)
+        if self._content_workspace is not None:
+            self._content_workspace.set_dark(dark)
+        self._theme_action.setText("切换浅色主题" if dark else "切换深色主题")
 
     # --- 视图菜单（Dock 显隐与专注模式） ---
 
@@ -961,6 +929,9 @@ class MainWindow(QMainWindow):
         tree = getattr(self, "_tree_dock", None)
         if tree is not None:
             entries.append(("章节树", tree))
+        changes_dock = getattr(self, "_changes_dock", None)
+        if changes_dock is not None:
+            entries.append(("改动", changes_dock))
         panels = getattr(self, "_panels_dock", None)
         if panels is not None:
             entries.append(("工具面板", panels))
@@ -986,6 +957,7 @@ class MainWindow(QMainWindow):
             )
 
         tree = getattr(self, "_tree_dock", None)
+        changes_dock = getattr(self, "_changes_dock", None)
         task = getattr(self, "_task_dock_widget", None)
         panels = getattr(self, "_panels_dock", None)
         pbar = getattr(self, "_project_bar", None)
@@ -993,12 +965,15 @@ class MainWindow(QMainWindow):
         if self._zen_mode:
             self._zen_prev_state = {
                 "tree": tree.isVisible() if tree is not None else False,
+                "changes": changes_dock.isVisible() if changes_dock is not None else False,
                 "task": task.isVisible() if task is not None else False,
                 "panels": panels.isVisible() if panels is not None else False,
                 "pbar": pbar.isVisible() if pbar is not None else False,
             }
             if tree is not None:
                 tree.hide()
+            if changes_dock is not None:
+                changes_dock.hide()
             if task is not None:
                 task.hide()
             if panels is not None:
@@ -1010,6 +985,8 @@ class MainWindow(QMainWindow):
             prev = getattr(self, "_zen_prev_state", {})
             if tree is not None and prev.get("tree", True):
                 tree.show()
+            if changes_dock is not None and prev.get("changes", False):
+                changes_dock.show()
             if task is not None and prev.get("task", True):
                 task.show()
             if panels is not None and prev.get("panels", False):
@@ -2091,8 +2068,6 @@ class MainWindow(QMainWindow):
             self._stack.setCurrentWidget(self._empty_state)
             self._task_dock_widget.hide()
             self._project_bar.reset()
-            if hasattr(self, "_branch_btn"):
-                self._branch_btn.setVisible(False)
             self._set_git_menu_enabled(False)
         else:
             self._stack.setCurrentWidget(self._ide_page)
@@ -2388,17 +2363,129 @@ class MainWindow(QMainWindow):
 
     # --- 打开项目 ---
 
-    def show_project(self, summary) -> None:
+    def _current_project_key(self) -> str:
+        from doc_tool.ui.workbench_context import normalize_project_key
+
+        root = getattr(self._project_summary, "project_root", None)
+        return normalize_project_key(root) if root else ""
+
+    def _park_current_session(self):
+        """将当前打开文档的编辑现场（含未保存内存草稿）暂存到应用级 SessionRegistry，不写正式磁盘。"""
+        from doc_tool.ui.workbench_context import ArchivedDocumentSession
+
+        summary = self._project_summary
+        ws = self._content_workspace
+        if summary is None or ws is None:
+            return None
+        tabs_host = getattr(ws, "tabs_host", None)
+        if tabs_host is None:
+            return None
+        index_ready = getattr(ws, "_content_index_ready", None)
+        if index_ready is None:
+            try:
+                index_ready = bool(ws.is_index_ready())
+            except (AttributeError, RuntimeError):
+                index_ready = True
+        pending_archived = getattr(ws, "_archived_session", None)
+        if not index_ready and pending_archived is not None:
+            # 目标文档尚未完成索引：页签/光标/草稿都还没恢复，此时 collect 只能得到
+            # 空现场；保留待恢复的存档会话，避免用空数据覆盖（切回时丢失编辑现场）。
+            self._session_registry.park(pending_archived)
+            return pending_archived
+        session = ws.collect_session_state(
+            theme="dark" if is_dark_theme(QApplication.instance()) else "light",
+            dock_visibility=self._dock_visibility(),
+            dock_state=self._dock_state(),
+        )
+        dirty_buffers = {}
+        disk_baselines = {}
+        for rel in session.open_tabs:
+            editor = tabs_host.editor_for(rel)
+            if editor is None:
+                continue
+            if editor.is_dirty():
+                text = editor.plain_text()
+                dirty_buffers[rel] = text
+                disk_baselines[rel] = getattr(editor, "_disk_baseline_hash", None)
+                try:
+                    ws._autosave.write(rel, text)
+                except Exception:
+                    pass
+            try:
+                editor.stop_autosave()
+            except Exception:
+                pass
+        if not index_ready and not session.open_tabs and not dirty_buffers:
+            # 未就绪且没有可保留的现场：不写入空会话，保留注册表里的既有暂存。
+            return None
+        archived = ArchivedDocumentSession(
+            project_root=str(Path(summary.project_root).resolve()),
+            summary=summary,
+            git_worktree_root=getattr(ws, "git_worktree_root", None),
+            branch_name=session.branch_name,
+            open_tabs=list(session.open_tabs),
+            current_file=session.current_file,
+            cursor_positions=dict(session.cursor_positions),
+            scroll_positions=dict(session.scroll_positions),
+            preview_enabled=dict(session.preview_enabled),
+            dirty_buffers=dirty_buffers,
+            disk_baselines=disk_baselines,
+            selected_round_id=str(getattr(self, "_selected_round_id", "") or ""),
+            view_mode=session.view_mode,
+            font_step=session.font_step,
+        )
+        self._session_registry.park(archived)
+        return archived
+
+    def _attach_project_export_job(self, project_root) -> None:
+        """将当前窗口的 runner 与 TaskDock 挂接到目标项目在 TaskHub 中的活动任务（若有）。"""
+        job = self._task_hub.active_job(project_root)
+        if job is not None:
+            self.runner = job.runner
+            self._current_task = job.spec.name
+            self._task_started_at = job.started_at
+            self._stage_events = list(job.stage_events)
+            self._task_dock.begin_export()
+            if job.latest_report is not None:
+                self._refresh_export_results(job.latest_report)
+            self._elapsed_timer.start()
+        else:
+            self.runner = self._local_runner
+            # 目标项目没有活动导出：退出上一个文档遗留的导出模式，普通任务不再落到成果页。
+            self._task_dock.reset_export_mode()
+            if not self._local_runner.is_running:
+                self._current_task = ""
+                self._task_started_at = None
+                self._elapsed_timer.stop()
+
+    def show_project(self, summary, *, preserve_session: bool = False) -> None:
         """显示已打开的项目摘要并初始化内容工作区。"""
         from doc_tool.application.project_service import add_recent_project
 
-        # 未保存保护：当前工作区存在脏标签时先确认；取消则中止打开新项目。
-        if not self._confirm_switch_project():
-            if hasattr(self, "_loading_overlay"):
-                self._loading_overlay.finish_immediately()
-            return
-        # 保存旧项目会话（在旧工作区销毁前收集）。
-        self._persist_workspace_session()
+        self._document_open_generation = getattr(self, "_document_open_generation", 0) + 1
+        preserve_session = bool(
+            preserve_session or getattr(self, "_preserve_session_on_next_show", False)
+        )
+        self._preserve_session_on_next_show = False
+        if preserve_session and self._project_summary is not None and self._content_workspace is not None:
+            # 同窗热切换：将当前文档的页签/草稿/光标/滚动暂存到应用级 SessionRegistry，不写盘、不打断导出。
+            self._park_current_session()
+            self._persist_workspace_session()
+            # 从原项目运行中的导出任务解绑，避免切换后阻塞新文档编辑
+            self.runner = self._local_runner
+            self._elapsed_timer.stop()
+        else:
+            # 未保存保护：非热切换路径（如关闭/冷切）沿用原确认契约。
+            if not self._confirm_switch_project():
+                if hasattr(self, "_loading_overlay"):
+                    self._loading_overlay.finish_immediately()
+                return
+            # 保存旧项目会话（在旧工作区销毁前收集）。
+            self._persist_workspace_session()
+            if self._project_summary is not None:
+                self._session_registry.remove(self._project_summary.project_root)
+
+        archived_session = self._session_registry.take(summary.project_root)
 
         if hasattr(self, "_loading_overlay"):
             target_title = f"打开项目: {summary.project_root.name}"
@@ -2407,7 +2494,6 @@ class MainWindow(QMainWindow):
             if not self._loading_overlay.isVisible() or is_finishing or (current_title and current_title.text() != target_title):
                 self._loading_overlay.start(summary.project_root.name, "正在解析项目配置与元数据…")
             self._loading_overlay.raise_()
-            QApplication.processEvents()
 
         self._project_summary = summary
         self._reset_command_registry()
@@ -2438,15 +2524,26 @@ class MainWindow(QMainWindow):
             self._status_label.setText("就绪")
 
         add_recent_project(str(summary.project_root), m)
-        self._init_content_workspace(summary)
+        self._init_content_workspace(summary, archived_session=archived_session)
         self._restore_window_session()
         self._refresh_recent_projects()
         self._task_dock.show_idle(None, project_open=True)
-        # UI 包 3.1：重开项目时沿用既有报告索引恢复最近一轮成果（只存引用）。
+        # UI 包 3.1：恢复本项目最近轮次（先取应用级 RoundStore，缺失再读历史索引）。
         self._last_export_round = None
+        self._selected_round_id = archived_session.selected_round_id if archived_session is not None else ""
         self._load_last_export_round()
+        self._attach_project_export_job(summary.project_root)
+        if not self._task_hub.is_project_running(summary.project_root):
+            rounds = self._export_rounds.for_project(str(summary.project_root))
+            if rounds:
+                selected = self._selected_round_id or rounds[-1].round_id
+                self._selected_round_id = selected
+                self._last_export_round = rounds[-1]
+                self._task_dock.show_results(rounds, selected)
         self._refresh_interaction_state()
         def _check_source_reimport():
+            if self._project_summary is not summary:
+                return
             try:
                 from doc_tool.application.content.reimport import ReimportService
                 if ReimportService(summary.manifest, summary.paths).source_changed():
@@ -2504,7 +2601,6 @@ class MainWindow(QMainWindow):
         proj_name = Path(path).name
         if hasattr(self, "_loading_overlay"):
             self._loading_overlay.start(proj_name, "正在解析项目配置与元数据…")
-            QApplication.processEvents()
 
         try:
             summary = open_project(path)
@@ -2580,7 +2676,7 @@ class MainWindow(QMainWindow):
         self._preview_resolver_cache = (str(root), resolver)
         return resolver
 
-    def _init_content_workspace(self, summary) -> None:
+    def _init_content_workspace(self, summary, *, archived_session=None) -> None:
         """打开项目后创建/重建内容工作区并摆放各 Dock。"""
         from doc_tool.ui.content.workspace import ContentWorkspace
 
@@ -2615,8 +2711,11 @@ class MainWindow(QMainWindow):
             on_branch_changed=self._on_branch_changed,
             on_stage=lambda s: self._loading_overlay.show_stage(s) if hasattr(self, "_loading_overlay") else None,
             unsaved_resolver=self._unsaved_resolver,
+            archived_session=archived_session,
+            on_worktree_drafts_count=self._count_worktree_drafts,
         )
 
+        self._content_workspace.set_dark(self._dark)
         self._content_workspace.on_quality_changed = self._refresh_mainflow_advice
 
         # 左侧章节树 Dock
@@ -2624,6 +2723,15 @@ class MainWindow(QMainWindow):
         self._tree_dock.setObjectName("chapterTreeDock")
         self._tree_dock.setWidget(self._content_workspace.tree_host)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self._tree_dock)
+
+        # 左侧改动清单 Dock（与章节树共用左侧区，默认隐藏，点顶栏「改动」按需拉起）
+        self._changes_dock = QDockWidget("改动", self)
+        self._changes_dock.setObjectName("changesDock")
+        self._changes_dock.setWidget(self._content_workspace.changes_host)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self._changes_dock)
+        self.tabifyDockWidget(self._tree_dock, self._changes_dock)
+        self._changes_dock.hide()
+        self._tree_dock.raise_()
 
         # 中央多标签编辑器
         self._set_ide_center(self._content_workspace.tabs_host)
@@ -2643,7 +2751,7 @@ class MainWindow(QMainWindow):
         # 分支 UI 在 _on_content_index_ready 中就绪时统一刷新，避免在此处阻塞主线程加载动画
 
     def _remove_content_docks(self) -> None:
-        for name in ("chapterTreeDock", "panelsDock"):
+        for name in ("chapterTreeDock", "changesDock", "panelsDock"):
             dock = self.findChild(QDockWidget, name)
             if dock is not None:
                 self.removeDockWidget(dock)
@@ -2948,6 +3056,116 @@ class MainWindow(QMainWindow):
             workspace.open_file(rel_path, line_no, source="引用/搜索结果")
 
     # --- 菜单回调：新建 / 打开 ---
+
+    def _show_document_picker(self) -> None:
+        from doc_tool.ui.content.document_picker import DocumentChoice, DocumentPicker
+
+        if getattr(self, "_document_picker", None) is not None:
+            self._document_picker.reject()
+            return
+        from doc_tool.ui.workbench_context import normalize_project_key
+
+        windows = self._window_registry.windows() if self._window_registry is not None else (self,)
+        opened = []
+        seen_keys = set()
+        for window in windows:
+            summary = window._project_summary
+            if summary is not None:
+                root_str = str(summary.project_root)
+                seen_keys.add(normalize_project_key(root_str))
+                opened.append(DocumentChoice(
+                    root_str, summary.manifest.documentName,
+                    summary.manifest.documentNo, "已打开",
+                ))
+        for parked in self._session_registry.all_sessions():
+            key = normalize_project_key(parked.project_root)
+            if key in seen_keys or parked.summary is None:
+                continue
+            seen_keys.add(key)
+            opened.append(DocumentChoice(
+                parked.project_root,
+                parked.summary.manifest.documentName,
+                parked.summary.manifest.documentNo,
+                "已打开",
+            ))
+        self._document_picker = DocumentPicker(self, opened)
+        self._document_picker.open_requested.connect(self._open_document_choice)
+        self._document_picker.finished.connect(lambda _: setattr(self, "_document_picker", None))
+        self._document_picker.show_anchored(self._project_bar.document_anchor())
+
+    def _open_document_choice(self, path: str, new_window: bool) -> None:
+        from doc_tool.application.project_service import open_project
+        from doc_tool.ui.operation_loading_overlay import AsyncOperationWorker
+
+        registry = self._window_registry
+        existing = registry.window_for_project(path) if registry is not None else None
+        if existing is not None:
+            if existing is not self:
+                self._activate_window(existing)
+            return
+        # 仅当本窗口正在跑非导出类本地阻塞任务时拦截同窗切换；
+        # 后台导出任务托管在 TaskHub，允许同窗热切换到其他文档继续编辑。
+        local_busy = self._local_runner.is_running
+        if local_busy and not (new_window and self._window_factory is not None):
+            self._show_status_message("当前文档正在执行任务，完成后可切换到其他文档")
+            return
+
+        generation = getattr(self, "_document_open_generation", 0) + 1
+        self._document_open_generation = generation
+        self._status_label.setText("正在打开文档…")
+
+        def still_current():
+            return not self._closed and generation == self._document_open_generation
+
+        def show(summary):
+            if not still_current():
+                return
+            existing_window = registry.window_for_project(summary.project_root) if registry is not None else None
+            if existing_window is not None:
+                if existing_window is not self:
+                    self._activate_window(existing_window)
+                return
+            if new_window and self._window_factory is not None:
+                target = self._window_factory()
+                target.show()
+                target._preserve_session_on_next_show = True
+                target.show_project(summary)
+                self._activate_window(target)
+            elif not self._local_runner.is_running:
+                self._preserve_session_on_next_show = True
+                self.show_project(summary)
+
+        def show_error(error):
+            if still_current():
+                self._show_error("打开项目失败", getattr(error, "user_message", str(error)))
+
+        app = QApplication.instance()
+        worker = AsyncOperationWorker(open_project, path, parent=app)
+        worker.sig_finished.connect(show, Qt.ConnectionType.QueuedConnection)
+        worker.sig_error.connect(show_error, Qt.ConnectionType.QueuedConnection)
+        app.aboutToQuit.connect(worker.wait)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _count_worktree_drafts(self) -> int:
+        ws = getattr(self, "_content_workspace", None)
+        if ws is None:
+            return 0
+        if getattr(ws, "git_worktree_root", None) is not None and hasattr(self, "_collect_worktree_drafts"):
+            drafts_map = self._collect_worktree_drafts(ws.git_worktree_root)
+            return sum(len(v) for v in drafts_map.values())
+        return sum(1 for ed in ws.tabs_host.editors() if ed.is_dirty())
+
+    def _show_document_changes(self) -> None:
+        if self._content_workspace is not None:
+            dock = getattr(self, "_changes_dock", None)
+            if dock is not None:
+                dock.show()
+                tree = getattr(self, "_tree_dock", None)
+                if tree is not None and not dock.isFloating():
+                    self.tabifyDockWidget(tree, dock)
+                dock.raise_()
+            self._content_workspace.show_changes()
 
     def _on_new_project(self) -> None:
         if self.runner.is_running:
@@ -3553,7 +3771,6 @@ class MainWindow(QMainWindow):
         return self._progress_q
 
     def _start_task(self, spec: TaskSpec, on_done=None) -> None:
-        self._hide_output_capsules()
         self._current_task = spec.name
         self._task_started_at = monotonic()
         self._stage_events = []
@@ -3667,6 +3884,7 @@ class MainWindow(QMainWindow):
     def _drain_stage_progress(self) -> None:
         import queue as _queue
 
+        self._drain_export_progress()
         drained = False
         while True:
             try:
@@ -3676,6 +3894,21 @@ class MainWindow(QMainWindow):
             drained = True
             self._apply_stage_progress(stage, status, detail)
         return drained
+
+    def _drain_export_progress(self) -> None:
+        from queue import Empty
+
+        progress = getattr(self, "_export_progress_queue", None)
+        if progress is None:
+            return
+        report = None
+        while True:
+            try:
+                report = progress.get_nowait()
+            except Empty:
+                break
+        if report is not None and str(report.projectRoot) == str(getattr(self._project_summary, "project_root", "")):
+            self._refresh_export_results(report)
 
     def _apply_stage_progress(self, stage: str, status: str, detail: str) -> None:
         """按阶段状态更新步骤清单、日志与当前阶段文本。"""
@@ -3889,7 +4122,6 @@ class MainWindow(QMainWindow):
 
             formal = bool(output_path and is_formal_success(str(output_path)))
             if output_path:
-                self._show_output_capsules(str(output_path))
                 try:
                     self._refresh_export_results()
                 except Exception:
@@ -4986,7 +5218,7 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001 - 探测失败按原默认处理
             return True
 
-    def _on_export_settings(self, preset_request=None, *, notice="") -> None:
+    def _on_export_settings(self, preset_request=None, *, notice="", compact=False) -> None:
         """打开导出设置；一次“开始导出”即提交原服务。"""
         from doc_tool.ui.export_settings_dialog import ExportSettingsDialog
 
@@ -4994,6 +5226,13 @@ class MainWindow(QMainWindow):
             self._show_status_message("请先打开项目后再使用导出设置")
             return
         context = self._export_settings_context()
+        default_destination = context["destination"]
+        if compact:
+            for round_view in reversed(self._export_rounds.for_project(context["project_root"])):
+                previous = round_view.destination
+                if previous and Path(previous).is_dir() and os.access(previous, os.W_OK):
+                    context["destination"] = previous
+                    break
         preflight = self._export_preflight_notice(context)
         if preflight:
             notice = (notice + "\n" + preflight).strip() if notice else preflight
@@ -5020,6 +5259,9 @@ class MainWindow(QMainWindow):
             project_template_name=context.get("project_template_name", ""),
             project_heading_styles=context.get("project_heading_styles"),
             project_body_style=context.get("project_body_style", ""),
+            compact=compact,
+            default_destination=default_destination,
+            check_conflicts=self._detect_export_conflicts if compact else None,
             parent=self,
         )
         if preset_request is not None:
@@ -5113,13 +5355,14 @@ class MainWindow(QMainWindow):
             self._status_label.setText("已有任务正在运行，本次导出未开始；可继续编辑或查看已有成果")
             return
 
-        self._on_export_settings()
+        self._on_export_settings(compact=True)
 
     def _on_export_task_done(self, report) -> None:
         """后台出稿结束：正常展示结果页，取消/超时/异常给明确原因。"""
         self._elapsed_timer.stop()
         self._poll_timer.stop()
         self._drain_stage_progress()
+        self._export_progress_queue = None
 
         self._task_started_at = None
         self._current_task = ""
@@ -5129,6 +5372,7 @@ class MainWindow(QMainWindow):
         self._task_terminal_kind = ""
 
         if report is None:
+            self._task_dock.finish_export([])
             self._result_state = ResultState(
                 status="cancelled",
                 task="project-export",
@@ -5147,6 +5391,7 @@ class MainWindow(QMainWindow):
 
         try:
             if isinstance(report, BaseException):
+                self._task_dock.finish_export([], show_diagnostics=True)
                 self._result_state = ResultState(
                     status="failure",
                     task="project-export",
@@ -5167,8 +5412,12 @@ class MainWindow(QMainWindow):
             usable = report.usable_results() if hasattr(report, "usable_results") else []
             failed = report.failed_formats() if hasattr(report, "failed_formats") else []
             first_output = usable[0].path if usable else None
-            output_path = Path(first_output) if first_output and Path(first_output).is_file() else None
-            if failed:
+            output_path = Path(first_output) if first_output else None
+            if any(getattr(item, "status", "") == "cancelled" for item in getattr(report, "results", [])):
+                res_status = "cancelled"
+                res_title = "导出已取消"
+                res_summary = "已生成的格式仍可打开。"
+            elif failed:
                 res_status = "failure"
                 res_title = "部分格式导出未完成"
                 res_summary = "部分格式导出失败（{0}），已完成格式保留。".format("、".join(failed))
@@ -5188,9 +5437,7 @@ class MainWindow(QMainWindow):
             steps = derive_step_list(
                 self._stage_events, fallback_label=self._task_label("project-export")
             )
-            self._task_dock.show_result(
-                self._task_label("project-export"), self._result_state, steps
-            )
+            self._task_dock.finish_export(steps, show_diagnostics=res_status == "failure")
             self._present_export_report(report)
         finally:
             self._cleanup_export_template_staging()
@@ -5201,45 +5448,15 @@ class MainWindow(QMainWindow):
 
     # --- UI 包 UI-C：非模态成果（逐文件、按轮次） ---
 
-    def _export_docx_path_for_round(self, round_view) -> str:
-        """本轮可原地刷新的 Word 成果路径；没有可用文件返回空串。"""
-        from doc_tool.application.intake_contract import FORMAT_DOCX
-
-        for item in getattr(round_view, "formats", []) or []:
-            if getattr(item, "format", "") != FORMAT_DOCX:
-                continue
-            candidate = str(getattr(item, "path", "") or "")
-            if candidate and Path(candidate).is_file():
-                return candidate
-        fallback = str(getattr(round_view, "docx_path", "") or "")
-        return fallback if fallback and Path(fallback).is_file() else ""
-
-    def _mark_round_refreshed(self, round_view) -> None:
-        """Word 刷新成功后把该轮标为已刷新（状态来自本次真实结果）。"""
-        from dataclasses import replace
-
-        from doc_tool.application.intake_contract import FORMAT_DOCX
-
-        formats = [
-            replace(item, status="ready", formal=True, message="")
-            if getattr(item, "format", "") == FORMAT_DOCX
-            else item
-            for item in getattr(round_view, "formats", []) or []
-        ]
-        warnings = [
-            warning
-            for warning in (getattr(round_view, "warnings", []) or [])
-            if "待刷新" not in str(warning) and "Ctrl+A" not in str(warning)
-        ]
-        updated = replace(round_view, formats=formats, warnings=warnings)
-        self._export_rounds.record(updated)
-        self._selected_round_id = updated.round_id
-
     def _on_refresh_export_fields(self, round_view) -> None:
         """对「待刷新」的导出稿调用 Word 刷新目录/页码（不改正文）。"""
-        path = self._export_docx_path_for_round(round_view)
+        from doc_tool.application.project_export import _verified_docx_path
+        from doc_tool.application.intake_contract import FORMAT_DOCX, STATUS_PENDING_REGISTRATION
+
+        report = self._report_for_round(round_view)
+        path = _verified_docx_path(report) if report is not None else ""
         if not path:
-            self._show_status_message("本轮没有可定位的 Word 成果文件，无法更新目录")
+            self._show_status_message("原轮报告或 Word 文件不可核实，可按当前内容重新导出")
             return
         if self.runner.is_running:
             self._show_status_message("已有任务正在运行，请稍后再更新目录")
@@ -5266,14 +5483,25 @@ class MainWindow(QMainWindow):
 
         def _work():
             from doc_tool.application.docx_refresh import refresh_docx_fields
+            from doc_tool.application.intake_contract import sha256_file
+            from doc_tool.application.project_export import _record_export_history
 
-            return refresh_docx_fields(path, timeout=timeout)
+            if _verified_docx_path(report) != path:
+                return False, "原轮 Word 已移动或内容有变化"
+            ok, reason = refresh_docx_fields(path, timeout=timeout)
+            if ok:
+                item = report.result_for(FORMAT_DOCX)
+                if item is not None:
+                    item.status = STATUS_PENDING_REGISTRATION
+                    item.message = "目录与页码已更新，待正式登记"
+                    item.sha256 = sha256_file(Path(path))
+                _record_export_history(report)
+            return ok, reason
 
         def _done(result) -> None:
             ok, reason = result if isinstance(result, tuple) else (False, "unknown")
             if ok:
-                self._mark_round_refreshed(round_view)
-                self._refresh_export_results()
+                self._refresh_export_results(report)
                 self._status_label.setText("✓ 目录与页码已刷新")
                 QMessageBox.information(
                     self, "更新完成", "目录与页码已刷新，可直接打开文档。"
@@ -5348,14 +5576,21 @@ class MainWindow(QMainWindow):
             output_dir = summary.paths.output_dir
         except Exception:  # noqa: BLE001 - 缺少输出目录时不恢复
             return
-        from doc_tool.ui.export_rounds import load_round_from_index
+        from doc_tool.application.project_export import read_export_history
+        from doc_tool.ui.export_rounds import load_round_from_index, round_view_from_report
 
-        view = load_round_from_index(output_dir)
-        if view is None:
-            return
-        self._export_rounds.record(view)
-        self._selected_round_id = view.round_id
-        self._last_export_round = view
+        history = [round_view_from_report(report) for report in read_export_history(root)]
+        legacy = load_round_from_index(output_dir)
+        if legacy and (
+            not legacy.project_root or os.path.normcase(legacy.project_root) == os.path.normcase(root)
+        ) and not any(view.round_id == legacy.round_id for view in history):
+            history.append(legacy)
+        for view in sorted(history, key=lambda item: item.created_at):
+            self._export_rounds.record(view)
+        latest = self._export_rounds.latest(root)
+        if latest is not None:
+            self._selected_round_id = latest.round_id
+            self._last_export_round = latest
 
     def _on_select_export_round(self, round_id: str) -> None:
         self._selected_round_id = str(round_id or "")
@@ -5413,15 +5648,35 @@ class MainWindow(QMainWindow):
         """走既有 TaskRunner 的后台出稿（Word 仍串行；忙时不覆盖当前任务）。"""
         if self._project_summary is None:
             return
-        if self.runner.is_running:
+        proj_root = str(self._project_summary.project_root)
+        if self.runner.is_running or self._task_hub.is_project_running(proj_root):
             self._status_label.setText(
                 "已有任务正在运行，本次未开始；可继续编辑或查看已有成果"
             )
             return
         from doc_tool.ui.task_bridge import TaskSpec
 
+        import inspect
+        from queue import SimpleQueue
+
         export_kwargs = dict(kwargs)
-        pipeline_cb = export_kwargs.get("pipeline_progress") or self._progress_callback()
+        parameters = inspect.signature(target).parameters
+        progress_queue = SimpleQueue()
+        stage_queue = SimpleQueue()
+        self._export_progress_queue = progress_queue
+        if "on_round_progress" in parameters:
+            export_kwargs["on_round_progress"] = progress_queue.put
+        if "source_branch" in parameters and self._content_workspace is not None:
+            branches, _ = self._content_workspace.get_cached_branches()
+            export_kwargs["source_branch"] = next((b.name for b in branches if b.is_current), "")
+
+        def _hub_stage_cb(stage: str, status: str, detail: str = "") -> None:
+            try:
+                stage_queue.put((stage, status, detail))
+            except Exception:
+                pass
+
+        pipeline_cb = export_kwargs.get("pipeline_progress") or _hub_stage_cb
         export_kwargs["pipeline_progress"] = pipeline_cb
         if "progress" not in export_kwargs:
             def _format_progress(first: str, second: str = "", third: str = "") -> None:
@@ -5444,8 +5699,97 @@ class MainWindow(QMainWindow):
             kwargs=export_kwargs,
             timeout_seconds=DEFAULT_TASK_TIMEOUT_SECONDS,
         )
+        worktree_root = (
+            getattr(self._content_workspace, "git_worktree_root", None)
+            if self._content_workspace is not None
+            else None
+        )
+        staging_dirs = list(getattr(self, "_export_template_staging_dirs", []) or [])
+        if hasattr(self, "_export_template_staging_dirs"):
+            self._export_template_staging_dirs = []
         self._status_label.setText(message)
-        self._start_task(spec, on_done=self._on_export_task_done)
+        self._current_task = name
+        self._task_started_at = monotonic()
+        self._stage_events = []
+        self._result_state = ResultState(
+            status="running",
+            task=name,
+            title="任务运行中：{0}".format(self._task_label(name)),
+            summary="任务完成后将在这里保留结果和适用的后续操作。",
+            project_root=self._project_summary.project_root,
+        )
+        from doc_tool.application.pipeline import PIPELINE_STAGE_LABELS, PIPELINE_STAGE_ORDER
+        from doc_tool.application.intake_contract import FORMAT_LABELS
+
+        req_formats = list(getattr(spec.args[0], "formats", ["docx"])) if spec.args else ["docx"]
+        if "docx" in req_formats:
+            initial_steps = [
+                StepItem(
+                    stage=stage,
+                    label=PIPELINE_STAGE_LABELS.get(stage, stage),
+                    status=STEP_STATUS_PENDING,
+                )
+                for stage in PIPELINE_STAGE_ORDER
+            ]
+            for fmt in req_formats:
+                if fmt != "docx":
+                    initial_steps.append(
+                        StepItem(
+                            stage=fmt,
+                            label=FORMAT_LABELS.get(fmt, fmt),
+                            status=STEP_STATUS_PENDING,
+                        )
+                    )
+        else:
+            initial_steps = [
+                StepItem(
+                    stage=fmt,
+                    label=FORMAT_LABELS.get(fmt, fmt),
+                    status=STEP_STATUS_PENDING,
+                )
+                for fmt in req_formats
+            ]
+
+        self._task_dock.begin_export()
+        self._task_dock.show_running(self._task_label(name), initial_steps)
+        if hasattr(self, "_task_dock_widget") and self._task_dock_widget is not None:
+            self._task_dock_widget.show()
+            self._task_dock_widget.raise_()
+        job = self._task_hub.start_export(
+            project_root=proj_root,
+            git_worktree_root=worktree_root,
+            spec=spec,
+            progress_queue=progress_queue,
+            stage_queue=stage_queue,
+            staging_dirs=staging_dirs,
+        )
+        self.runner = job.runner
+        self._elapsed_timer.start()
+        self._refresh_interaction_state()
+
+    def _on_hub_export_progress(self, project_key: str, report) -> None:
+        if self._closed or project_key != self._current_project_key():
+            return
+        self._refresh_export_results(report)
+
+    def _on_hub_export_stage(self, project_key: str, stage: str, status: str, detail: str) -> None:
+        if self._closed or project_key != self._current_project_key():
+            return
+        self._apply_stage_progress(stage, status, detail)
+
+    def _on_hub_export_finished(self, project_key: str, report) -> None:
+        if self._closed:
+            return
+        if project_key != self._current_project_key():
+            # 发起文档已被切走（驻留内存会话）：TaskHub 已将成果记入共享 RoundStore，不污染当前视图。
+            if self._close_after_task and not self._hub_export_roots_for_window():
+                self._finish_close()
+            return
+        self.runner = self._local_runner
+        self._on_export_task_done(report)
+        # 取消报告为 None 时 _on_export_task_done 提前返回：这里兜底完成退出。
+        if self._close_after_task and not self._hub_export_roots_for_window():
+            self._finish_close()
 
     def _on_retry_export_round(self, view) -> None:
         """补这次成果：用旧捕获与原范围只补缺失/失败格式，不读当前新正文。"""
@@ -5481,6 +5825,10 @@ class MainWindow(QMainWindow):
         """
         from doc_tool.application.project_export import read_export_index
 
+        active_root = str(getattr(self._project_summary, "project_root", "") or "")
+        source_root = str(getattr(view, "project_root", "") or "")
+        if active_root and source_root and os.path.normcase(active_root) != os.path.normcase(source_root):
+            return None
         candidates = []
         if view.index_path and Path(view.index_path).is_file():
             candidates.append(Path(view.index_path))
@@ -6165,6 +6513,7 @@ class MainWindow(QMainWindow):
             return False
         if not self._confirm_switch_project():
             return False
+        self._document_open_generation = getattr(self, "_document_open_generation", 0) + 1
         self._persist_workspace_session()
         self._remove_content_docks()
         if self._content_workspace is not None:
@@ -6224,16 +6573,6 @@ class MainWindow(QMainWindow):
         p = Path(path)
         if not self._open_directory(p):
             self._show_error("结果目录已不可用", "无法打开目录：{0}".format(p))
-
-    def _show_output_capsules(self, path: str) -> None:
-        self._current_output_path = path
-        if hasattr(self, "_output_capsules_widget"):
-            self._output_capsules_widget.setVisible(True)
-
-    def _hide_output_capsules(self) -> None:
-        self._current_output_path = None
-        if hasattr(self, "_output_capsules_widget"):
-            self._output_capsules_widget.setVisible(False)
 
     def _locate_file(self, path: str) -> None:
         p = Path(path)
@@ -6499,18 +6838,59 @@ class MainWindow(QMainWindow):
             return
         self._status_label.setText("已全部保存")
 
+    def _parked_dirty_document_labels(self) -> list:
+        """驻留内存会话（已切走的文档）中未保存草稿的展示标签。"""
+        labels = []
+        try:
+            sessions = self._session_registry.dirty_sessions()
+        except Exception:  # noqa: BLE001 - 会话注册表不可用时按无草稿处理
+            return labels
+        for session in sessions:
+            root = str(getattr(session, "project_root", "") or "")
+            try:
+                name = Path(root).name or root
+            except (OSError, ValueError):
+                name = root
+            for rel in list(session.dirty_buffers):
+                labels.append("{0} / {1}（已切走文档的内存草稿）".format(name, rel))
+        return labels
+
+    def _confirm_close_with_running_exports(self, project_roots) -> bool:
+        """退出前确认：仍有文档在后台出稿，先请求安全停止再退出。"""
+        names = []
+        for root in project_roots:
+            try:
+                label = Path(str(root)).name or str(root)
+            except (OSError, ValueError):
+                label = str(root)
+            names.append("  " + label)
+        body = "\n".join(names[:10])
+        more = "" if len(names) <= 10 else "\n  …共 {0} 个".format(len(names))
+        box = QMessageBox(self)
+        box.setWindowTitle("后台出稿仍在进行")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(
+            "以下文档的后台出稿尚未完成：\n{0}{1}\n\n"
+            "是否请求在下一个安全阶段边界停止，并在任务停止后退出？".format(body, more)
+        )
+        quit_btn = box.addButton(
+            "停止任务并退出", QMessageBox.ButtonRole.DestructiveRole
+        )
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        return box.clickedButton() is quit_btn
+
     def _confirm_close_with_unsaved(self) -> bool:
         """退出前未保存保护：返回 True 表示可继续关闭。"""
         ws = self._content_workspace
         tabs_host = getattr(ws, "tabs_host", None) if ws is not None else None
-        if tabs_host is None:
+        dirty = collect_unsaved(tabs_host.editors()) if tabs_host is not None else []
+        parked = self._parked_dirty_document_labels()
+        if not dirty and not parked:
             return True
-        dirty = collect_unsaved(tabs_host.editors())
-        if not dirty:
-            return True
-        choice = self._unsaved_resolver(dirty, "exit")
+        choice = self._unsaved_resolver(list(dirty) + parked, "exit")
         if choice == UnsavedChoice.SAVE:
-            failed = tabs_host.save_all()
+            failed = tabs_host.save_all() if tabs_host is not None and dirty else []
             if failed:
                 # 保存失败中止退出，避免内容丢失。
                 self._show_error(
@@ -6518,9 +6898,13 @@ class MainWindow(QMainWindow):
                     "以下文件保存失败：\n" + "\n".join(failed),
                 )
                 return False
+            # 驻留会话的草稿在暂存时已写入各自项目的自动恢复区，退出后仍可恢复。
             return True
         if choice == UnsavedChoice.DISCARD:
-            ws.clear_drafts(dirty)  # 明确放弃 → 清除这些文件的草稿
+            if ws is not None and dirty:
+                ws.clear_drafts(dirty)  # 明确放弃 → 清除这些文件的草稿
+            for session in self._session_registry.dirty_sessions():
+                session.dirty_buffers.clear()
             return True
         return False  # CANCEL → 中止退出
 
@@ -6582,7 +6966,10 @@ class MainWindow(QMainWindow):
         避免覆盖用户已经习惯的布局。
         """
         session = self._pending_session
-        self._restore_theme(session.theme if session is not None else "light")
+        app = QApplication.instance()
+        if session is not None and not app.property("docToolThemeChosen"):
+            app.setProperty("docToolThemeChosen", True)
+            self._restore_theme(session.theme)
         from doc_tool.ui.writing_layout import DOCK_TASK, should_apply_default_layout
 
         if should_apply_default_layout(session):
@@ -6646,13 +7033,6 @@ class MainWindow(QMainWindow):
         target_dark = theme == "dark"
         if target_dark != self._dark:
             apply_theme(QApplication.instance(), dark=target_dark)
-            self._dark = target_dark
-            self._task_dock.set_dark(target_dark)
-            if hasattr(self, "_loading_overlay"):
-                self._loading_overlay.set_dark(target_dark)
-            self._theme_action.setText(
-                "切换浅色主题" if target_dark else "切换深色主题"
-            )
 
     def _restore_dock_state(self, session: SessionState) -> None:
         if session.dock_state:
@@ -6676,6 +7056,7 @@ class MainWindow(QMainWindow):
         return (
             ("taskDock", getattr(self, "_task_dock_widget", None)),
             ("chapterTreeDock", getattr(self, "_tree_dock", None)),
+            ("changesDock", getattr(self, "_changes_dock", None)),
             ("panelsDock", getattr(self, "_panels_dock", None)),
         )
 
@@ -6730,12 +7111,31 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_loading_overlay") and self._loading_overlay.isVisible():
             self._loading_overlay.setGeometry(self.rect())
 
+    def _hub_export_roots_for_window(self) -> list:
+        """本窗口需要收尾的后台出稿项目根：排除已由其他窗口展示并负责的项目。"""
+        roots = []
+        for root in self._task_hub.active_project_roots():
+            owner = None
+            if self._window_registry is not None:
+                try:
+                    owner = self._window_registry.window_for_project(root)
+                except Exception:  # noqa: BLE001 - 归属查询失败时按本窗口负责处理
+                    owner = None
+            if owner is not None and owner is not self:
+                continue
+            roots.append(root)
+        return roots
+
     def _finish_close(self) -> None:
+        if self.runner.is_running or self._hub_export_roots_for_window():
+            # 还有任务在安全停止中：等最后一个 job_finished 再关闭，避免遗留暂存目录与轮次记录。
+            return
         self._close_after_task = False
         try:
             self._persist_geometry()
         except Exception:  # noqa: BLE001
             pass
+        self._cleanup_export_template_staging()
         if hasattr(self, "_content_workspace") and self._content_workspace is not None:
             try:
                 self._content_workspace.shutdown()
@@ -6749,29 +7149,33 @@ class MainWindow(QMainWindow):
         """底层分支变更时刷新界面展示。"""
         self._update_git_branch_ui()
 
-    def _update_git_branch_ui(self) -> None:
+    def _update_git_branch_ui(self, branches=None) -> None:
         """刷新底部状态栏与顶部项目条的分支展示及菜单状态。"""
         ws = getattr(self, "_content_workspace", None)
         if ws is None:
-            if hasattr(self, "_branch_btn"):
-                self._branch_btn.setVisible(False)
             if hasattr(self, "_project_bar"):
                 self._project_bar.set_branch("")
             self._set_git_menu_enabled(False)
             return
 
-        try:
-            cached_branches, has_cache = ws.get_cached_branches()
-            if has_cache:
-                branches = cached_branches
-            else:
-                branches, _ = ws.list_branches(timeout=1.5)
-        except Exception:  # noqa: BLE001
-            branches = []
+        if branches is None:
+            try:
+                branches, has_cache = ws.get_cached_branches()
+                if not has_cache:
+                    branches, _ = ws.list_branches(timeout=1.5)
+            except Exception:  # noqa: BLE001
+                branches = []
+        worktree = ws.git_worktree_root
+        if worktree is not None:
+            snapshots, recent = self._branch_picker_state()
+            snapshots[worktree] = tuple(branches)
+            current = next((branch for branch in branches if branch.is_current), None)
+            if current is not None:
+                ref = "refs/heads/" + current.name
+                history = recent.get(worktree, ())
+                recent[worktree] = (ref, *(item for item in history if item != ref))[:8]
 
         if not branches:
-            if hasattr(self, "_branch_btn"):
-                self._branch_btn.setVisible(False)
             if hasattr(self, "_project_bar"):
                 self._project_bar.set_branch("")
             self._set_git_menu_enabled(False)
@@ -6783,24 +7187,10 @@ class MainWindow(QMainWindow):
             u_count = current_b.uncommitted_count
             ahead = current_b.ahead_count
             behind = current_b.behind_count
-            badges = []
-            if ahead > 0:
-                badges.append(f"↑{ahead}")
-            if behind > 0:
-                badges.append(f"↓{behind}")
-            sync_str = (" " + "".join(badges)) if badges else ""
-            badge = f" ({u_count})" if u_count > 0 else ""
-            btn_text = f"⎇ {b_name}{sync_str}{badge} ▾"
-            if hasattr(self, "_branch_btn"):
-                self._branch_btn.setText(btn_text)
-                self._branch_btn.setToolTip(f"当前 Git 分支：{b_name}{sync_str}{badge}（点击切换分支）")
-                self._branch_btn.setVisible(True)
             if hasattr(self, "_project_bar"):
                 self._project_bar.set_branch(b_name, u_count, ahead_count=ahead, behind_count=behind)
             self._set_git_menu_enabled(True)
         else:
-            if hasattr(self, "_branch_btn"):
-                self._branch_btn.setVisible(False)
             if hasattr(self, "_project_bar"):
                 self._project_bar.set_branch("")
             self._set_git_menu_enabled(False)
@@ -6819,76 +7209,88 @@ class MainWindow(QMainWindow):
             if act is not None:
                 act.setEnabled(enabled)
 
+    @staticmethod
+    def _branch_picker_state():
+        app = QApplication.instance()
+        state = getattr(app, "_doc_tool_branch_picker_state", None)
+        if state is None:
+            state = ({}, {})
+            app._doc_tool_branch_picker_state = state
+        return state
+
     def _on_switch_branch_clicked(self) -> None:
-        """点击状态栏分支胶囊或项目条分支按钮弹出 Codex 风格浮层。"""
-        ws = getattr(self, "_content_workspace", None)
-        if ws is None:
-            return
-        branches, err = ws.list_branches()
-        if not branches:
-            QMessageBox.information(self, "分支切换", "当前项目未纳入 Git 仓库或暂无可用的 Git 分支。")
+        """Show cached branches immediately and reconcile local refs in the background."""
+        ws = self._content_workspace
+        if ws is None or ws.git_worktree_root is None:
             return
 
         from doc_tool.ui.content.branch_popover import BranchPopover
 
-        popover = BranchPopover(branches, dark=self._dark, parent=self)
+        existing = getattr(self, "_branch_popover", None)
+        if existing is not None:
+            existing.reject()
+            return
+        worktree = ws.git_worktree_root
+        snapshots, recent = self._branch_picker_state()
+        branches = snapshots.get(worktree, ())
+        popover = BranchPopover(
+            branches, dark=self._dark, parent=self,
+            worktree=str(worktree), recent=recent.get(worktree, ()),
+        )
+        self._branch_popover = popover
+        popover.finished.connect(lambda _: setattr(self, "_branch_popover", None))
         popover.branch_selected.connect(self._handle_branch_selected)
         popover.create_branch_requested.connect(self._on_new_branch_menu_clicked)
         popover.create_from_branch_requested.connect(self._on_create_branch_from)
-        popover.refresh_requested.connect(lambda: self._handle_popover_refresh(popover))
-        popover.fetch_requested.connect(lambda: self._handle_popover_fetch(popover))
-        popover.delete_branch_requested.connect(lambda b: self._handle_popover_delete_branch(popover, b))
-        popover.rename_branch_requested.connect(lambda o, n: self._handle_popover_rename_branch(popover, o, n))
+        popover.refresh_requested.connect(lambda: self._refresh_branch_picker(popover))
+        popover.fetch_requested.connect(lambda: self._refresh_branch_picker(popover, fetch=True))
+        popover.delete_branch_requested.connect(self._handle_popover_delete_branch)
+        popover.rename_branch_requested.connect(self._handle_popover_rename_branch)
+        popover.show_anchored(self._project_bar.branch_anchor())
+        self._refresh_branch_picker(popover)
 
-        sender = self.sender()
-        anchor = getattr(self, "_branch_btn", None)
-        if hasattr(self, "_project_bar") and sender == getattr(self._project_bar, "_branch_btn", None):
-            anchor = self._project_bar.branch_anchor()
-        popover.show_anchored(anchor)
+    def _refresh_branch_picker(self, popover, *, fetch=False) -> None:
+        from doc_tool.ui.operation_loading_overlay import AsyncOperationWorker
 
-    def _handle_popover_refresh(self, popover) -> None:
-        """刷新分支浮层与界面状态。"""
-        ws = getattr(self, "_content_workspace", None)
+        ws = self._content_workspace
         if ws is None:
             return
-        ws._vcs.invalidate_cache()
-        branches, _ = ws.list_branches()
-        popover.set_branches(branches)
-        self._update_git_branch_ui()
+        generation = getattr(self, "_branch_picker_generation", 0) + 1
+        self._branch_picker_generation = generation
+        vcs = ws._vcs
+        popover.set_loading(True, "正在获取远端分支…" if fetch else "正在检查本地分支…")
 
-    def _handle_popover_fetch(self, popover) -> None:
-        """从远端获取最新分支信息（异步执行，带平滑加载动画）。"""
-        ws = getattr(self, "_content_workspace", None)
-        if ws is None:
-            return
-        popover.set_loading(True, "正在获取远端分支…")
+        def read_branches():
+            if fetch:
+                ok, error = vcs.fetch_remotes()
+                if not ok:
+                    return None, error or "获取远端分支失败"
+            vcs.invalidate_cache()
+            return vcs.branches()
 
-        def _do_fetch():
-            return ws.fetch_branches()
-
-        def _on_fetch_done(result):
-            popover.set_loading(False)
-            ok, err = result
-            if not ok:
-                QMessageBox.warning(self, "获取远端分支失败", f"拉取分支失败：\n\n{err}")
-            else:
-                ws._vcs.invalidate_cache()
-                branches, _ = ws.list_branches()
+        def update_picker(result):
+            if (
+                self._closed
+                or self._content_workspace is not ws
+                or self._branch_popover is not popover
+                or self._branch_picker_generation != generation
+            ):
+                return
+            branches, error = result
+            popover.set_loading(False, error or "")
+            if branches is not None:
                 popover.set_branches(branches)
-                self._update_git_branch_ui()
-                self._status_label.setText("✓ 已从远端同步最新分支列表")
+                self._update_git_branch_ui(branches)
 
-        run_async_operation(
-            self,
-            _do_fetch,
-            title="正在获取远端分支…",
-            description="正在执行 git fetch --prune 同步远端分支信息，请稍候…",
-            dark=self._dark,
-            on_success=_on_fetch_done,
-            on_error=lambda exc: (popover.set_loading(False), QMessageBox.warning(self, "获取远端分支失败", f"拉取分支异常：\n\n{exc}")),
-        )
+        app = QApplication.instance()
+        worker = AsyncOperationWorker(read_branches, parent=app)
+        worker.sig_finished.connect(update_picker, Qt.ConnectionType.QueuedConnection)
+        worker.sig_error.connect(lambda exc: update_picker((None, str(exc))), Qt.ConnectionType.QueuedConnection)
+        app.aboutToQuit.connect(worker.wait)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
-    def _handle_popover_delete_branch(self, popover, branch_name: str) -> None:
+    def _handle_popover_delete_branch(self, branch_name: str) -> None:
         """删除本地分支（支持二次确认与强制删除）。"""
         ws = getattr(self, "_content_workspace", None)
         if ws is None:
@@ -6917,8 +7319,6 @@ class MainWindow(QMainWindow):
                         return
                 else:
                     ws._vcs.invalidate_cache()
-                    branches, _ = ws.list_branches()
-                    popover.set_branches(branches)
                     self._update_git_branch_ui()
                     self._status_label.setText(f"✓ 已删除本地分支：{branch_name}")
 
@@ -6933,7 +7333,7 @@ class MainWindow(QMainWindow):
 
         _execute_delete(force=False)
 
-    def _handle_popover_rename_branch(self, popover, old_name: str, new_name: str) -> None:
+    def _handle_popover_rename_branch(self, old_name: str, new_name: str) -> None:
         """重命名本地分支。"""
         ws = getattr(self, "_content_workspace", None)
         if ws is None:
@@ -6948,8 +7348,6 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "重命名分支失败", f"重命名失败：\n\n{err}")
                 return
             ws._vcs.invalidate_cache()
-            branches, _ = ws.list_branches()
-            popover.set_branches(branches)
             self._update_git_branch_ui()
             self._status_label.setText(f"✓ 分支已重命名为：{new_name}")
 
@@ -6962,10 +7360,326 @@ class MainWindow(QMainWindow):
             on_success=_on_rename_done,
         )
 
+    def _worktree_windows(self, worktree_root) -> List["MainWindow"]:
+        from doc_tool.ui.workbench_context import normalize_project_key
+
+        target = normalize_project_key(worktree_root)
+        if not target:
+            return []
+        windows = self._window_registry.windows() if self._window_registry is not None else (self,)
+        matched = []
+        for window in windows:
+            if getattr(window, "_closed", False):
+                continue
+            other = getattr(window, "_content_workspace", None)
+            if other is not None and other.git_worktree_root is not None:
+                if normalize_project_key(other.git_worktree_root) == target:
+                    matched.append(window)
+        return matched
+
+    def _worktree_busy_reason(self, worktree_root) -> str:
+        from doc_tool.application.content.branch_preservation import is_worktree_locked
+
+        if is_worktree_locked(worktree_root):
+            return "同一工作树已有另一项分支操作正在执行，完成后可重试。"
+        if self._task_hub.is_worktree_running(worktree_root):
+            return "同一工作树仍有后台导出正在运行，任务结束后可切换分支。"
+        for window in self._worktree_windows(worktree_root):
+            if window.runner.is_running:
+                return "同一工作树仍有任务正在运行，任务结束后可切换分支。"
+        return ""
+
+    def _collect_worktree_drafts(self, worktree_root):
+        """汇总同工作树内全部活动窗口与内存归档会话的未保存草稿及文档名映射。"""
+        from doc_tool.ui.workbench_context import normalize_project_key
+
+        drafts_by_project: Dict[str, Dict[str, str]] = {}
+        project_labels: Dict[str, str] = {}
+        for window in self._worktree_windows(worktree_root):
+            summary = getattr(window, "_project_summary", None)
+            ws = getattr(window, "_content_workspace", None)
+            if summary is None or ws is None:
+                continue
+            root_str = str(Path(summary.project_root).resolve())
+            project_labels[normalize_project_key(root_str)] = (
+                getattr(summary.manifest, "documentName", "") or Path(root_str).name
+            )
+            dirty_map: Dict[str, str] = {}
+            for editor in ws.tabs_host.editors():
+                rel = editor.current_rel_path()
+                if rel and editor.is_dirty():
+                    dirty_map[rel] = editor.plain_text()
+            if dirty_map:
+                drafts_by_project[root_str] = dirty_map
+
+        for parked in self._session_registry.sessions_for_worktree(worktree_root):
+            root_str = str(Path(parked.project_root).resolve())
+            if parked.summary is not None:
+                project_labels[normalize_project_key(root_str)] = (
+                    getattr(parked.summary.manifest, "documentName", "") or Path(root_str).name
+                )
+            if parked.dirty_buffers:
+                drafts_by_project.setdefault(root_str, {}).update(parked.dirty_buffers)
+        return drafts_by_project, project_labels
+
+    def _can_change_worktree_branch(self, workspace) -> bool:
+        if workspace is None or workspace.git_worktree_root is None:
+            return False
+        reason = self._worktree_busy_reason(workspace.git_worktree_root)
+        if reason:
+            self._show_status_message(reason)
+            return False
+        return True
+
+    def _confirm_worktree_branch_switch(self, preflight) -> str:
+        """返回 'preserve' / 'view_changes' / 'cancel'。"""
+        from html import escape
+
+        box = QMessageBox(self)
+        box.setWindowTitle("保留改动并切换分支")
+        docs_text = "、".join(preflight.affected_documents[:5]) or preflight.worktree_root.name
+        if len(preflight.affected_documents) > 5:
+            docs_text += f" 等 {len(preflight.affected_documents)} 份文档"
+        box.setText(
+            f"当前分支：<b>{escape(preflight.current_branch or 'HEAD')}</b> → "
+            f"目标分支：<b>{escape(preflight.target_branch)}</b><br>"
+            f"受影响文档：{escape(docs_text)}<br>"
+            f"未保存草稿：<b>{preflight.draft_count}</b> 章 · "
+            f"Git 改动文件：<b>{preflight.git_file_count}</b> 个<br><br>"
+            "选择「保留改动并切换」将把未保存草稿绑定到原分支并登记 Git 保留记录（含未跟踪文件），"
+            "切回原分支后可按记录恢复。"
+        )
+        preserve_btn = box.addButton("保留改动并切换", QMessageBox.ButtonRole.AcceptRole)
+        view_btn = box.addButton("查看改动", QMessageBox.ButtonRole.ActionRole)
+        cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(preserve_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is preserve_btn:
+            return "preserve"
+        if clicked is view_btn:
+            return "view_changes"
+        del cancel_btn
+        return "cancel"
+
+    def _clear_preserved_worktree_drafts(self, worktree_root) -> None:
+        """分支切换成功且草稿已登记保留后，清理活动窗口脏标记与归档草稿避免串入目标分支。"""
+        for window in self._worktree_windows(worktree_root):
+            ws = getattr(window, "_content_workspace", None)
+            if ws is None:
+                continue
+            for editor in ws.tabs_host.editors():
+                rel = editor.current_rel_path()
+                if editor.is_dirty():
+                    editor.stop_autosave()
+                    editor._dirty = False
+                    if rel:
+                        ws._autosave.clear(rel)
+        self._session_registry.clear_worktree_drafts(worktree_root)
+
+    def _reload_after_worktree_branch_switch(self, new_branch: str) -> None:
+        """分支切换成功后重载本窗口的项目清单、打开标签、索引、改动与分支显示。"""
+        from doc_tool.application.project_service import open_project
+
+        summary = self._project_summary
+        ws = self._content_workspace
+        if summary is None or ws is None:
+            return
+        proj_root = Path(summary.project_root)
+        has_manifest = (proj_root / "project.yml").is_file() or (proj_root / "project.yaml").is_file()
+        if not has_manifest:
+            self._document_missing_on_branch = new_branch
+            self._status_label.setText(
+                f"当前文档在分支「{new_branch}」不存在：可从顶栏切换其他文档或切回原分支恢复草稿"
+            )
+            self._update_git_branch_ui()
+            return
+        self._document_missing_on_branch = ""
+        try:
+            refreshed_summary = open_project(str(proj_root))
+            self._project_summary = refreshed_summary
+        except Exception:
+            pass
+        missing_chapters = []
+        if hasattr(ws, "tabs_host"):
+            for rel in list(ws.tabs_host.open_rel_paths()):
+                target_file = ws._writer.resolve(rel)
+                if not target_file.is_file():
+                    missing_chapters.append(rel)
+                    ws.tabs_host.close_file(rel)
+                else:
+                    ws.tabs_host.reload_file(rel)
+        ws._vcs.invalidate_cache()
+        ws._rebuild_index()
+        ws._refresh_changes_panel()
+        if ws._on_branch_changed is not None:
+            ws._on_branch_changed(new_branch)
+        self._update_git_branch_ui()
+        self._refresh_interaction_state()
+        if missing_chapters:
+            self._status_label.setText(
+                f"已切换至分支「{new_branch}」（原打开章节在该分支不存在：{'、'.join(missing_chapters[:3])}）"
+            )
+
+    def _restore_branch_preservation(self, record_id: str, *, store=None) -> bool:
+        """切回原分支后按保留记录恢复 Git 改动与未保存草稿。"""
+        from doc_tool.application.content.branch_preservation import (
+            BranchPreservationStore,
+            restore_preservation_record,
+        )
+        from doc_tool.ui.workbench_context import normalize_project_key
+
+        ws = getattr(self, "_content_workspace", None)
+        if ws is None or ws.git_worktree_root is None:
+            return False
+        store = store or BranchPreservationStore()
+        res = restore_preservation_record(ws.git_worktree_root, record_id, store=store)
+        if not res.ok:
+            if res.conflict_files:
+                files_str = "\n".join(res.conflict_files[:10])
+                QMessageBox.warning(
+                    self,
+                    "恢复保留记录存在冲突",
+                    f"恢复分支「{res.actual_branch}」的保留记录时发生冲突，原保留记录已保留：\n\n{files_str}",
+                )
+                self._show_document_changes()
+            else:
+                QMessageBox.warning(self, "无法恢复保留记录", res.error or "恢复失败")
+            return False
+        for window in self._worktree_windows(ws.git_worktree_root):
+            w_summary = getattr(window, "_project_summary", None)
+            w_ws = getattr(window, "_content_workspace", None)
+            if w_summary is None or w_ws is None:
+                continue
+            w_key = normalize_project_key(w_summary.project_root)
+            w_ws._vcs.invalidate_cache()
+            w_ws._rebuild_index()
+            w_ws._refresh_changes_panel()
+            for proj_root, draft_map in res.restored_drafts.items():
+                if normalize_project_key(proj_root) == w_key:
+                    for rel, text in draft_map.items():
+                        w_ws.tabs_host.open_draft(rel, text)
+        self._update_git_branch_ui()
+        self._status_label.setText(f"✓ 已恢复分支「{res.actual_branch}」的保留改动与草稿")
+        return True
+
+    def _execute_worktree_branch_switch(
+        self,
+        ws,
+        target_branch: str,
+        *,
+        create: bool = False,
+        base_branch: Optional[str] = None,
+        track: bool = False,
+        exact_local: bool = False,
+        store=None,
+    ) -> None:
+        """统一执行工作树分支切换/新建/远端跟踪（3.2 / 3.3 / 3.4）。"""
+        from doc_tool.application.content.branch_preservation import (
+            BranchPreservationStore,
+            inspect_worktree_switch,
+            preserve_and_switch_branch,
+        )
+
+        if ws is None or ws.git_worktree_root is None:
+            return
+        worktree_root = ws.git_worktree_root
+        busy_reason = self._worktree_busy_reason(worktree_root)
+        drafts_by_project, project_labels = self._collect_worktree_drafts(worktree_root)
+        preflight = inspect_worktree_switch(
+            worktree_root,
+            target_branch,
+            create=create,
+            base_branch=base_branch,
+            track=track,
+            exact_local=exact_local,
+            drafts_by_project=drafts_by_project,
+            project_labels=project_labels,
+            busy_reason=busy_reason,
+        )
+        if not preflight.can_proceed:
+            self._show_status_message(preflight.block_reason)
+            if preflight.target_occupied_by or preflight.target_invalid_reason:
+                QMessageBox.warning(self, "无法切换分支", preflight.block_reason)
+            return
+        if not create and preflight.current_branch == preflight.target_branch:
+            return
+
+        preserve_changes = False
+        if preflight.has_changes:
+            decision = self._confirm_worktree_branch_switch(preflight)
+            if decision == "view_changes":
+                self._show_document_changes()
+                return
+            if decision != "preserve":
+                return
+            preserve_changes = True
+
+        active_store = store or BranchPreservationStore()
+
+        def _do_switch():
+            return preserve_and_switch_branch(
+                worktree_root,
+                preflight.target_branch,
+                create=create,
+                base_branch=base_branch,
+                track=track,
+                exact_local=exact_local,
+                drafts_by_project=drafts_by_project,
+                project_labels=project_labels,
+                preserve_changes=preserve_changes,
+                busy_reason=self._worktree_busy_reason(worktree_root),
+                store=active_store,
+            )
+
+        def _on_done(result) -> None:
+            if not result.ok:
+                self._update_git_branch_ui()
+                detail = result.error or "切换分支失败"
+                if result.unpreserved_files:
+                    detail += "\n\n受影响文件：\n" + "\n".join(result.unpreserved_files[:8])
+                if result.preserved_record is not None:
+                    detail += (
+                        f"\n\n实际当前分支：{result.actual_branch}\n"
+                        f"已保留原分支「{result.preserved_record.source_branch}」记录："
+                        f"{result.preserved_record.record_id}（可按原分支找回）"
+                    )
+                QMessageBox.warning(self, "切换分支失败", detail)
+                return
+
+            if result.preserved_record is not None:
+                self._clear_preserved_worktree_drafts(worktree_root)
+            self._session_registry.mark_worktree_branch_changed(worktree_root, result.actual_branch)
+            for window in self._worktree_windows(worktree_root):
+                window._reload_after_worktree_branch_switch(result.actual_branch)
+
+            pending = active_store.pending_for_branch(worktree_root, result.actual_branch)
+            if pending:
+                latest_rec = pending[-1]
+                self._status_label.setText(
+                    f"✓ 已切换至分支「{result.actual_branch}」· 发现原分支保留记录（{latest_rec.record_id}），可恢复改动"
+                )
+            elif result.preserved_record is not None:
+                self._status_label.setText(
+                    f"✓ 已切换至分支「{result.actual_branch}」（原分支「{result.preserved_record.source_branch}」改动已保留：{result.preserved_record.record_id}）"
+                )
+            else:
+                self._status_label.setText(f"✓ 已切换至分支：{result.actual_branch}")
+            self._append_log(f"✓ 已切换至分支「{result.actual_branch}」")
+
+        run_async_operation(
+            self,
+            _do_switch,
+            title="正在创建并切换分支…" if create else "正在切换分支…",
+            description=f"正在对工作树执行分支操作「{preflight.target_branch}」…",
+            dark=self._dark,
+            on_success=_on_done,
+        )
+
     def _on_create_branch_from(self, base_branch: str) -> None:
         """基于指定基准分支新建并切换分支。"""
         ws = getattr(self, "_content_workspace", None)
-        if ws is None:
+        if ws is None or not self._can_change_worktree_branch(ws):
             return
         branches, _ = ws.list_branches()
         existing = [b.name for b in branches]
@@ -6980,128 +7694,69 @@ class MainWindow(QMainWindow):
         base = getattr(dlg, "base_branch", base_branch) or base_branch
         if not new_branch:
             return
-
-        def _do_create_and_switch():
-            return ws._vcs.switch_branch(new_branch, create=True, base_branch=base)
-
-        def _on_create_done(result):
-            ok, err = result
-            if not ok:
-                QMessageBox.warning(self, "创建分支失败", f"创建并切换分支失败：\n\n{err}")
-                return
-
-            # 主线程重载文件与索引
-            if hasattr(ws, "tabs_host"):
-                for rel in ws.tabs_host.open_rel_paths():
-                    ws.tabs_host.reload_file(rel)
-            ws._rebuild_index()
-            ws._refresh_changes_panel()
-            if ws._on_branch_changed is not None:
-                ws._on_branch_changed(new_branch)
-            if ws._on_status is not None:
-                ws._on_status(f"已切换至分支: {new_branch}")
-
-            self._update_git_branch_ui()
-            self._status_label.setText(f"✓ 已创建并切换至新分支：{new_branch}")
-            self._append_log(f"✓ 已基于「{base}」创建并切换至新分支「{new_branch}」")
-
-        run_async_operation(
-            self,
-            _do_create_and_switch,
-            title="正在创建并切换分支…",
-            description=f"正在基于「{base}」创建新分支「{new_branch}」并准备工作区…",
-            dark=self._dark,
-            on_success=_on_create_done,
-        )
+        self._execute_worktree_branch_switch(ws, new_branch, create=True, base_branch=base)
 
     def _handle_branch_selected(self, target_branch: str) -> None:
-        """处理选中的目标分支切换（异步安全检出 + 优雅遮罩反馈）。"""
+        """处理选中的目标分支切换（统一工作树前检与保护切换）。"""
         ws = getattr(self, "_content_workspace", None)
-        if ws is None:
+        if ws is None or not self._can_change_worktree_branch(ws):
             return
-        cur_branch = ws.current_branch_name()
-        if cur_branch and target_branch == cur_branch:
-            return
+        from PySide6.QtWidgets import QInputDialog
 
-        # 检查未提交改动
+        remote_ref = target_branch if target_branch.startswith("refs/remotes/") else ""
+        exact_local = target_branch.startswith("refs/heads/") or bool(remote_ref)
+        target_branch = target_branch.removeprefix("refs/heads/")
         branches, _ = ws.list_branches()
         cur_b = next((b for b in branches if b.is_current), None)
-        uncommitted = cur_b.uncommitted_count if cur_b else 0
+        create_tracking = False
 
-        did_stash = False
-        if uncommitted > 0:
-            box = QMessageBox(self)
-            box.setWindowTitle("切换分支提示")
-            box.setText(
-                f"当前工作区有 <b>{uncommitted}</b> 个未提交的文件改动。<br><br>"
-                f"直接切换到分支「<b>{target_branch}</b>」可能会因文件冲突导致失败或覆盖修改。<br><br>"
-                "请选择处理方式："
-            )
-            stash_btn = box.addButton("暂存改动并切换 (Stash & Switch)", QMessageBox.ButtonRole.AcceptRole)
-            commit_btn = box.addButton("先提交改动 (Commit Changes)", QMessageBox.ButtonRole.ActionRole)
-            direct_btn = box.addButton("直接尝试切换 (Direct Checkout)", QMessageBox.ButtonRole.DestructiveRole)
-            cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
-            box.exec()
-
-            clicked = box.clickedButton()
-            if clicked == cancel_btn or clicked is None:
+        if remote_ref:
+            remote_name = remote_ref.removeprefix("refs/remotes/")
+            if not any(b.is_remote and b.name == remote_name for b in branches):
+                QMessageBox.warning(self, "远端分支不可用", f"引用已失效：{remote_ref}")
                 return
-            elif clicked == stash_btn:
-                ok, err = ws.stash_changes(f"Auto-stash before checkout {target_branch}")
-                if not ok:
-                    QMessageBox.warning(self, "暂存失败", f"暂存改动失败：\n\n{err}")
+            locals_by_name = {b.name: b for b in branches if not b.is_remote}
+            existing_track = next((b for b in locals_by_name.values() if b.upstream == remote_name), None)
+            if existing_track is not None:
+                target_branch = existing_track.name
+                answer = QMessageBox.question(
+                    self, "切换到本地跟踪分支",
+                    f"远端引用：{remote_ref}\n本地分支：{target_branch}\n工作树：{ws.git_worktree_root}",
+                )
+                if answer != QMessageBox.StandardButton.Yes:
                     return
-                did_stash = True
-            elif clicked == commit_btn:
-                self._on_git_commit_menu_clicked()
-                return
-
-        def _do_switch_vcs():
-            return ws._vcs.switch_branch(target_branch)
-
-        def _on_switch_done(result):
-            ok, err = result
-            if not ok:
-                if did_stash:
-                    try:
-                        ws.pop_stash()
-                    except Exception:
-                        pass
-                QMessageBox.warning(self, "切换分支失败", f"无法切换到分支「{target_branch}」：\n\n{err}")
-                return
-
-            # 主线程重载文件与索引
-            if hasattr(ws, "tabs_host"):
-                for rel in ws.tabs_host.open_rel_paths():
-                    ws.tabs_host.reload_file(rel)
-            ws._rebuild_index()
-            ws._refresh_changes_panel()
-            if ws._on_branch_changed is not None:
-                ws._on_branch_changed(target_branch)
-            if ws._on_status is not None:
-                ws._on_status(f"已切换至分支: {target_branch}")
-
-            self._update_git_branch_ui()
-            if did_stash:
-                self._status_label.setText(f"✓ 已切换至分支：{target_branch}（未提交改动已安全暂存入栈，可通过 菜单「版本控制」->「弹出暂存」恢复）")
-                self._append_log(f"✓ 已切换至分支「{target_branch}」，原分支未提交改动已保存在暂存区（Stash），随时可在顶部菜单「版本控制」->「弹出暂存」中恢复。")
             else:
-                self._status_label.setText(f"✓ 已切换至分支：{target_branch}")
-                self._append_log(f"✓ 已切换至分支：{target_branch}")
+                suggestion = remote_name.partition("/")[2] or remote_name
+                if suggestion in locals_by_name:
+                    suggestion = remote_name
+                target_branch, accepted = QInputDialog.getText(
+                    self, "新建远端跟踪分支",
+                    f"远端引用：{remote_ref}\n工作树：{ws.git_worktree_root}\n本地分支名称",
+                    text=suggestion,
+                )
+                target_branch = target_branch.strip()
+                if not accepted or not target_branch:
+                    return
+                if target_branch in locals_by_name:
+                    QMessageBox.warning(self, "本地分支已存在", "请选择尚未使用的本地分支名称。")
+                    return
+                create_tracking = True
+        if cur_b and not create_tracking and target_branch == cur_b.name:
+            return
 
-        run_async_operation(
-            self,
-            _do_switch_vcs,
-            title="正在切换分支…",
-            description=f"正在检出分支「{target_branch}」并重载工作区，请稍候…",
-            dark=self._dark,
-            on_success=_on_switch_done,
+        self._execute_worktree_branch_switch(
+            ws,
+            target_branch,
+            create=create_tracking,
+            base_branch=remote_ref or None,
+            track=create_tracking,
+            exact_local=exact_local,
         )
 
     def _on_new_branch_menu_clicked(self, initial_name: Any = "") -> None:
-        """新建并切换分支对话框。"""
+        """新建并切换分支对话框（复用统一工作树保护管线）。"""
         ws = getattr(self, "_content_workspace", None)
-        if ws is None:
+        if ws is None or not self._can_change_worktree_branch(ws):
             return
         cur_branch = ws.current_branch_name()
         branches, _ = ws.list_branches()
@@ -7119,38 +7774,7 @@ class MainWindow(QMainWindow):
         base_branch = getattr(dlg, "base_branch", cur_branch) or cur_branch
         if not new_branch:
             return
-
-        def _do_create_and_switch():
-            return ws._vcs.switch_branch(new_branch, create=True, base_branch=base_branch)
-
-        def _on_create_done(result):
-            ok, err = result
-            if not ok:
-                QMessageBox.warning(self, "创建分支失败", f"创建并切换分支失败：\n\n{err}")
-                return
-
-            if hasattr(ws, "tabs_host"):
-                for rel in ws.tabs_host.open_rel_paths():
-                    ws.tabs_host.reload_file(rel)
-            ws._rebuild_index()
-            ws._refresh_changes_panel()
-            if ws._on_branch_changed is not None:
-                ws._on_branch_changed(new_branch)
-            if ws._on_status is not None:
-                ws._on_status(f"已切换至分支: {new_branch}")
-
-            self._update_git_branch_ui()
-            self._status_label.setText(f"✓ 已创建并切换至新分支：{new_branch}")
-            self._append_log(f"✓ 已基于「{base_branch}」创建并切换至新分支「{new_branch}」")
-
-        run_async_operation(
-            self,
-            _do_create_and_switch,
-            title="正在创建新分支…",
-            description=f"正在基于「{base_branch}」创建分支「{new_branch}」并准备工作区…",
-            dark=self._dark,
-            on_success=_on_create_done,
-        )
+        self._execute_worktree_branch_switch(ws, new_branch, create=True, base_branch=base_branch)
 
     def _on_git_commit_menu_clicked(self) -> None:
         """菜单触发提交改动。"""
@@ -7160,9 +7784,14 @@ class MainWindow(QMainWindow):
         ws.trigger_commit()
 
     def _on_git_push_menu_clicked(self) -> None:
-        """菜单触发推送代码（异步推送 + 状态遮罩反馈）。"""
+        """菜单触发推送代码（优先走侧栏统一目标核对与推送流程）。"""
         ws = getattr(self, "_content_workspace", None)
         if ws is None:
+            return
+        panel = getattr(ws, "_changes_panel", None)
+        if panel is not None and hasattr(panel, "trigger_push"):
+            self._show_document_changes()
+            panel.trigger_push()
             return
         ans = QMessageBox.question(
             self,
@@ -7193,9 +7822,14 @@ class MainWindow(QMainWindow):
         )
 
     def _on_git_pull_menu_clicked(self) -> None:
-        """菜单触发拉取更新（异步拉取 + 状态遮罩反馈）。"""
+        """菜单触发拉取更新（优先走侧栏统一预检与安全快进流程）。"""
         ws = getattr(self, "_content_workspace", None)
         if ws is None:
+            return
+        panel = getattr(ws, "_changes_panel", None)
+        if panel is not None and hasattr(panel, "trigger_pull"):
+            self._show_document_changes()
+            panel.trigger_pull()
             return
         ans = QMessageBox.question(
             self,
@@ -7365,8 +7999,29 @@ class MainWindow(QMainWindow):
         未保存保护：存在脏标签时先确认（保存/不保存/取消），取消中止退出；
         退出前持久化工作区会话与窗口几何。
         """
+        if self._close_after_task:
+            # 已确认退出并请求安全停止：等任务停止回调 _finish_close 收尾。
+            event.ignore()
+            return
         if not self.runner.is_running:
-            if not self._confirm_close_with_unsaved():
+            hub_roots = self._hub_export_roots_for_window()
+            if hub_roots and not self._confirm_close_with_running_exports(hub_roots):
+                event.ignore()
+                return
+            if not self._close_confirmed and not self._confirm_close_with_unsaved():
+                event.ignore()
+                return
+            # 确认期间后台任务可能已完成：取消前重新取一次。
+            hub_roots = self._hub_export_roots_for_window()
+            if hub_roots:
+                self._close_after_task = True
+                self._close_confirmed = True
+                self._status_label.setText(
+                    "正在安全停止后台出稿任务（将在下一个安全阶段边界停止），停止后将自动退出…"
+                )
+                self._append_log("⊘ 已请求安全取消后台出稿；任务停止后应用将自动退出。")
+                for root in hub_roots:
+                    self._task_hub.cancel_project(root)
                 event.ignore()
                 return
             self._cleanup_export_template_staging()
@@ -7380,12 +8035,18 @@ class MainWindow(QMainWindow):
             # 关闭后从注册表移除：避免已关闭窗口继续占用项目、
             # 也避免重复打开保护命中已关闭窗口。
             self._closed = True
+            for sig, slot in (
+                (self._task_hub.job_progress, self._on_hub_export_progress),
+                (self._task_hub.job_stage, self._on_hub_export_stage),
+                (self._task_hub.job_finished, self._on_hub_export_finished),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
             if self._window_registry is not None:
                 self._window_registry.unregister(self)
             event.accept()
-            return
-        if self._close_after_task:
-            event.ignore()
             return
         confirmed = QMessageBox.question(
             self,
@@ -7398,8 +8059,13 @@ class MainWindow(QMainWindow):
             return
         self._close_after_task = True
         self._task_dock.set_cancel_waiting(True)
-        self._status_label.setText("正在安全停止任务，停止后将自动退出…")
+        self._status_label.setText(
+            "正在安全停止任务（将在下一个安全阶段边界停止），停止后将自动退出…"
+        )
         self._append_log("⊘ 已请求安全取消；任务停止后应用将自动退出。")
+        # 其他文档在 TaskHub 中的后台出稿一并请求安全停止，等最后一个 job_finished 收尾。
+        for root in self._hub_export_roots_for_window():
+            self._task_hub.cancel_project(root)
         self.runner.cancel()
         event.ignore()
 

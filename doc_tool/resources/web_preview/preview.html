@@ -724,6 +724,17 @@ document.addEventListener('error', function(e) {
 
 const diagramCache = new Map();
 
+// 共享预览浏览器被新文档接管时由宿主调用：丢弃上一文档的阅读位置，从顶部开始。
+window.resetPreviewScroll = function() {
+  window.scrollTo(0, 0);
+  if (document.documentElement) {
+    document.documentElement.scrollTop = 0;
+  }
+  if (document.body) {
+    document.body.scrollTop = 0;
+  }
+};
+
 window.updateMarkdown = async function(text, dark, baseUrl, version) {
   if (typeof closeMermaidModal === 'function') {
     closeMermaidModal();
@@ -741,6 +752,8 @@ window.updateMarkdown = async function(text, dark, baseUrl, version) {
       baseHref += '/';
     }
     baseTag.href = baseHref;
+  } else if (baseUrl === '') {
+    document.getElementById('preview-base-tag')?.remove();
   }
 
   if (typeof dark === 'boolean') {
@@ -774,6 +787,10 @@ window.updateMarkdown = async function(text, dark, baseUrl, version) {
   // 恢复阅读位置
   if (prevScroll > 0) {
     window.scrollTo({ top: prevScroll, behavior: 'instant' });
+  }
+
+  if (bridge && typeof bridge.reportContentDisplayed === 'function') {
+    bridge.reportContentDisplayed(currentVersion);
   }
 
   // 2. 异步渲染官方 Mermaid 图表

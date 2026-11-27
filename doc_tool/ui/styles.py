@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import os
 
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtGui import QColor, QPalette
+
 from doc_tool.resources import resource_path
 
 # --- 字体层级（微软雅黑中文字体栈，等宽回退 Consolas） ---
@@ -41,6 +44,8 @@ SEMANTIC_COLORS = {
     "warning": "#8a5a00",
     "failure": "#a12622",
     "purple": "#7c3aed",
+    "accent": "#2563eb",
+    "muted": "#57606a",
 }
 
 # --- 语义色（深色主题） ---
@@ -50,6 +55,8 @@ SEMANTIC_COLORS_DARK = {
     "warning": "#fbbf24",
     "failure": "#f87171",
     "purple": "#c084fc",
+    "accent": "#3b82f6",
+    "muted": "#9ca3af",
 }
 
 # 浅色主题面板色板
@@ -72,6 +79,9 @@ _LIGHT = {
     "running_hl": "#eff6ff",
     "pdf_icon_bg": "#fee2e2",
     "pdf_icon_fg": "#dc2626",
+    "success_soft": "#f0fdf4",
+    "warning_soft": "#fffbeb",
+    "failure_soft": "#fef2f2",
 }
 
 # 深色主题面板色板
@@ -94,6 +104,9 @@ _DARK = {
     "running_hl": "#26334a",
     "pdf_icon_bg": "#3c2125",
     "pdf_icon_fg": "#f87171",
+    "success_soft": "#14291f",
+    "warning_soft": "#2d2310",
+    "failure_soft": "#2d1618",
 }
 
 
@@ -116,6 +129,10 @@ def build_qss(dark: bool = False) -> str:
         tone_rules.append(
             'QLabel[statusTone="{0}"], QStatusBar QLabel[statusTone="{0}"]'
             " {{ color: {1}; }}".format(tone, color)
+        )
+        tone_rules.append(
+            'QLabel[statusTone="{0}"][strong="true"]'
+            " {{ color: {1}; font-weight: bold; }}".format(tone, color)
         )
     tone_qss = "\n".join(tone_rules)
 
@@ -250,6 +267,7 @@ QToolTip {{ {font_body} background: {panel}; color: {text}; border: 1px solid {b
 /* --- 命名标题/语义标签（字体层级 + 辅助色） --- */
 QLabel#welcomeTitle {{ {title} color: {text}; }}
 QLabel#barTitle, QLabel#dockTitle, QLabel#sectionTitle {{ {font_heading} color: {text}; }}
+QPushButton#barTitle {{ {font_heading} color: {text}; background: transparent; border: none; }}
 QLabel#resultTitle, QLabel#recentTitle {{ {font_heading} color: {text}; }}
 QLabel#statusMuted, QLabel#techDetail {{ {font_small} color: {text_muted}; }}
 QLabel#statusWarning {{ {font_small} color: {warning}; }}
@@ -264,12 +282,33 @@ QLabel#homeSubtitle {{ {font_body} color: {text_muted}; }}
 QLabel#homeSubheading {{ {font_body_bold} color: {text}; }}
 QLabel#homeMuted {{ {font_small} color: {text_muted}; }}
 QLabel#homeAccent {{ {font_small} color: {accent}; }}
-QLabel[pill="true"] {{ {font_small} background: {panel_alt}; border: 1px solid {border}; border-radius: 10px; padding: 2px 9px; }}
+QLabel[pill="true"] {{ {font_small} background: {panel_alt}; border: 1px solid {border}; border-radius: 6px; padding: 3px 8px; color: {text}; }}
 QLabel[pill="true"]:hover {{ border-color: {accent}; color: {accent}; }}
 QLabel[pill="true"][pillTone="muted"] {{ color: {text_muted}; }}
-QLabel[pill="true"][pillTone="warning"] {{ color: {warning}; border-color: {warning}; }}
+QLabel[pill="true"][pillTone="accent"] {{ color: {accent}; border-color: {accent}; background: {accent_soft}; font-weight: bold; }}
+QLabel[pill="true"][pillTone="success"] {{ color: {success}; border-color: {success}; background: {success_soft}; font-weight: bold; }}
+QLabel[pill="true"][pillTone="warning"] {{ color: {warning}; border-color: {warning}; background: {warning_soft}; font-weight: bold; }}
+QLabel[pill="true"][pillTone="failure"] {{ color: {failure}; border-color: {failure}; background: {failure_soft}; font-weight: bold; }}
 QFrame[card="true"]:focus {{ border-color: {accent}; outline: none; }}
 QLabel[pill="true"]:focus {{ border-color: {accent}; color: {accent}; outline: none; }}
+
+QLabel#defaultPathLabel {{ background: {panel_alt}; border: 1px solid {border}; border-radius: 4px; padding: 6px 10px; color: {text}; }}
+
+QDialog#searchablePickerPopup {{ background: {panel}; border: 1px solid {border}; }}
+QDialog#searchablePickerPopup QListView {{ border: none; }}
+QDialog#searchablePickerPopup QPushButton:checked {{ background: {accent_soft}; }}
+QLabel[textRole="muted"] {{ color: {text_muted}; }}
+
+/* --- 预览顶部模式栏 --- */
+QFrame#previewBannerFrame {{ background: {panel_alt}; border-bottom: 1px solid {border}; padding: 2px 6px; }}
+QLabel#previewModeLabel {{ font-weight: 600; color: {text}; font-size: 9pt; }}
+QLabel#previewStatusLabel {{ font-size: 9pt; color: {failure}; }}
+QPushButton#previewModeBtn {{ font-size: 9pt; padding: 1px 8px; border: 1px solid {border}; border-radius: 3px; background: {panel}; color: {text}; }}
+QPushButton#previewModeBtn:hover {{ background: {panel_alt}; border-color: {accent}; }}
+QPushButton#previewDiagBtn {{ font-size: 9pt; padding: 1px 8px; border: 1px solid {border}; border-radius: 3px; background: {panel}; color: {warning}; }}
+QPushButton#previewDiagBtn:hover {{ background: {panel_alt}; border-color: {warning}; }}
+QPushButton#previewRetryBtn {{ font-size: 9pt; padding: 1px 8px; border: 1px solid {border}; border-radius: 3px; background: {panel}; color: {success}; }}
+QPushButton#previewRetryBtn:hover {{ background: {panel_alt}; border-color: {success}; }}
 QFrame[pipelineStep="true"] {{
     background: transparent;
     border: 1px solid transparent;
@@ -428,21 +467,53 @@ QFrame#recentCard:hover {{ border-color: {accent}; }}
         running_hl=running_hl,
         pdf_icon_bg=c["pdf_icon_bg"],
         pdf_icon_fg=c["pdf_icon_fg"],
+        success_soft=c["success_soft"],
+        warning_soft=c["warning_soft"],
+        failure_soft=c["failure_soft"],
         success=sem["success"],
         failure=sem["failure"],
         warning=sem["warning"],
     )
 
 
+class _ThemeEvents(QObject):
+    changed = Signal(bool)
+
+
+def theme_events(app) -> _ThemeEvents:
+    events = getattr(app, "_doc_tool_theme_events", None)
+    if events is None:
+        events = _ThemeEvents(app)
+        app._doc_tool_theme_events = events
+    return events
+
+
 def apply_theme(app, dark: bool = False) -> None:
-    """为 QApplication 应用统一主题。"""
+    """Apply both widget styles and the colors used by custom item delegates."""
+    tokens = _DARK if dark else _LIGHT
+    palette = QPalette(app.palette())
+    for role, token in (
+        (QPalette.ColorRole.Window, "window"),
+        (QPalette.ColorRole.WindowText, "text"),
+        (QPalette.ColorRole.Base, "panel"),
+        (QPalette.ColorRole.AlternateBase, "panel_alt"),
+        (QPalette.ColorRole.Text, "text"),
+        (QPalette.ColorRole.Button, "panel"),
+        (QPalette.ColorRole.ButtonText, "text"),
+        (QPalette.ColorRole.PlaceholderText, "text_muted"),
+        (QPalette.ColorRole.Highlight, "selection_bg"),
+        (QPalette.ColorRole.HighlightedText, "selection_fg"),
+    ):
+        palette.setColor(role, QColor(tokens[token]))
+    app.setPalette(palette)
     app.setStyleSheet(build_qss(dark))
+    app.setProperty("docToolDarkTheme", dark)
+    theme_events(app).changed.emit(dark)
 
 
 def is_dark_theme(app) -> bool:
-    """判断当前主题是否为深色（通过调色板亮度近似）。"""
-    sheet = app.styleSheet()
-    return bool(sheet and "color: #e5e7eb" in sheet)
+    """Return the application's active workbench theme."""
+    return bool(app.property("docToolDarkTheme"))
 
 
 def toggle_theme(app) -> bool:

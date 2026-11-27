@@ -81,6 +81,7 @@ _DRAFT_DEBOUNCE_MS = 1500
 
 from doc_tool.ui.content.preview_adapter import (
     PreviewAdapter,
+    WorkspacePreview,
     _PreviewBrowser,
     _ImageHitInfo,
 )
@@ -111,10 +112,12 @@ class EditorPanel(QWidget):
         user_dict=None,
         spellchecker=None,
         text_resolver: Optional[Callable[[str, str], str]] = None,
+        workspace_preview: Optional[WorkspacePreview] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._text_resolver = text_resolver
+        self._workspace_preview = workspace_preview
         self._writer = writer
         self._on_saved = on_saved
         self._assets_root = assets_root
@@ -490,7 +493,10 @@ class EditorPanel(QWidget):
         # V2.7：预览统一为内置结构预览（Qt 文本浏览器 + 受控 HTML）。
         # WebEngine 分支已停用并从打包排除：稳定且不引入约 120 MB
         # 运行环境与额外进程兼容负担；精确分页仍以真实 Word 为准。
-        self._preview = PreviewAdapter(preview_frame, editor_panel=self)
+        self._preview = PreviewAdapter(
+            preview_frame, editor_panel=self, workspace_preview=self._workspace_preview,
+        )
+        self._preview.set_dark(self._dark)
         self._preview.setReadOnly(True)
         # 关闭外部链接自动打开：http(s) 链接改由 anchorClicked 处理器用系统浏览器
         # 打开；line-N 锚点用于预览点击定位到源行。

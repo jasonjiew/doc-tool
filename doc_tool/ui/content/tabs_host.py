@@ -15,6 +15,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QApplication, QMenu, QTabWidget, QWidget
 
 from doc_tool.ui.content.editor_panel import EditorPanel
+from doc_tool.ui.content.preview_adapter import WorkspacePreview
 
 
 class TabsHost(QWidget):
@@ -29,6 +30,7 @@ class TabsHost(QWidget):
         *,
         on_saved: Optional[Callable[[str], None]] = None,
         on_current_changed: Optional[Callable[[Optional[str]], None]] = None,
+        on_dirty_changed: Optional[Callable[[str, bool], None]] = None,
         assets_root=None,
         writable: bool = True,
         autosave=None,
@@ -40,9 +42,12 @@ class TabsHost(QWidget):
         self._writer = writer
         self._on_saved = on_saved
         self._on_current_changed = on_current_changed
+        self._on_dirty_changed = on_dirty_changed
         self._assets_root = assets_root
         self._writable = writable
         self._autosave = autosave
+        self._dark = False
+        self._workspace_preview = WorkspacePreview(self)
 
         self._tabs = QTabWidget(self)
         self._tabs.setTabsClosable(True)
@@ -73,6 +78,10 @@ class TabsHost(QWidget):
 
         # rel_path -> EditorPanel
         self._editors: Dict[str, EditorPanel] = {}
+        # diff_key -> DiffTabWidget（只读差异对比标签）
+        self._diff_tabs: Dict[str, QWidget] = {}
+        # 记录最近一次活跃的写作标签路径，关闭差异标签后自动回到原编辑位置
+        self._last_editor_rel_path: Optional[str] = None
         # rel_path -> 缓存文本（未打开编辑器的文件，如只读预览不适用，暂不缓存）
         self._tab_order: List[str] = []
 
@@ -117,7 +126,11 @@ class TabsHost(QWidget):
             writable=self._writable,
             on_dirty_changed=lambda dirty: self._on_editor_dirty(editor, dirty),
             autosave=self._autosave,
+            text_resolver=self._text_resolver,
+            workspace_preview=self._workspace_preview,
         )
+        editor.set_view_mode(EditorPanel.VIEW_WRITE)
+        editor.set_dark(self._dark)
         editor.load(rel_path, text, lazy_preview=lazy_preview)
         self._tabs.addTab(editor, rel_path.rsplit("/", 1)[-1])
         if activate:
@@ -211,8 +224,12 @@ class TabsHost(QWidget):
 
     def set_dark(self, dark: bool) -> None:
         """广播暗黑模式状态至全部已打开的编辑器。"""
+        self._dark = dark
         for editor in self._editors.values():
             editor.set_dark(dark)
+        for diff_tab in self._diff_tabs.values():
+            if hasattr(diff_tab, "set_dark"):
+                diff_tab.set_dark(dark)
 
     def save_current(self) -> bool:
         """保存当前标签页。"""
@@ -232,7 +249,15 @@ class TabsHost(QWidget):
                     failed.append(rel_path)
         return failed
 
-    def open_draft(self, rel_path: str, text: str) -> bool:
+    def open_draft(
+        self,
+        rel_path: str,
+        text: str,
+        *,
+        activate: bool = True,
+        lazy_preview: bool = False,
+        disk_baseline_hash: Optional[str] = None,
+    ) -> bool:
         """以草稿内容打开标签（脏状态、不写正式文件）。
 
         已打开时切到该标签并重载为草稿；返回是否新开。正式 Markdown 不被
@@ -240,10 +265,13 @@ class TabsHost(QWidget):
         """
         existing = self._editors.get(rel_path)
         if existing is not None:
-            existing.load_draft(rel_path, text)
-            index = self._tabs.indexOf(existing)
-            if index >= 0:
-                self._tabs.setCurrentIndex(index)
+            existing.load_draft(rel_path, text, lazy_preview=lazy_preview)
+            if disk_baseline_hash is not None:
+                existing._disk_baseline_hash = disk_baseline_hash
+            if activate:
+                index = self._tabs.indexOf(existing)
+                if index >= 0:
+                    self._tabs.setCurrentIndex(index)
             return False
         editor = EditorPanel(
             self._writer,
@@ -252,10 +280,17 @@ class TabsHost(QWidget):
             writable=self._writable,
             on_dirty_changed=lambda dirty: self._on_editor_dirty(editor, dirty),
             autosave=self._autosave,
+            text_resolver=self._text_resolver,
+            workspace_preview=self._workspace_preview,
         )
-        editor.load_draft(rel_path, text)
+        editor.set_view_mode(EditorPanel.VIEW_WRITE)
+        editor.set_dark(self._dark)
+        editor.load_draft(rel_path, text, lazy_preview=lazy_preview)
+        if disk_baseline_hash is not None:
+            editor._disk_baseline_hash = disk_baseline_hash
         self._tabs.addTab(editor, self._tab_label(editor))
-        self._tabs.setCurrentWidget(editor)
+        if activate:
+            self._tabs.setCurrentWidget(editor)
         self._editors[rel_path] = editor
         return True
 
@@ -373,14 +408,135 @@ class TabsHost(QWidget):
         index = self._tabs.indexOf(editor)
         if index >= 0:
             self._tabs.setTabText(index, self._tab_label(editor))
+        if self._on_dirty_changed is not None:
+            rel = editor.current_rel_path()
+            if rel:
+                self._on_dirty_changed(rel, dirty)
 
     @staticmethod
     def _tab_label(editor: EditorPanel) -> str:
         name = (editor.current_rel_path() or "").rsplit("/", 1)[-1]
         return "● " + name if editor.is_dirty() else name
 
+    # --- 只读差异对比标签页 ---
+
+    def open_diff_tab(
+        self,
+        diff_key: str,
+        title: str,
+        *,
+        old_text: str = "",
+        new_text: str = "",
+        display_path: str = "",
+        status: str = "",
+        old_label: str = "基线版本 (Baseline / HEAD)",
+        new_label: str = "当前版本 (Current)",
+        non_text_message: Optional[str] = None,
+        mode: Optional[str] = None,
+        edit_rel_path: Optional[str] = None,
+        on_open_editor: Optional[Callable[[], None]] = None,
+    ):
+        """在中央编辑区打开或刷新只读差异对比标签页。"""
+        from doc_tool.ui.content.diff_tab import DiffTabWidget
+
+        cur_editor = self.current_editor()
+        if cur_editor is not None and cur_editor.current_rel_path():
+            self._last_editor_rel_path = cur_editor.current_rel_path()
+
+        existing = self._diff_tabs.get(diff_key)
+        if existing is not None and isinstance(existing, DiffTabWidget):
+            existing.set_content(
+                old_text,
+                new_text,
+                display_path=display_path or diff_key,
+                status=status,
+                old_label=old_label,
+                new_label=new_label,
+                non_text_message=non_text_message,
+                edit_rel_path=edit_rel_path,
+                on_open_editor=on_open_editor,
+            )
+            if mode is not None:
+                existing.set_mode(mode)
+            idx = self._tabs.indexOf(existing)
+            if idx >= 0:
+                self._tabs.setCurrentIndex(idx)
+            existing.focus_diff_view()
+            return existing
+
+        tab = DiffTabWidget(
+            diff_key,
+            dark=self._dark,
+            on_open_editor=on_open_editor,
+            parent=self._tabs,
+        )
+        tab.set_content(
+            old_text,
+            new_text,
+            display_path=display_path or diff_key,
+            status=status,
+            old_label=old_label,
+            new_label=new_label,
+            non_text_message=non_text_message,
+            edit_rel_path=edit_rel_path,
+            on_open_editor=on_open_editor,
+        )
+        if mode is not None:
+            tab.set_mode(mode)
+        tab.close_requested.connect(lambda k=diff_key: self.close_diff_tab(k))
+        self._diff_tabs[diff_key] = tab
+        short_title = title.rsplit("/", 1)[-1] if title else diff_key.rsplit("/", 1)[-1]
+        idx = self._tabs.addTab(tab, f"差异 · {short_title}")
+        self._tabs.setTabToolTip(idx, display_path or diff_key)
+        self._tabs.setCurrentIndex(idx)
+        tab.focus_diff_view()
+        return tab
+
+    def close_diff_tab(self, diff_key: str) -> None:
+        widget = self._diff_tabs.get(diff_key)
+        if widget is None:
+            return
+        idx = self._tabs.indexOf(widget)
+        if idx >= 0:
+            self._close_tab(idx)
+
+    def current_diff_tab(self):
+        from doc_tool.ui.content.diff_tab import DiffTabWidget
+
+        w = self._tabs.currentWidget()
+        return w if isinstance(w, DiffTabWidget) else None
+
+    def open_diff_keys(self) -> List[str]:
+        return list(self._diff_tabs.keys())
+
+    def _restore_last_editor_tab(self) -> None:
+        rel = self._last_editor_rel_path
+        if rel and rel in self._editors:
+            editor = self._editors[rel]
+            idx = self._tabs.indexOf(editor)
+            if idx >= 0:
+                self._tabs.setCurrentIndex(idx)
+                editor.setFocus()
+                return
+        cur = self.current_editor()
+        if cur is not None:
+            cur.setFocus()
+
     def _close_tab(self, index: int) -> None:
+        from doc_tool.ui.content.diff_tab import DiffTabWidget
+
         widget = self._tabs.widget(index)
+        if isinstance(widget, DiffTabWidget):
+            was_current = index == self._tabs.currentIndex()
+            for key, tab in list(self._diff_tabs.items()):
+                if tab is widget:
+                    self._diff_tabs.pop(key, None)
+                    break
+            self._tabs.removeTab(index)
+            widget.deleteLater()
+            if was_current:
+                self._restore_last_editor_tab()
+            return
         if not isinstance(widget, EditorPanel):
             return
         was_dirty = widget.is_dirty()
@@ -429,8 +585,11 @@ class TabsHost(QWidget):
 
     def _on_tab_changed(self, _index: int) -> None:
         editor = self.current_editor()
-        if editor is not None and hasattr(editor, "ensure_preview_rendered"):
-            editor.ensure_preview_rendered()
+        if editor is not None:
+            if editor.current_rel_path():
+                self._last_editor_rel_path = editor.current_rel_path()
+            if hasattr(editor, "ensure_preview_rendered"):
+                editor.ensure_preview_rendered()
         self.check_external_change_current()
         if self._on_current_changed is not None:
             self._on_current_changed(self.current_rel_path())

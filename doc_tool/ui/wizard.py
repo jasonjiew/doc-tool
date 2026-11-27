@@ -59,6 +59,13 @@ from doc_tool.ui.task_bridge import (
 PREFLIGHT_TIMEOUT_SECONDS = 90
 
 
+def _refresh_style(widget: QWidget) -> None:
+    style = widget.style()
+    if style is not None:
+        style.unpolish(widget)
+        style.polish(widget)
+
+
 def format_preview_summary(preview) -> str:
     """把 ``ImportPreview`` 转成向导文本；保持为纯函数便于无界面测试。"""
     lines = ["标题计数："]
@@ -286,14 +293,17 @@ class _SourcePage(QWizardPage):
         self._diag_title = QLabel("正在诊断文档结构与格式特征…", self._diag_box)
         diag_layout.addWidget(self._diag_title)
 
-        # 三颗诊断胶囊
+        # 三颗诊断胶囊（使用 QSS pill 选择器，自适应浅深色主题）
         capsules_layout = QHBoxLayout()
         self._capsule_heading = QLabel("📊 章节结构: 分析中", self._diag_box)
-        self._capsule_heading.setStyleSheet("padding: 4px 8px; border-radius: 4px; background: rgba(0,0,0,0.04);")
+        self._capsule_heading.setProperty("pill", True)
+        self._capsule_heading.setProperty("pillTone", "muted")
         self._capsule_media = QLabel("🖼 多媒体: 统计中", self._diag_box)
-        self._capsule_media.setStyleSheet("padding: 4px 8px; border-radius: 4px; background: rgba(0,0,0,0.04);")
+        self._capsule_media.setProperty("pill", True)
+        self._capsule_media.setProperty("pillTone", "muted")
         self._capsule_fidelity = QLabel("🛡 保真度: 检测中", self._diag_box)
-        self._capsule_fidelity.setStyleSheet("padding: 4px 8px; border-radius: 4px; background: rgba(0,0,0,0.04);")
+        self._capsule_fidelity.setProperty("pill", True)
+        self._capsule_fidelity.setProperty("pillTone", "muted")
 
         capsules_layout.addWidget(self._capsule_heading)
         capsules_layout.addWidget(self._capsule_media)
@@ -336,11 +346,8 @@ class _SourcePage(QWizardPage):
         dir_layout.addWidget(self._custom_dir_check)
 
         self._default_path_label = QLabel("", self._dir_box)
-        self._default_path_label.setObjectName("statusMuted")
+        self._default_path_label.setObjectName("defaultPathLabel")
         self._default_path_label.setWordWrap(True)
-        self._default_path_label.setStyleSheet(
-            "padding: 6px 10px; border-radius: 4px; background: rgba(0,0,0,0.03); color: #333333;"
-        )
         dir_layout.addWidget(self._default_path_label)
 
         self._custom_dir_container = QWidget(self._dir_box)
@@ -509,7 +516,9 @@ class _SourcePage(QWizardPage):
         if response is None or not response[0]:
             err_msg = response[2] if response else "预检诊断未能完成"
             self._diag_title.setText("⚠ 文档诊断提示")
-            self._smart_banner.setStyleSheet("color: #a12622; font-weight: bold;")
+            self._smart_banner.setProperty("statusTone", "failure")
+            self._smart_banner.setProperty("strong", True)
+            _refresh_style(self._smart_banner)
             self._smart_banner.setText(f"诊断未通过：{err_msg}")
             self.completeChanged.emit()
             return
@@ -520,24 +529,30 @@ class _SourcePage(QWizardPage):
         total_headings = sum(preview.heading_level_counts.values())
         self._capsule_heading.setText(f"📊 章节结构: {h1_count} 个一级章，共 {total_headings} 个标题")
         self._capsule_media.setText(f"🖼 多媒体: {preview.image_count} 张图片 · {preview.table_count} 个表格")
+        if preview.table_count > 0:
+            self._capsule_media.setToolTip(
+                f"包含 {preview.table_count} 个表格：系统已启用智能规范化，将自动识别两列功能表与五列验收表并套用标准样式。"
+            )
 
         fidelity = getattr(preview, "fidelity", None)
         has_block = bool(fidelity and fidelity.has_block)
         if has_block:
             self._capsule_fidelity.setText("🛡 保真度: ⛔ 存在阻断特性")
-            self._capsule_fidelity.setStyleSheet("padding: 4px 8px; border-radius: 4px; background: rgba(161, 38, 34, 0.1); color: #a12622; font-weight: bold;")
+            self._capsule_fidelity.setProperty("pillTone", "failure")
         elif getattr(preview, "warnings", None):
             self._capsule_fidelity.setText(f"🛡 保真度: 🟡 存在 {len(preview.warnings)} 项格式提示")
-            self._capsule_fidelity.setStyleSheet("padding: 4px 8px; border-radius: 4px; background: rgba(138, 90, 0, 0.1); color: #8a5a00;")
+            self._capsule_fidelity.setProperty("pillTone", "warning")
         else:
             self._capsule_fidelity.setText("🛡 保真度: 🟢 结构完整适配")
-            self._capsule_fidelity.setStyleSheet("padding: 4px 8px; border-radius: 4px; background: rgba(23, 107, 58, 0.1); color: #176b3a;")
+            self._capsule_fidelity.setProperty("pillTone", "success")
+        _refresh_style(self._capsule_fidelity)
 
         self._diag_title.setText("✓ 文档结构诊断就绪")
 
         if preview.has_heading1 and not has_block:
-            self._smart_banner.setStyleSheet("color: #176b3a; font-weight: bold;")
-            # 普通有效源的主路径就是「开始导入」；细调章节/映射是可选副入口。
+            self._smart_banner.setProperty("statusTone", "success")
+            self._smart_banner.setProperty("strong", True)
+            _refresh_style(self._smart_banner)
             self._smart_banner.setText(
                 f"✓ 文档大纲就绪（已识别 {h1_count} 个一级章，共 {total_headings} 个标题）。"
                 "直接点「开始导入」即可建项进入工作台；需要时再选「调整章节与样式映射（可选）」。"
@@ -547,7 +562,9 @@ class _SourcePage(QWizardPage):
             self._tuning_check.setChecked(False)
             self._wants_tuning = False
         elif not preview.has_heading1:
-            self._smart_banner.setStyleSheet("color: #8a5a00;")
+            self._smart_banner.setProperty("statusTone", "warning")
+            self._smart_banner.setProperty("strong", False)
+            _refresh_style(self._smart_banner)
             self._smart_banner.setText(
                 "ℹ 未自动识别到标准 Heading 1 标题样式：将按单章接管先建项，"
                 "需要分章时可用「调整章节与样式映射（可选）」确认章节划分。"
@@ -556,7 +573,9 @@ class _SourcePage(QWizardPage):
             self._quick_import_btn.show()
             self._wants_tuning = False
         else:
-            self._smart_banner.setStyleSheet("color: #a12622;")
+            self._smart_banner.setProperty("statusTone", "failure")
+            self._smart_banner.setProperty("strong", False)
+            _refresh_style(self._smart_banner)
             self._smart_banner.setText(
                 "⛔ 文档中包含阻断特性：仍可直接建项，风险项会集中显示在导入结果页，"
                 "也可选「调整章节与样式映射（可选）」先处理。"
@@ -640,7 +659,7 @@ class _PreflightPage(QWizardPage):
         self._confirm_block = QCheckBox(
             "以上缺口将在导入结果中集中列出，正文保留占位并可从原件查看", self
         )
-        self._confirm_block.setStyleSheet("color: #6b7280; padding: 4px 0;")
+        self._confirm_block.setObjectName("statusMuted")
         self._confirm_block.setEnabled(False)
         self._confirm_block.show()
         layout.addWidget(self._confirm_block)
@@ -854,7 +873,9 @@ class _StyleMappingPage(QWizardPage):
         missing_h1 = bool(used_levels) and 1 not in used_levels
 
         if error:
-            self._tree_status.setStyleSheet("color: #a12622; font-weight: bold;")
+            self._tree_status.setProperty("statusTone", "failure")
+            self._tree_status.setProperty("strong", True)
+            _refresh_style(self._tree_status)
             self._tree_status.setText(f"⚠ {error}")
             if has_gap or missing_h1 or "跳跃" in error or "层级" in error or "第一个标题" in error:
                 self._degrade_btn.show()
@@ -862,7 +883,9 @@ class _StyleMappingPage(QWizardPage):
                 self._degrade_btn.hide()
         else:
             ch_count = sum(1 for h in headings if h.level == 1)
-            self._tree_status.setStyleSheet("color: #176b3a;")
+            self._tree_status.setProperty("statusTone", "success")
+            self._tree_status.setProperty("strong", False)
+            _refresh_style(self._tree_status)
             self._tree_status.setText(f"✓ 大纲完整无跳跃（共 {ch_count} 章 {len(headings)} 个标题）")
             self._degrade_btn.hide()
 
@@ -936,7 +959,9 @@ class _StyleMappingPage(QWizardPage):
             self.wizard()._source_page.source_path(), mapping
         )
         if error:
-            self._tree_status.setStyleSheet("color: #a12622; font-weight: bold;")
+            self._tree_status.setProperty("statusTone", "failure")
+            self._tree_status.setProperty("strong", True)
+            _refresh_style(self._tree_status)
             self._tree_status.setText(f"⚠ {error}")
             QMessageBox.warning(self, "样式映射无效", error)
             return False
@@ -991,11 +1016,8 @@ class _ProjectInfoPage(QWizardPage):
         core_layout.addWidget(self._custom_dir_check)
 
         self._default_path_label = QLabel("", core_box)
-        self._default_path_label.setObjectName("statusMuted")
+        self._default_path_label.setObjectName("defaultPathLabel")
         self._default_path_label.setWordWrap(True)
-        self._default_path_label.setStyleSheet(
-            "padding: 6px 10px; border-radius: 4px; background: rgba(0,0,0,0.03); color: #333333;"
-        )
         core_layout.addWidget(self._default_path_label)
 
         self._custom_dir_container = QWidget(core_box)
@@ -1026,7 +1048,8 @@ class _ProjectInfoPage(QWizardPage):
 
         conflict_row = QHBoxLayout()
         self._conflict_label = QLabel("", core_box)
-        self._conflict_label.setStyleSheet("color: #a12622; font-weight: bold;")
+        self._conflict_label.setProperty("statusTone", "failure")
+        self._conflict_label.setProperty("strong", True)
         self._conflict_label.hide()
         conflict_row.addWidget(self._conflict_label)
 
@@ -1067,6 +1090,15 @@ class _ProjectInfoPage(QWizardPage):
             "严格模式：要求反向编译构建后与源文档完全一致。普通写作与导入建议保持关闭以提高容错率。"
         )
         adv_layout.addWidget(self._exact_roundtrip)
+
+        self._normalize_tables_check = QCheckBox(
+            "智能对齐标准表格样式（自动为两列功能表与五列验收表套用标准规范，推荐）", self._advanced_group
+        )
+        self._normalize_tables_check.setChecked(True)
+        self._normalize_tables_check.setToolTip(
+            "自动识别源文档中符合标准格式的两列功能卡片表和五列验收表，套用标准表格样式、列宽及对齐注记。"
+        )
+        adv_layout.addWidget(self._normalize_tables_check)
         layout.addWidget(self._advanced_group)
 
         layout.addStretch(1)
@@ -1291,7 +1323,8 @@ class _ExecutingPage(QWizardPage):
         for key, title in self._steps_def:
             row = QHBoxLayout()
             lbl = QLabel(f"○  {title}", stepper_box)
-            lbl.setStyleSheet("color: #6b7280; font-size: 10pt;")
+            lbl.setObjectName("statusMuted")
+            lbl.setProperty("statusTone", "muted")
             self._step_labels[key] = lbl
             row.addWidget(lbl)
             row.addStretch(1)
@@ -1322,7 +1355,9 @@ class _ExecutingPage(QWizardPage):
     def _reset_stepper(self) -> None:
         for key, title in self._steps_def:
             self._step_labels[key].setText(f"○  {title}")
-            self._step_labels[key].setStyleSheet("color: #6b7280; font-size: 10pt;")
+            self._step_labels[key].setProperty("statusTone", "muted")
+            self._step_labels[key].setProperty("strong", False)
+            _refresh_style(self._step_labels[key])
 
     def on_stage_event(self, event) -> None:
         stage = getattr(event, "stage", "")
@@ -1353,13 +1388,19 @@ class _ExecutingPage(QWizardPage):
             for idx, (k, title) in enumerate(self._steps_def):
                 if idx < active_idx:
                     self._step_labels[k].setText(f"✓  {title}")
-                    self._step_labels[k].setStyleSheet("color: #176b3a; font-weight: bold;")
+                    self._step_labels[k].setProperty("statusTone", "success")
+                    self._step_labels[k].setProperty("strong", True)
+                    _refresh_style(self._step_labels[k])
                 elif idx == active_idx:
                     self._step_labels[k].setText(f"⟳  {title}")
-                    self._step_labels[k].setStyleSheet("color: #2563eb; font-weight: bold;")
+                    self._step_labels[k].setProperty("statusTone", "accent")
+                    self._step_labels[k].setProperty("strong", True)
+                    _refresh_style(self._step_labels[k])
                 else:
                     self._step_labels[k].setText(f"○  {title}")
-                    self._step_labels[k].setStyleSheet("color: #6b7280;")
+                    self._step_labels[k].setProperty("statusTone", "muted")
+                    self._step_labels[k].setProperty("strong", False)
+                    _refresh_style(self._step_labels[k])
 
         if detail:
             self._detail_label.setText(detail)
@@ -1378,7 +1419,9 @@ class _ExecutingPage(QWizardPage):
         if result and getattr(result, "success", False):
             for k, title in self._steps_def:
                 self._step_labels[k].setText(f"✓  {title}")
-                self._step_labels[k].setStyleSheet("color: #176b3a; font-weight: bold;")
+                self._step_labels[k].setProperty("statusTone", "success")
+                self._step_labels[k].setProperty("strong", True)
+                _refresh_style(self._step_labels[k])
         wizard.next()
 
     def cleanupPage(self) -> None:
@@ -1406,21 +1449,24 @@ class _ResultPage(QWizardPage):
         s_font.setPointSize(14)
         s_font.setBold(True)
         self._success_title.setFont(s_font)
-        self._success_title.setStyleSheet("color: #176b3a;")
+        self._success_title.setProperty("statusTone", "success")
         succ_layout.addWidget(self._success_title)
 
         self._path_display = QLabel("", self._success_card)
         self._path_display.setWordWrap(True)
         succ_layout.addWidget(self._path_display)
 
-        # 统计勋章
+        # 统计勋章（使用 QSS pill 选择器自适应主题）
         self._badges_layout = QHBoxLayout()
         self._badge_headings = QLabel("📑 章节就绪", self._success_card)
-        self._badge_headings.setStyleSheet("padding: 4px 10px; border-radius: 4px; background: rgba(37, 99, 235, 0.08); color: #2563eb; font-weight: bold;")
+        self._badge_headings.setProperty("pill", True)
+        self._badge_headings.setProperty("pillTone", "accent")
         self._badge_images = QLabel("🖼 图片已提取", self._success_card)
-        self._badge_images.setStyleSheet("padding: 4px 10px; border-radius: 4px; background: rgba(0,0,0,0.05);")
+        self._badge_images.setProperty("pill", True)
+        self._badge_images.setProperty("pillTone", "muted")
         self._badge_tables = QLabel("📊 表格已拆解", self._success_card)
-        self._badge_tables.setStyleSheet("padding: 4px 10px; border-radius: 4px; background: rgba(0,0,0,0.05);")
+        self._badge_tables.setProperty("pill", True)
+        self._badge_tables.setProperty("pillTone", "muted")
         self._badges_layout.addWidget(self._badge_headings)
         self._badges_layout.addWidget(self._badge_images)
         self._badges_layout.addWidget(self._badge_tables)
@@ -1440,6 +1486,12 @@ class _ResultPage(QWizardPage):
         self._reveal_btn.setMinimumHeight(34)
         self._reveal_btn.clicked.connect(self._on_reveal_clicked)
         actions_row.addWidget(self._reveal_btn)
+
+        self._copy_path_btn = QPushButton("📋 复制项目路径", self._success_card)
+        self._copy_path_btn.setProperty("btnRole", "secondary")
+        self._copy_path_btn.setMinimumHeight(34)
+        self._copy_path_btn.clicked.connect(self._on_copy_path_clicked)
+        actions_row.addWidget(self._copy_path_btn)
         actions_row.addStretch(1)
         succ_layout.addLayout(actions_row)
 
@@ -1457,11 +1509,12 @@ class _ResultPage(QWizardPage):
         f_font.setPointSize(12)
         f_font.setBold(True)
         self._failure_title.setFont(f_font)
-        self._failure_title.setStyleSheet("color: #a12622;")
+        self._failure_title.setProperty("statusTone", "failure")
         fail_layout.addWidget(self._failure_title)
 
         self._failure_reason = QLabel("", self._failure_card)
-        self._failure_reason.setStyleSheet("color: #a12622; font-weight: bold;")
+        self._failure_reason.setProperty("statusTone", "failure")
+        self._failure_reason.setProperty("strong", True)
         self._failure_reason.setWordWrap(True)
         self._failure_reason.hide()
         fail_layout.addWidget(self._failure_reason)
@@ -1472,6 +1525,14 @@ class _ResultPage(QWizardPage):
         )
         self._failure_hint.setWordWrap(True)
         fail_layout.addWidget(self._failure_hint)
+
+        fail_actions = QHBoxLayout()
+        self._copy_err_btn = QPushButton("📋 复制诊断日志", self._failure_card)
+        self._copy_err_btn.setProperty("btnRole", "secondary")
+        self._copy_err_btn.clicked.connect(self._on_copy_error_clicked)
+        fail_actions.addWidget(self._copy_err_btn)
+        fail_actions.addStretch(1)
+        fail_layout.addLayout(fail_actions)
         layout.addWidget(self._failure_card)
 
         # 保留原有标签和纯文本以便测试兼容
@@ -1525,7 +1586,11 @@ class _ResultPage(QWizardPage):
                 total_h = sum(preview.heading_level_counts.values())
                 self._badge_headings.setText(f"📑 {total_h} 个章节结构")
                 self._badge_images.setText(f"🖼 {preview.image_count} 张图片")
-                self._badge_tables.setText(f"📊 {preview.table_count} 个表格")
+                if preview.table_count > 0:
+                    self._badge_tables.setText(f"📊 {preview.table_count} 个表格 (已规范化)")
+                    self._badge_tables.setToolTip("已自动识别并套用标准功能卡片表/验收表样式")
+                else:
+                    self._badge_tables.setText(f"📊 {preview.table_count} 个表格")
 
             detail_lines = [
                 f"项目目录：{target_root}",
@@ -1573,6 +1638,27 @@ class _ResultPage(QWizardPage):
                 error_lines.append("")
                 error_lines.append(f"诊断日志：{result.diagnostic_log}")
             self._result_detail.setPlainText("\n".join(error_lines))
+
+    def _on_copy_path_clicked(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        clipboard = QApplication.clipboard()
+        wizard = self.wizard()
+        target_root = getattr(wizard, "_target_root", "") or ""
+        if clipboard is not None and target_root:
+            clipboard.setText(target_root)
+            orig = self._copy_path_btn.text()
+            self._copy_path_btn.setText("✓ 路径已复制")
+            QTimer.singleShot(2000, lambda: self._copy_path_btn.setText(orig))
+
+    def _on_copy_error_clicked(self) -> None:
+        from PySide6.QtWidgets import QApplication
+        clipboard = QApplication.clipboard()
+        text = self._result_detail.toPlainText().strip()
+        if clipboard is not None and text:
+            clipboard.setText(text)
+            orig = self._copy_err_btn.text()
+            self._copy_err_btn.setText("✓ 日志已复制")
+            QTimer.singleShot(2000, lambda: self._copy_err_btn.setText(orig))
 
     def _on_open_project_clicked(self) -> None:
         self.wizard().accept()

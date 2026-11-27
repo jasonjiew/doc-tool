@@ -16,9 +16,13 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QMenu,
     QPushButton,
     QSizePolicy,
+    QStyle,
+    QStyleOptionButton,
+    QStylePainter,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -29,6 +33,17 @@ from doc_tool.ui.workbench_state import WorkbenchState
 
 # 文档类型中文映射（与章节树/搜索面板共用同一来源，避免文案漂移）。
 from doc_tool.application.content.tree import DEFAULT_TYPE_LABELS as DOC_TYPE_LABELS
+
+
+class _ElidedButton(QPushButton):
+    def paintEvent(self, event) -> None:
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        bounds = self.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, option, self)
+        suffix = " ▾" if self.property("pickerIndicator") else ""
+        available = max(0, bounds.width() - self.fontMetrics().horizontalAdvance(suffix))
+        option.text = self.fontMetrics().elidedText(option.text, Qt.TextElideMode.ElideMiddle, available) + suffix
+        QStylePainter(self).drawControl(QStyle.ControlElement.CE_PushButton, option)
 
 
 class ProjectBar(QWidget):
@@ -44,6 +59,8 @@ class ProjectBar(QWidget):
         on_export_settings: Optional[Callable[[], None]] = None,
         on_show_results: Optional[Callable[[], None]] = None,
         on_switch_branch: Optional[Callable[[], None]] = None,
+        on_select_document: Optional[Callable[[], None]] = None,
+        on_show_changes: Optional[Callable[[], None]] = None,
         on_close_project: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
@@ -56,7 +73,7 @@ class ProjectBar(QWidget):
         self._on_show_results = on_show_results
         self._on_switch_branch = on_switch_branch
         self._on_close_project = on_close_project
-        self._summary_collapsed = False
+        self._changes_count = 0
         self._pending_edit_count = 0
         self._round_count = 0
         # UI2-A 1.2：次级动作共享 QAction，原地按钮与「更多」菜单同一行为/可用性。
@@ -73,11 +90,11 @@ class ProjectBar(QWidget):
         main.setSpacing(8)
 
         # 文档身份：长名称省略显示，完整值与项目路径可由提示/右键菜单取得。
-        self._name_label = QLabel("未打开项目", self)
+        self._name_label = _ElidedButton("未打开项目", self)
         self._name_label.setObjectName("barTitle")
-        self._name_label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
+        self._name_label.setProperty("pickerIndicator", True)
+        if on_select_document is not None:
+            self._name_label.clicked.connect(on_select_document)
         self._name_label.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._name_label.customContextMenuRequested.connect(self._on_name_context_menu)
         self._name_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -92,7 +109,8 @@ class ProjectBar(QWidget):
         self._version_label.setObjectName("statusMuted")
         main.addWidget(self._version_label)
 
-        self._branch_btn = QPushButton("", self)
+        self._branch_btn = _ElidedButton("", self)
+        self._branch_btn.setMaximumWidth(self.fontMetrics().horizontalAdvance("M") * 19)
         self._branch_btn.setObjectName("barBranchBtn")
         self._branch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._branch_btn.setToolTip("当前 Git 分支（点击切换分支）")
@@ -101,13 +119,13 @@ class ProjectBar(QWidget):
         main.addWidget(self._branch_btn)
 
         self._readiness_label = QLabel("请选择或新建项目", self)
-        self._readiness_label.setProperty("statusTone", "neutral")
-        self._readiness_label.setWordWrap(False)
-        self._readiness_label.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
-        )
-        self._readiness_label.setMinimumWidth(60)
-        main.addWidget(self._readiness_label, 1)
+        self._readiness_label.hide()
+        self._changes_btn = QPushButton("改动", self)
+        self._changes_btn.setObjectName("barChangesBtn")
+        self._changes_btn.setProperty("btnRole", "secondary")
+        if on_show_changes is not None:
+            self._changes_btn.clicked.connect(on_show_changes)
+        main.addWidget(self._changes_btn)
 
         # 高频入口：日常「导出 Word」优先可见可点（与菜单 Ctrl+E 同一 handler）；
         # 项目检查 / 快速构建 / 正式出稿作为次级动作保留完整流水线语义。
@@ -122,7 +140,6 @@ class ProjectBar(QWidget):
             "打开简洁设置并导出 Word 文档 (Ctrl+E)"
         )
         self._quick_export_btn.clicked.connect(self._handle_quick_export)
-        main.addWidget(self._quick_export_btn)
 
         self._export_settings_btn = QPushButton("导出设置…", self)
         self._export_settings_btn.setObjectName("barExportSettingsBtn")
@@ -143,6 +160,20 @@ class ProjectBar(QWidget):
         self._results_btn.setToolTip("查看本项目最近出稿轮次与逐文件结果")
         self._results_btn.clicked.connect(self._handle_show_results)
         main.addWidget(self._results_btn)
+
+        export_group = QHBoxLayout()
+        export_group.setSpacing(0)
+        export_group.addWidget(self._quick_export_btn)
+        self._export_menu_btn = QToolButton(self)
+        self._export_menu_btn.setObjectName("barQuickExportMenu")
+        self._export_menu_btn.setAccessibleName("导出选项")
+        self._export_menu_btn.setToolTip("详细设置、快速构建、正式出稿与检查")
+        self._export_menu_btn.setText("▾")
+        self._export_menu_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._export_menu = QMenu(self._export_menu_btn)
+        self._export_menu_btn.setMenu(self._export_menu)
+        export_group.addWidget(self._export_menu_btn)
+        main.addLayout(export_group)
 
         self._validate_btn = QPushButton("检查 (F5)", self)
         self._validate_btn.setProperty("btnRole", "secondary")
@@ -166,7 +197,7 @@ class ProjectBar(QWidget):
 
         # 摘要折叠开关
         self._toggle_btn = QToolButton(self)
-        self._toggle_btn.setText("收起摘要")
+        self._toggle_btn.setText("文档信息…")
         self._toggle_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self._toggle_btn.clicked.connect(self.toggle_summary)
         self._toggle_btn.setVisible(False)
@@ -183,10 +214,11 @@ class ProjectBar(QWidget):
         # 「更多 ▾」：窄窗口收纳放不下的次级动作；菜单项与原地按钮同一 QAction。
         self._more_btn = QToolButton(self)
         self._more_btn.setObjectName("barMoreBtn")
-        self._more_btn.setText("更多 ▾")
+        self._more_btn.setText("⋯")
         self._more_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self._more_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self._more_btn.setToolTip("窗口较窄：放不下的检查/构建/出稿/分支/关闭动作都在这里")
+        self._more_btn.setToolTip("更多项目操作")
+        self._more_btn.setAccessibleName("更多项目操作")
         self._overflow_menu = QMenu(self._more_btn)
         self._more_btn.setMenu(self._overflow_menu)
         self._more_btn.setVisible(False)
@@ -214,9 +246,7 @@ class ProjectBar(QWidget):
             label.setWordWrap(False)
             self._detail_labels.append(label)
             summary_layout.addWidget(label)
-        layout.addWidget(self._summary_frame)
-
-        self._apply_summary_visibility()
+        self._summary_frame.hide()
 
     # --- 动作溢出（UI2-A 1.2） ---
 
@@ -255,20 +285,22 @@ class ProjectBar(QWidget):
         )
 
         # 摘要详情折叠：次级动作，窄窗口时可进入「更多」。
-        self._toggle_action = QAction("收起摘要", self)
-        self._toggle_action.setToolTip("折叠/展开文档编号、指纹、路径等细节")
+        self._toggle_action = QAction("文档信息…", self)
+        self._toggle_action.setToolTip("查看文档编号、指纹、路径等细节")
         self._toggle_action.triggered.connect(self.toggle_summary)
 
         self._overflow = ActionOverflow(
             self, self._overflow_menu, self._more_btn, spacing=6
         )
-        self._overflow.register("validate", self._validate_btn, self._validate_action)
+        for action in (
+            self._export_settings_action, self._diag_action, self._merge_action, self._validate_action,
+        ):
+            self._export_menu.addAction(action)
+        self._overflow.register("validate", self._validate_btn, self._validate_action, overflow_only=True)
         self._overflow.register("diag_build", self._diag_btn, self._diag_action, overflow_only=True)
         self._overflow.register("merge", self._merge_btn, self._merge_action, overflow_only=True)
-        # 分支按钮只在有分支时出现：原地控件常驻登记，可见性由渲染与溢出共同决定。
-        self._overflow.register("branch", self._branch_btn, self._branch_action)
-        self._overflow.register("toggle_summary", self._toggle_btn, self._toggle_action)
-        self._overflow.register("close", self._close_btn, self._close_action)
+        self._overflow.register("toggle_summary", self._toggle_btn, self._toggle_action, overflow_only=True)
+        self._overflow.register("close", self._close_btn, self._close_action, overflow_only=True)
         self._overflow.register("export_settings", self._export_settings_btn, self._export_settings_action, overflow_only=True)
 
     def refresh_action_overflow(self, available_width: Optional[int] = None) -> bool:
@@ -294,7 +326,8 @@ class ProjectBar(QWidget):
         self._quick_export_btn.setMinimumWidth(
             max(0, self._quick_export_btn.sizeHint().width())
         )
-        for widget in (self._quick_export_btn, self._results_btn, self._more_btn):
+        for widget in (self._quick_export_btn, self._export_menu_btn, self._changes_btn,
+                       self._results_btn, self._more_btn):
             reserved += max(0, widget.sizeHint().width()) + 10
         self._overflow.set_primary_width(reserved)
         # 主要动作不得被压缩：布局后被挤压时继续溢出次级动作。
@@ -432,6 +465,8 @@ class ProjectBar(QWidget):
             "last_build": "最后构建版本：{0}".format(last_build or "尚未构建"),
             "project_path": "项目路径：{0}".format(project_root or "—"),
         }
+        self._changes_btn.setEnabled(has_project)
+        self._changes_btn.setText("改动" if not self._changes_count else f"改动 {self._changes_count}")
         for label, value in zip(self._detail_labels, [
             values["document_no"],
             values["document_type"],
@@ -447,7 +482,7 @@ class ProjectBar(QWidget):
     def _quick_export_tooltip(self) -> str:
         """快速导出按钮提示：显示实际来源与未保存数量，不隐瞒当前缓冲。"""
         pending = self._pending_edit_count
-        source = "当前编辑内容" if pending else "整份已保存内容"
+        source = "当前编辑内容"
         return "快速导出整份 Word（本机无 Word 也可生成可读稿） (Ctrl+E)：本次来源＝{0}{1}".format(
             source,
             "，含 {0} 章未保存修改".format(pending) if pending else "",
@@ -498,16 +533,14 @@ class ProjectBar(QWidget):
             button.setToolTip(default_tooltip)
 
     def toggle_summary(self) -> None:
-        """折叠/展开摘要细节区。"""
-        self._summary_collapsed = not self._summary_collapsed
-        self._apply_summary_visibility()
+        box = QMessageBox(self)
+        box.setWindowTitle("文档信息")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText("\n".join(label.text() for label in self._detail_labels) + "\n" + self._readiness_label.text())
+        box.exec()
 
-    def _apply_summary_visibility(self) -> None:
-        self._summary_frame.setVisible(not self._summary_collapsed)
-        text = "展开摘要" if self._summary_collapsed else "收起摘要"
-        self._toggle_btn.setText(text)
-        if getattr(self, "_toggle_action", None) is not None:
-            self._toggle_action.setText(text)
+    def document_anchor(self) -> QWidget:
+        return self._name_label
 
     def reset(self) -> None:
         """重设项目条展示为未打开项目状态。"""
@@ -521,6 +554,7 @@ class ProjectBar(QWidget):
         self._diag_btn.setEnabled(False)
         self._validate_btn.setEnabled(False)
         self._quick_export_btn.setEnabled(False)
+        self._changes_btn.setEnabled(False)
         self._export_settings_btn.setEnabled(False)
         self._results_btn.setEnabled(False)
         for action in (
@@ -549,6 +583,8 @@ class ProjectBar(QWidget):
         behind_count: int = 0,
     ) -> None:
         """设置当前 Git 分支显示与改动角标。"""
+        self._changes_count = max(0, uncommitted_count)
+        self._changes_btn.setText("改动" if not self._changes_count else f"改动 {self._changes_count}")
         if not branch_name:
             self._branch_btn.setVisible(False)
             return

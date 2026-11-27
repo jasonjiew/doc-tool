@@ -269,8 +269,6 @@ class OperationLoadingOverlay(QWidget):
         self.setFocus()
         self._spinner.start()
 
-        # 立即派发一次事件循环，确保第一帧半透明遮罩与卡片瞬间渲染！
-        QApplication.processEvents()
 
     def update_text(self, title: Optional[str] = None, description: Optional[str] = None) -> None:
         if title is not None:

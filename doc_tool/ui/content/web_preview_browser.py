@@ -61,6 +61,10 @@ class _WebPreviewBridge(QObject):
     def reportReady(self) -> None:
         self._browser._on_bridge_ready()
 
+    @Slot(int)
+    def reportContentDisplayed(self, version: int) -> None:
+        self._browser._on_content_displayed(version)
+
     @Slot(int, int)
     def reportRendered(self, version: int, count: int) -> None:
         self._browser._on_bridge_rendered(version, count)
@@ -174,6 +178,7 @@ class WebPreviewBrowser(QWebEngineView):
     mermaidLocateRequested = Signal(str)
     loadStatusChanged = Signal(bool, str)       # ok, message
     renderProcessCrashed = Signal(str)          # crash error message
+    contentDisplayed = Signal()
     previewRendered = Signal(int, int)          # version, count
 
     def __init__(self, parent: Optional[QWidget] = None, editor_panel=None) -> None:
@@ -181,6 +186,7 @@ class WebPreviewBrowser(QWebEngineView):
         self._editor_panel = editor_panel
         self._dark = False
         self._page_ready = False
+        self._render_version = 0
         self._load_failed = False
         self._load_error_message = ""
         self._pending_update: Optional[Tuple[str, str, Optional[PreviewSnapshot]]] = None
@@ -272,8 +278,14 @@ class WebPreviewBrowser(QWebEngineView):
             self._pending_update = None
             self.set_markdown(text, base_url, snapshot)
 
+    def _on_content_displayed(self, version: int) -> None:
+        if version == self._render_version:
+            self.contentDisplayed.emit()
+
     def _on_bridge_rendered(self, version: int, count: int) -> None:
-        self.previewRendered.emit(version, count)
+        if version == self._render_version:
+            buffer_version = self._current_snapshot.buffer_version if self._current_snapshot else 0
+            self.previewRendered.emit(buffer_version, count)
 
     def _on_block_clicked(self, block_id: str) -> None:
         if self._block_registry:
@@ -324,9 +336,8 @@ class WebPreviewBrowser(QWebEngineView):
                     logger.info("Discarded stale preview render result: ver %s < current %s",
                                 snapshot.buffer_version, self._current_snapshot.buffer_version)
                     return
-            self._current_snapshot = snapshot
-            if snapshot.block_registry:
-                self._block_registry = snapshot.block_registry
+        self._current_snapshot = snapshot
+        self._block_registry = snapshot.block_registry if snapshot else None
 
         if self._compat_doc is None:
             self._compat_doc = _CompatTextDocument(self)
@@ -343,7 +354,8 @@ class WebPreviewBrowser(QWebEngineView):
             self._pending_update = (text, base_url_str, snapshot)
             return
 
-        version = snapshot.buffer_version if snapshot else 0
+        self._render_version += 1
+        version = self._render_version
         js_text = json.dumps(text)
         js_dark = "true" if self._dark else "false"
         js_base = json.dumps(base_url_str)
@@ -351,8 +363,10 @@ class WebPreviewBrowser(QWebEngineView):
 
         js_call = f"""
         (() => {{
+            window.pendingPreviewVersion = {js_ver};
             let retries = 0;
             function _apply() {{
+                if (window.pendingPreviewVersion !== {js_ver}) return;
                 if (typeof window.updateMarkdown === 'function') {{
                     window.updateMarkdown({js_text}, {js_dark}, {js_base}, {js_ver});
                 }} else if (retries < 30) {{
