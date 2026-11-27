@@ -138,6 +138,88 @@ class PushResult:
     error: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class GitSyncState:
+    """当前 Git 工作树的分支同步与工作区状态快照（供拉取/推送前检查与侧栏状态提示）。"""
+
+    branch: str
+    detached: bool = False
+    upstream: Optional[str] = None
+    remote: str = "origin"
+    ahead: int = 0
+    behind: int = 0
+    worktree_changed_files: Tuple[str, ...] = ()
+    drafts_count: int = 0
+    status: str = "up-to-date"  # detached | no-upstream | dirty-worktree | diverged | fast-forwardable | ahead-only | up-to-date
+
+    @property
+    def is_diverged(self) -> bool:
+        return bool(self.upstream and self.ahead > 0 and self.behind > 0)
+
+    @property
+    def has_local_changes(self) -> bool:
+        return bool(self.drafts_count > 0 or self.worktree_changed_files)
+
+    @property
+    def can_fast_forward_pull(self) -> bool:
+        return bool(
+            not self.detached
+            and self.upstream
+            and not self.has_local_changes
+            and not self.is_diverged
+        )
+
+    @property
+    def push_target_label(self) -> str:
+        if self.detached:
+            return "游离 HEAD（不可直接推送）"
+        if self.upstream:
+            return self.upstream
+        return f"{self.remote}/{self.branch}（首次建立上游跟踪）"
+
+    @property
+    def sync_badge_text(self) -> str:
+        if self.detached:
+            return "游离 HEAD"
+        if not self.upstream:
+            return f"{self.branch} · 未关联上游"
+        parts = []
+        if self.ahead:
+            parts.append(f"↑{self.ahead}")
+        if self.behind:
+            parts.append(f"↓{self.behind}")
+        counts = " ".join(parts) if parts else "已同步"
+        return f"{self.upstream} · {counts}"
+
+    @property
+    def pull_guidance(self) -> str:
+        if self.detached:
+            return "当前处于游离头指针 (Detached HEAD)，请先切到具体分支后再拉取。"
+        if not self.upstream:
+            return (
+                f"当前分支「{self.branch}」尚未关联远端跟踪分支（无上游）。\n"
+                f"可先推送以建立上游跟踪（{self.remote}/{self.branch}），或在分支选择器中切到远端跟踪分支。"
+            )
+        reasons = []
+        if self.drafts_count > 0:
+            reasons.append(f"存在 {self.drafts_count} 处未保存草稿（请先保存或处理草稿）")
+        if self.worktree_changed_files:
+            sample = "、".join(self.worktree_changed_files[:3])
+            more = f" 等 {len(self.worktree_changed_files)} 个文件" if len(self.worktree_changed_files) > 3 else ""
+            reasons.append(f"工作树存在未提交改动：{sample}{more}（请先提交或暂存）")
+        if self.is_diverged:
+            reasons.append(
+                f"本地分支「{self.branch}」与上游「{self.upstream}」已分歧"
+                f"（领先 {self.ahead} 个提交、落后 {self.behind} 个提交），无法直接快进拉取。"
+                "请先确认合并/变基策略后再同步。"
+            )
+        if reasons:
+            return "当前无法直接快进拉取：\n- " + "\n- ".join(reasons)
+        if self.behind > 0:
+            return f"可从「{self.upstream}」快进更新 {self.behind} 个提交。"
+        return f"当前分支已与「{self.upstream}」保持最新。"
+
+
 # 仓库级原始变更条目（未按项目过滤，缓存用）。
 # git: (path, change_type, old_path, staged, unstaged, untracked)
 # svn: (path, change_type, untracked)
@@ -151,6 +233,54 @@ _PROJECT_INTERNAL_DIRS = (".state", "output", "logs")
 UNTRACKED_PROJECT_NOTICE = (
     "项目未纳入 Git（被 .gitignore 忽略或从未 add），已回退本地快照检测"
 )
+
+
+def _is_internal_state_path(path_text: str) -> bool:
+    """路径是否属于应用内部状态目录（.state / .git），任何范围下都禁止进入待提交或被提交。"""
+    norm = str(path_text or "").replace("\\", "/").strip("/")
+    if not norm:
+        return False
+    parts = [part for part in norm.split("/") if part]
+    return any(part in (".state", ".git") for part in parts)
+
+
+_PROJECT_MANIFESTS = ("project.yml", "project.yaml")
+
+
+def _nearest_project_root(repo_root: Path, rel_path: str, cache: Dict[str, str]) -> str:
+    """返回仓库内路径所属最近项目根（含 project.yml/project.yaml）的相对路径。
+
+    找不到项目清单时回退到仓库根（``""``）。结果按目录缓存在 ``cache`` 中，
+    避免对同一目录的每个文件重复探测；``OSError`` 视为该目录无清单。
+    """
+    norm = str(rel_path or "").replace("\\", "/").strip("/")
+    if not norm:
+        return ""
+    repo_key = os.path.normcase(str(repo_root))
+    parts = norm.split("/")[:-1]
+    visited: List[str] = []
+    found = ""
+    for depth in range(len(parts), -1, -1):
+        current = "/".join(parts[:depth])
+        key = f"{repo_key}|{current.casefold()}"
+        if key in cache:
+            found = cache[key]
+            break
+        visited.append(key)
+        hit = False
+        for manifest in _PROJECT_MANIFESTS:
+            try:
+                if (repo_root / current / manifest).is_file():
+                    hit = True
+                    break
+            except OSError:
+                break
+        if hit:
+            found = current
+            break
+    for key in visited:
+        cache[key] = found
+    return found
 
 
 def _project_path_spec(repo_root: Path, project_root: Path) -> str:
@@ -710,6 +840,8 @@ class ChangeDetectionService:
         # 每次刷新都多起一个 git 进程。
         self._tracked_cache: Optional[Tuple[float, bool]] = None
         self._branches_cache: Optional[Tuple[float, List[GitBranch], Optional[str]]] = None
+        # 工作树范围探测「最近项目根」的目录级缓存（目录 → 仓库相对项目根）。
+        self._project_root_cache: Dict[str, str] = {}
 
     @property
     def project_root(self) -> Path:
@@ -791,6 +923,67 @@ class ChangeDetectionService:
         )
         self._tracked_cache = (time.monotonic(), tracked)
         return tracked
+
+    def detect_worktree(self) -> ChangeReport:
+        """返回整个 Git 工作树的可提交改动。
+
+        排除 .state / .git，以及各项目根下的内部目录（output/logs 等，
+        与项目级检测的 ``_PROJECT_INTERNAL_DIRS`` 口径一致）。
+        非 Git 项目回退到当前项目级 detect()。
+        """
+        repo_root = find_git_repo_root(self._project_root)
+        if repo_root is None:
+            return self.detect()
+        cached = self._cached(_GIT_CACHE, repo_root, self._cache_ttl)
+        if cached is not None:
+            entries, error = cached
+        else:
+            entries, error = self._git.repo_changes(repo_root)
+            _GIT_CACHE[str(repo_root)] = (time.monotonic(), tuple(entries), error)
+        if not (entries or not error):
+            return self.detect()
+        files: List[ChangedFile] = []
+        seen: set = set()
+        for entry in entries:
+            path, change_type, old_path, staged, unstaged, untracked = entry
+            if path in seen or _is_internal_state_path(path):
+                continue
+            project_rel = _nearest_project_root(repo_root, path, self._project_root_cache)
+            rel_in_project = path[len(project_rel) + 1 :] if project_rel else path
+            if rel_in_project.split("/", 1)[0] in _PROJECT_INTERNAL_DIRS:
+                # 项目内部状态/产物目录（output/logs/.state）不是文档变更。
+                continue
+            seen.add(path)
+            abs_path = (repo_root / path).resolve()
+            files.append(
+                ChangedFile(
+                    path=path,
+                    change_type=change_type,
+                    source="git",
+                    project_root=str(repo_root),
+                    abs_path=str(abs_path),
+                    old_path=old_path,
+                    staged=staged,
+                    unstaged=unstaged,
+                    untracked=untracked,
+                )
+            )
+        return ChangeReport(
+            source="git",
+            repository_root=str(repo_root),
+            project_root=str(repo_root),
+            files=tuple(files),
+            error=error,
+        )
+
+    def inspect_sync_state(self, *, drafts_count: int = 0) -> Optional[GitSyncState]:
+        """检查当前 Git 工作树的同步状态（上游跟踪、领先/落后提交数、工作树非空/分歧）。"""
+        repo_root = find_git_repo_root(self._project_root)
+        if repo_root is None:
+            return None
+        return inspect_git_sync_state(
+            repo_root, drafts_count=drafts_count, runner=self._git_runner
+        )
 
     def _detect_svn(self) -> ChangeReport:
         wc_root = find_svn_wc_root(self._project_root)
@@ -878,6 +1071,8 @@ class ChangeDetectionService:
         create: bool = False,
         base_branch: Optional[str] = None,
         force: bool = False,
+        track: bool = False,
+        exact_local: bool = False,
     ) -> Tuple[bool, Optional[str]]:
         """切换或新建并切换 Git 分支。"""
         report = self.detect()
@@ -892,6 +1087,8 @@ class ChangeDetectionService:
             create=create,
             base_branch=base_branch,
             force=force,
+            track=track,
+            exact_local=exact_local,
             runner=self._git_runner,
         )
         if ok:
@@ -970,9 +1167,7 @@ class ChangeDetectionService:
             self.invalidate_cache()
         return ok, err
 
-    def push(
-        self, *, remote: str = "origin", branch: Optional[str] = None
-    ) -> PushResult:
+    def push(self, *, remote: Optional[str] = None, branch: Optional[str] = None) -> PushResult:
         """推送当前分支至远端。"""
         report = self.detect()
         res = push_changes(report, remote=remote, branch=branch, runner=self._git_runner)
@@ -1683,6 +1878,7 @@ def _git_pull_changes(
     *,
     timeout: float,
     runner: Optional[Callable[..., subprocess.CompletedProcess]],
+    ff_only: bool = False,
 ) -> PullResult:
     """git：执行 git pull，对比拉取前后 HEAD 统计带入文件；冲突时列未合并路径。"""
     repo_root = Path((report.repository_root or "").strip())
@@ -1711,11 +1907,11 @@ def _git_pull_changes(
     if proc is not None and proc.returncode == 0:
         pre = _decode(proc.stdout).strip() or None
 
-    proc = run_capture(["pull"])
+    proc = run_capture(["pull", "--ff-only"] if ff_only else ["pull"])
     if proc is None:
         return PullResult(ok=False, summary="", error="git pull 执行失败")
     output = (_decode(proc.stdout) + _decode(proc.stderr)).strip()
-    if proc.returncode != 0:
+    if proc.returncode != 0 and not ff_only:
         # 当本地存在未提交修改导致 pull 被拒绝时，尝试带 --autostash 重新拉取
         is_untracked = (
             "untracked working tree files would be overwritten" in output
@@ -1741,7 +1937,7 @@ def _git_pull_changes(
                     proc = proc_stash
                     output = stash_output
 
-    if proc.returncode != 0:
+    if proc.returncode != 0 and not ff_only:
         # 没有配置上游分支（新分支/克隆后改名）时，显式指定远端与分支再试一次，
         # 而不是把 git 的 "no tracking information" 直接甩给用户。
         if _mentions_no_upstream(output.lower(), output):
@@ -1920,6 +2116,7 @@ def pull_changes(
     *,
     timeout: float = 120.0,
     runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    ff_only: bool = False,
 ) -> PullResult:
     """VCS 模式下拉取远端最新变更（改动面板「拉取更新」）。
 
@@ -1944,7 +2141,7 @@ def pull_changes(
     if not root.is_dir():
         return PullResult(ok=False, summary="", error="{0}：仓库根不可用".format(verb))
     if report.source == "git":
-        return _git_pull_changes(report, timeout=timeout, runner=runner)
+        return _git_pull_changes(report, timeout=timeout, runner=runner, ff_only=ff_only)
     return _svn_pull_changes(report, timeout=timeout, runner=runner)
 
 
@@ -2108,6 +2305,8 @@ def switch_git_branch(
     create: bool = False,
     base_branch: Optional[str] = None,
     force: bool = False,
+    track: bool = False,
+    exact_local: bool = False,
     timeout: float = 30.0,
     runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
 ) -> Tuple[bool, Optional[str]]:
@@ -2121,17 +2320,21 @@ def switch_git_branch(
     # 分支名安全性校验
     if any(ch in branch_name for ch in " ~^:?*[\\]"):
         return False, "分支名包含非法字符"
-    if ".." in branch_name or branch_name.startswith("/") or branch_name.endswith("/") or branch_name.endswith(".lock"):
+    if ".." in branch_name or branch_name.startswith(("/", "-")) or branch_name.endswith("/") or branch_name.endswith(".lock"):
         return False, "分支名格式不合法"
 
     if create:
         cmd = [git, "checkout", "-b", branch_name]
+        if track:
+            if not base_branch or not base_branch.startswith("refs/remotes/"):
+                return False, "远端跟踪目标必须使用完整引用"
+            cmd.append("--track")
         if base_branch:
             cmd.append(base_branch)
     else:
         target = branch_name
         # 兼容远端分支短名切换（如 origin/feature -> feature），触发 Git 自动建立跟踪分支
-        if "/" in target and not target.startswith("."):
+        if not exact_local and "/" in target and not target.startswith("."):
             parts = target.split("/")
             if len(parts) >= 2:
                 proc_r = _run([git, "remote"], cwd=repo_root, timeout=5.0, runner=runner)
@@ -2139,9 +2342,13 @@ def switch_git_branch(
                 if parts[0] in remotes:
                     target = "/".join(parts[1:])
         cmd = [git, "checkout"]
+        if exact_local:
+            cmd.append("--no-guess")
         if force:
             cmd.append("-f")
         cmd.append(target)
+        if exact_local:
+            cmd.append("--")
 
     try:
         proc = _run(cmd, cwd=repo_root, timeout=timeout, runner=runner)
@@ -2284,10 +2491,123 @@ def rename_git_branch(
         return False, str(exc)[:200]
 
 
+def inspect_git_sync_state(
+    repo_root: Path,
+    *,
+    drafts_count: int = 0,
+    timeout: float = 10.0,
+    runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+) -> GitSyncState:
+    """检查 Git 工作树的当前分支、上游跟踪、领先/落后提交数以及未提交改动。"""
+    repo_root = Path(repo_root).resolve()
+    git = shutil.which("git") or "git"
+
+    branch = ""
+    detached = False
+    try:
+        proc_br = _run([git, "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_root, timeout=timeout, runner=runner)
+        if proc_br.returncode == 0:
+            branch = _decode(proc_br.stdout).strip()
+    except (OSError, subprocess.SubprocessError):
+        branch = ""
+    if not branch or branch == "HEAD":
+        detached = True
+        branch = "HEAD (detached)"
+
+    upstream: Optional[str] = None
+    if not detached:
+        try:
+            proc_u = _run(
+                [git, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+                cwd=repo_root,
+                timeout=timeout,
+                runner=runner,
+            )
+            if proc_u.returncode == 0:
+                val = _decode(proc_u.stdout).strip()
+                if val:
+                    upstream = val
+        except (OSError, subprocess.SubprocessError):
+            upstream = None
+
+    remote = "origin"
+    if upstream and "/" in upstream:
+        remote = upstream.split("/", 1)[0]
+    else:
+        try:
+            proc_r = _run([git, "remote"], cwd=repo_root, timeout=timeout, runner=runner)
+            if proc_r.returncode == 0:
+                remotes = [ln.strip() for ln in _decode(proc_r.stdout).splitlines() if ln.strip()]
+                if remotes and "origin" not in remotes:
+                    remote = remotes[0]
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    ahead = 0
+    behind = 0
+    if upstream and not detached:
+        try:
+            proc_cnt = _run(
+                [git, "rev-list", "--left-right", "--count", f"HEAD...{upstream}"],
+                cwd=repo_root,
+                timeout=timeout,
+                runner=runner,
+            )
+            if proc_cnt.returncode == 0:
+                parts = _decode(proc_cnt.stdout).strip().split()
+                if len(parts) == 2:
+                    ahead = int(parts[0])
+                    behind = int(parts[1])
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+
+    changed_files: List[str] = []
+    try:
+        proc_st = _run(
+            [git, "status", "--porcelain", "-z", "--untracked-files=all"],
+            cwd=repo_root,
+            timeout=timeout,
+            runner=runner,
+        )
+        if proc_st.returncode == 0:
+            for rel_path in sorted(parse_git_status_z(proc_st.stdout).keys()):
+                if not _is_internal_state_path(rel_path):
+                    changed_files.append(rel_path)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    if detached:
+        status = "detached"
+    elif not upstream:
+        status = "no-upstream"
+    elif drafts_count > 0 or changed_files:
+        status = "dirty-worktree"
+    elif ahead > 0 and behind > 0:
+        status = "diverged"
+    elif behind > 0:
+        status = "fast-forwardable"
+    elif ahead > 0:
+        status = "ahead-only"
+    else:
+        status = "up-to-date"
+
+    return GitSyncState(
+        branch=branch,
+        detached=detached,
+        upstream=upstream,
+        remote=remote,
+        ahead=ahead,
+        behind=behind,
+        worktree_changed_files=tuple(changed_files),
+        drafts_count=max(0, int(drafts_count)),
+        status=status,
+    )
+
+
 def push_changes(
     report: ChangeReport,
     *,
-    remote: str = "origin",
+    remote: Optional[str] = None,
     branch: Optional[str] = None,
     timeout: float = 120.0,
     runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
@@ -2316,16 +2636,25 @@ def push_changes(
     if not current_branch or current_branch == "HEAD" or current_branch.startswith("HEAD ("):
         return PushResult(ok=False, error="当前处于游离头指针状态 (Detached HEAD)，无法直接推送，请先创建或切换到具体分支")
 
-    # 检查是否已设置 upstream
+    # 检查是否已设置 upstream，未显式传 remote 时优先使用上游远端
     has_upstream = False
+    upstream_name = ""
     proc_u = _run([git, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], cwd=repo_root, timeout=10.0, runner=runner)
     if proc_u.returncode == 0 and _decode(proc_u.stdout).strip():
         has_upstream = True
+        upstream_name = _decode(proc_u.stdout).strip()
+
+    target_remote = (remote or "").strip()
+    if not target_remote:
+        if upstream_name and "/" in upstream_name:
+            target_remote = upstream_name.split("/", 1)[0]
+        else:
+            target_remote = "origin"
 
     if not has_upstream:
-        cmd = [git, "push", "-u", remote, current_branch]
+        cmd = [git, "push", "-u", target_remote, current_branch]
     else:
-        cmd = [git, "push", remote, current_branch]
+        cmd = [git, "push", target_remote, current_branch]
 
     try:
         proc = _run(cmd, cwd=repo_root, timeout=timeout, runner=runner)
@@ -2336,7 +2665,7 @@ def push_changes(
         err = _decode(proc.stderr).strip() or _decode(proc.stdout).strip()
         return PushResult(ok=False, error="git push 失败：{0}".format(err))
 
-    return PushResult(ok=True, summary="已成功推送至远端 ({0})".format(remote))
+    return PushResult(ok=True, summary="已成功推送至远端 ({0}/{1})".format(target_remote, current_branch))
 
 
 def commit_files(
@@ -2450,8 +2779,9 @@ def commit_files(
             if rel not in paths:
                 paths.append(rel)
 
+    paths = [p_item for p_item in paths if not _is_internal_state_path(p_item)]
     if not paths:
-        return ["没有匹配的可提交文件"]
+        return ["没有可提交的文档文件（应用状态目录已自动排除）"]
 
     paths.sort()
     if report.source == "svn":
@@ -2493,7 +2823,7 @@ def commit_files(
     if error:
         failures.append("git add 失败：{0}".format(error))
         return failures
-    error = _run_vcs_command([git, "commit", "-m", message, "--"] + paths, repo_root, timeout, runner=runner)
+    error = _run_vcs_command([git, "commit", "--only", "-m", message, "--"] + paths, repo_root, timeout, runner=runner)
     if error:
         failures.append("git commit 失败：{0}".format(error))
     return failures

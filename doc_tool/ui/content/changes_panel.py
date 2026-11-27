@@ -21,15 +21,17 @@ git restore / svn revert 恢复，而不是本地 .bak 清单。
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QAction, QCursor, QKeySequence
+from PySide6.QtGui import QAction, QCursor, QFont, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QDialog,
+    QFrame,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -42,15 +44,39 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSplitter,
     QStackedWidget,
+    QStyle,
+    QStyleOptionViewItem,
+    QToolButton,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from doc_tool.application.content.changes import ChangeItem
-from doc_tool.application.content.vcs_changes import PullResult, PushResult
+from doc_tool.application.content.vcs_changes import GitSyncState, PullResult, PushResult
+
+
+@dataclass(frozen=True)
+class SidebarChangeEntry:
+    """侧栏改动清单的单条可展示项（未保存草稿 / 当前文档待提交 / 同工作树其他改动）。"""
+
+    key: str
+    group: str  # "draft" | "current_doc" | "other_worktree"
+    display_path: str
+    rel_path: str
+    repo_rel_path: str
+    status: str  # "draft" | "added" | "modified" | "deleted" | "renamed"
+    abs_path: str = ""
+    old_path: Optional[str] = None
+    staged: bool = False
+    unstaged: bool = False
+    untracked: bool = False
+    checkable: bool = True
+    item: Optional[ChangeItem] = None
 from doc_tool.ui.operation_loading_overlay import run_async_operation
 
-_ITEM_LABELS = {"added": "新增", "modified": "已修改", "deleted": "已删除"}
+_ITEM_LABELS = {"draft": "草稿", "added": "新增", "modified": "已修改", "deleted": "已删除", "renamed": "重命名"}
 
 # 检测来源 → 展示文本。
 _SOURCE_LABELS = {
@@ -90,6 +116,13 @@ class ChangesPanel(QWidget):
         initial_detection_mode: str = "vcs",
         on_set_baseline: Optional[Callable[[], None]] = None,
         on_refresh: Optional[Callable[[], None]] = None,
+        sidebar_mode: bool = False,
+        on_open_diff: Optional[Callable[[SidebarChangeEntry], None]] = None,
+        on_save_draft: Optional[Callable[[str], None]] = None,
+        on_save_all_drafts: Optional[Callable[[], None]] = None,
+        on_inspect_sync: Optional[Callable[[], Optional[GitSyncState]]] = None,
+        on_fetch_remote: Optional[Callable[[], Tuple[bool, Optional[str]]]] = None,
+        on_open_trash: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -113,7 +146,23 @@ class ChangesPanel(QWidget):
         self._on_detection_mode_changed = on_detection_mode_changed
         self._on_set_baseline = on_set_baseline
         self._on_refresh = on_refresh
+        self._sidebar_mode = bool(sidebar_mode)
+        self._on_open_diff = on_open_diff
+        self._on_save_draft = on_save_draft
+        self._on_save_all_drafts = on_save_all_drafts
+        self._on_inspect_sync = on_inspect_sync
+        self._on_fetch_remote = on_fetch_remote
+        self._on_open_trash = on_open_trash
         self._items: List[ChangeItem] = []
+        self._draft_entries: List[SidebarChangeEntry] = []
+        self._current_entries: List[SidebarChangeEntry] = []
+        self._other_worktree_entries: List[SidebarChangeEntry] = []
+        self._entries_by_key: Dict[str, SidebarChangeEntry] = {}
+        self._unchecked_current_keys: Set[str] = set()
+        self._checked_other_keys: Set[str] = set()
+        self._scope = "current"  # "current" | "worktree"
+        self._sync_state: Optional[GitSyncState] = None
+        self._populating_tree = False
         self._source = "local"
         self._source_note = ""
         self._dark = False
@@ -313,6 +362,107 @@ class ChangesPanel(QWidget):
         diff_layout.addWidget(self._diff_stack, 1)
         splitter.addWidget(diff_host)
         splitter.setSizes([280, 420])
+        self._legacy_diff_host = diff_host
+        self._legacy_splitter = splitter
+
+        # 侧栏精简头部 + 同步提示条 + 三分组改动树（sidebar_mode=True 时为主视图）
+        self._sidebar_header = QWidget(self)
+        sh_layout = QVBoxLayout(self._sidebar_header)
+        sh_layout.setContentsMargins(0, 0, 0, 2)
+        sh_layout.setSpacing(4)
+
+        scope_row = QHBoxLayout()
+        scope_row.setContentsMargins(0, 0, 0, 0)
+        scope_row.setSpacing(6)
+        self._scope_combo = QComboBox(self._sidebar_header)
+        self._scope_combo.setObjectName("changesScopeCombo")
+        self._scope_combo.addItem("当前文档", "current")
+        self._scope_combo.addItem("整个工作树", "worktree")
+        self._scope_combo.currentIndexChanged.connect(self._on_scope_combo_changed)
+        scope_row.addWidget(self._scope_combo)
+
+        self._sync_status_label = QLabel("未检测", self._sidebar_header)
+        self._sync_status_label.setObjectName("statusMuted")
+        self._sync_status_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        scope_row.addWidget(self._sync_status_label, 1)
+        sh_layout.addLayout(scope_row)
+
+        sync_row = QHBoxLayout()
+        sync_row.setContentsMargins(0, 0, 0, 0)
+        sync_row.setSpacing(4)
+        self._sidebar_commit_btn = QPushButton("提交勾选", self._sidebar_header)
+        self._sidebar_commit_btn.setProperty("btnRole", "primary")
+        self._sidebar_commit_btn.clicked.connect(self._on_commit_clicked)
+        sync_row.addWidget(self._sidebar_commit_btn, 1)
+
+        self._sidebar_pull_btn = QPushButton("拉取 ↓", self._sidebar_header)
+        self._sidebar_pull_btn.setProperty("btnRole", "secondary")
+        self._sidebar_pull_btn.clicked.connect(self._on_pull_clicked)
+        sync_row.addWidget(self._sidebar_pull_btn)
+
+        self._sidebar_push_btn = QPushButton("推送 ↑", self._sidebar_header)
+        self._sidebar_push_btn.setProperty("btnRole", "secondary")
+        self._sidebar_push_btn.clicked.connect(self._on_push_clicked)
+        sync_row.addWidget(self._sidebar_push_btn)
+
+        self._more_btn = QToolButton(self._sidebar_header)
+        self._more_btn.setObjectName("changesMoreBtn")
+        self._more_btn.setText("⋯")
+        self._more_btn.setToolTip("更多改动与同步工具")
+        self._more_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._more_menu = QMenu(self._more_btn)
+        self._more_menu.aboutToShow.connect(self._populate_more_menu)
+        self._more_btn.setMenu(self._more_menu)
+        sync_row.addWidget(self._more_btn)
+        sh_layout.addLayout(sync_row)
+
+        self._sync_banner = QFrame(self)
+        self._sync_banner.setObjectName("changesSyncBanner")
+        self._sync_banner.setFrameShape(QFrame.Shape.StyledPanel)
+        banner_layout = QVBoxLayout(self._sync_banner)
+        banner_layout.setContentsMargins(8, 6, 8, 6)
+        banner_layout.setSpacing(4)
+        self._sync_banner_label = QLabel("", self._sync_banner)
+        self._sync_banner_label.setWordWrap(True)
+        banner_layout.addWidget(self._sync_banner_label)
+        banner_btns = QHBoxLayout()
+        banner_btns.setContentsMargins(0, 0, 0, 0)
+        banner_btns.setSpacing(6)
+        self._banner_save_btn = QPushButton("保存全部草稿", self._sync_banner)
+        self._banner_save_btn.setProperty("btnRole", "secondary")
+        self._banner_save_btn.clicked.connect(self._on_banner_save_drafts)
+        banner_btns.addWidget(self._banner_save_btn)
+        self._banner_stash_btn = QPushButton("暂存并重试拉取", self._sync_banner)
+        self._banner_stash_btn.setProperty("btnRole", "secondary")
+        self._banner_stash_btn.clicked.connect(self._on_banner_stash_and_pull)
+        banner_btns.addWidget(self._banner_stash_btn)
+        self._banner_fetch_btn = QPushButton("刷新远端", self._sync_banner)
+        self._banner_fetch_btn.setProperty("btnRole", "subtle")
+        self._banner_fetch_btn.clicked.connect(self._on_fetch_remote_clicked)
+        banner_btns.addWidget(self._banner_fetch_btn)
+        banner_btns.addStretch(1)
+        self._banner_dismiss_btn = QPushButton("收起", self._sync_banner)
+        self._banner_dismiss_btn.setProperty("btnRole", "subtle")
+        self._banner_dismiss_btn.clicked.connect(self._sync_banner.hide)
+        banner_btns.addWidget(self._banner_dismiss_btn)
+        banner_layout.addLayout(banner_btns)
+        self._sync_banner.hide()
+
+        self._tree = QTreeWidget(self)
+        self._tree.setObjectName("changesSidebarTree")
+        self._tree.setHeaderHidden(True)
+        self._tree.setRootIsDecorated(True)
+        self._tree.setIndentation(14)
+        self._tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._tree.customContextMenuRequested.connect(self._show_tree_context_menu)
+        self._tree.itemClicked.connect(self._on_tree_item_clicked)
+        self._tree.itemDoubleClicked.connect(self._on_tree_item_double_clicked)
+        self._tree.itemChanged.connect(self._on_tree_item_changed)
+        self._tree.currentItemChanged.connect(self._on_tree_current_changed)
+
+        outer.insertWidget(0, self._sidebar_header)
+        outer.insertWidget(1, self._sync_banner)
+        outer.addWidget(self._tree, 1)
         outer.addWidget(splitter, 1)
 
         # 上下文操作行
@@ -372,6 +522,7 @@ class ChangesPanel(QWidget):
         self._source_note = note or ""
         self._render_source_label()
         self._update_vcs_buttons()
+        self._update_sidebar_sync_buttons()
 
     def _render_source_label(self) -> None:
         label = _SOURCE_LABELS.get(self._source, self._source)
@@ -417,6 +568,31 @@ class ChangesPanel(QWidget):
                     counts["added"], counts["modified"], counts["deleted"]
                 )
             )
+        if self._sidebar_mode:
+            for legacy_w in (
+                self._counts_label,
+                self._mode_combo,
+                self._source_label,
+                self._refresh_btn,
+                self._commit_btn,
+                self._push_btn,
+                self._pull_btn,
+                self._stash_btn,
+                self._pop_stash_btn,
+                self._rollback_all_btn,
+                self._set_baseline_btn,
+                self._export_review_btn,
+                self._revision_btn,
+                self._legacy_splitter,
+            ):
+                legacy_w.hide()
+            self._sidebar_header.show()
+            self._tree.show()
+        else:
+            self._sidebar_header.hide()
+            self._sync_banner.hide()
+            self._tree.hide()
+
         self._render_source_label()
         self._update_action_state()
         self._render_diff(self._selected_item())
@@ -433,7 +609,21 @@ class ChangesPanel(QWidget):
 
     # --- 选中 → diff ---
 
+    def _selected_entry(self) -> Optional[SidebarChangeEntry]:
+        if not self._sidebar_mode:
+            return None
+        cur = self._tree.currentItem()
+        if cur is None:
+            return None
+        key = cur.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(key, str):
+            return None
+        return self._entries_by_key.get(key)
+
     def _selected_item(self) -> Optional[ChangeItem]:
+        if self._sidebar_mode:
+            entry = self._selected_entry()
+            return entry.item if entry is not None else None
         current = self._list.currentItem()
         if current is None:
             return None
@@ -693,6 +883,9 @@ class ChangesPanel(QWidget):
         self._set_baseline_btn.setEnabled(can_set_baseline)
         self._revision_btn.setEnabled(self._has_revision_candidates())
         self._update_vcs_buttons()
+        # 侧栏可见的「提交勾选/推送/拉取」不会经过 set_source：任何数据/勾选
+        # 状态变化后立即重算，避免加载完成时仍停留在上一轮（甚至空集）状态。
+        self._update_sidebar_sync_buttons()
         if item is None:
             self._restore_btn.setText("恢复到基线")
             self._status_label.setText("")
@@ -960,75 +1153,826 @@ class ChangesPanel(QWidget):
             on_success=_on_rollback_done,
         )
 
+    # --- 侧栏分组清单、范围切换与同步预检 ---
+
+    def scope(self) -> str:
+        return self._scope
+
+    def set_scope(self, scope: str) -> None:
+        normalized = "worktree" if scope == "worktree" else "current"
+        if normalized == "worktree" and self._source != "git":
+            normalized = "current"
+        if self._scope == normalized:
+            return
+        self._scope = normalized
+        idx = self._scope_combo.findData(normalized)
+        if idx >= 0 and self._scope_combo.currentIndex() != idx:
+            self._scope_combo.blockSignals(True)
+            self._scope_combo.setCurrentIndex(idx)
+            self._scope_combo.blockSignals(False)
+        self._refill_sidebar_tree()
+        self._update_action_state()
+
+    def _on_scope_combo_changed(self, index: int) -> None:
+        data = self._scope_combo.itemData(index)
+        self.set_scope("worktree" if data == "worktree" else "current")
+
+    def sync_state(self) -> Optional[GitSyncState]:
+        return self._sync_state
+
+    def sync_banner_text(self) -> str:
+        return self._sync_banner_label.text() if self._sync_banner.isVisible() else ""
+
+    def set_sidebar_data(
+        self,
+        *,
+        drafts: Sequence[SidebarChangeEntry],
+        current_items: Sequence[SidebarChangeEntry],
+        other_worktree_items: Sequence[SidebarChangeEntry] = (),
+        sync_state: Optional[GitSyncState] = None,
+    ) -> None:
+        """推送侧栏三分组数据与同步状态快照。"""
+        self._draft_entries = list(drafts)
+        self._current_entries = list(current_items)
+        self._other_worktree_entries = list(other_worktree_items)
+        self._sync_state = sync_state
+
+        live_current_keys = {e.key for e in self._current_entries}
+        self._unchecked_current_keys &= live_current_keys
+        live_other_keys = {e.key for e in self._other_worktree_entries}
+        self._checked_other_keys &= live_other_keys
+
+        self._render_sync_status()
+        self._refill_sidebar_tree()
+        self._update_action_state()
+
+    def set_draft_entries(self, drafts: Sequence[SidebarChangeEntry]) -> None:
+        """仅刷新「未保存草稿」分组，编辑输入时零子进程开销。"""
+        self._draft_entries = list(drafts)
+        self._refill_sidebar_tree()
+        self._update_action_state()
+
+    def _render_sync_status(self) -> None:
+        if not self._sidebar_mode:
+            return
+        is_git = self._source == "git" and self.detection_mode() == "vcs"
+        wt_idx = self._scope_combo.findData("worktree")
+        if wt_idx >= 0:
+            model = self._scope_combo.model()
+            if hasattr(model, "item"):
+                wt_item = model.item(wt_idx)
+                if wt_item is not None:
+                    wt_item.setEnabled(is_git)
+        if not is_git and self._scope == "worktree":
+            self._scope = "current"
+            self._scope_combo.blockSignals(True)
+            self._scope_combo.setCurrentIndex(0)
+            self._scope_combo.blockSignals(False)
+
+        if self._sync_state is not None and is_git:
+            self._sync_status_label.setText(self._sync_state.sync_badge_text)
+            self._sync_status_label.setToolTip(self._sync_state.pull_guidance)
+        else:
+            src_label = _SOURCE_LABELS.get(self._source, self._source)
+            self._sync_status_label.setText(src_label)
+            self._sync_status_label.setToolTip(self._source_note or src_label)
+
+    def _is_entry_checked(self, entry: SidebarChangeEntry) -> bool:
+        if not entry.checkable:
+            return False
+        if entry.group == "current_doc":
+            return entry.key not in self._unchecked_current_keys
+        if entry.group == "other_worktree":
+            return entry.key in self._checked_other_keys
+        return False
+
+    def set_entry_checked(self, key: str, checked: bool) -> bool:
+        entry = self._entries_by_key.get(key)
+        if entry is None or not entry.checkable:
+            return False
+        if entry.group == "current_doc":
+            if checked:
+                self._unchecked_current_keys.discard(key)
+            else:
+                self._unchecked_current_keys.add(key)
+        elif entry.group == "other_worktree":
+            if checked:
+                self._checked_other_keys.add(key)
+            else:
+                self._checked_other_keys.discard(key)
+        self._refill_sidebar_tree()
+        self._update_action_state()
+        return True
+
+    def checked_entries(self) -> List[SidebarChangeEntry]:
+        result: List[SidebarChangeEntry] = []
+        for entry in self._current_entries:
+            if self._is_entry_checked(entry):
+                result.append(entry)
+        if self._scope == "worktree":
+            for entry in self._other_worktree_entries:
+                if self._is_entry_checked(entry):
+                    result.append(entry)
+        return result
+
+    def checked_commit_paths(self) -> List[str]:
+        paths: List[str] = []
+        for entry in self.checked_entries():
+            target = (
+                entry.repo_rel_path
+                if (self._scope == "worktree" or entry.group == "other_worktree")
+                else entry.rel_path
+            )
+            if target and target not in paths:
+                paths.append(target)
+        return paths
+
+    def select_and_open_diff(self, key: str) -> bool:
+        """选中指定条目并在中央打开差异对比标签页。"""
+        entry = self._entries_by_key.get(key)
+        if entry is None:
+            return False
+        for i in range(self._tree.topLevelItemCount()):
+            group_item = self._tree.topLevelItem(i)
+            for j in range(group_item.childCount()):
+                child = group_item.child(j)
+                if child.data(0, Qt.ItemDataRole.UserRole) == key:
+                    self._tree.setCurrentItem(child)
+                    break
+        if self._on_open_diff is not None:
+            self._on_open_diff(entry)
+        return True
+
+    def _refill_sidebar_tree(self) -> None:
+        if not self._sidebar_mode:
+            return
+        prev_key = None
+        cur_item = self._tree.currentItem()
+        if cur_item is not None:
+            val = cur_item.data(0, Qt.ItemDataRole.UserRole)
+            if isinstance(val, str):
+                prev_key = val
+
+        # 重建整棵树会丢失滚动与分组展开状态；先按分组标题快照，重建后恢复。
+        scroll_bar = self._tree.verticalScrollBar()
+        prev_scroll = scroll_bar.value()
+        prev_expanded: Dict[str, bool] = {}
+        for i in range(self._tree.topLevelItemCount()):
+            group_item = self._tree.topLevelItem(i)
+            has_entry = any(
+                isinstance(
+                    group_item.child(j).data(0, Qt.ItemDataRole.UserRole), str
+                )
+                for j in range(group_item.childCount())
+            )
+            if not has_entry:
+                # 空分组的占位提示不代表用户的展开/折叠意图，沿用默认展开规则。
+                continue
+            base_title = group_item.text(0).split(" (", 1)[0]
+            prev_expanded[base_title] = group_item.isExpanded()
+
+        self._populating_tree = True
+        try:
+            self._tree.clear()
+            self._entries_by_key.clear()
+
+            bold_font = QFont(self._tree.font())
+            bold_font.setBold(True)
+
+            def _add_group(
+                title: str,
+                entries: Sequence[SidebarChangeEntry],
+                *,
+                expanded: bool = True,
+                empty_hint: str = "",
+            ) -> QTreeWidgetItem:
+                g = QTreeWidgetItem([f"{title} ({len(entries)})"])
+                g.setFont(0, bold_font)
+                g.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                self._tree.addTopLevelItem(g)
+                if not entries and empty_hint:
+                    hint_item = QTreeWidgetItem([empty_hint])
+                    hint_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                    g.addChild(hint_item)
+                for entry in entries:
+                    self._entries_by_key[entry.key] = entry
+                    tag = _ITEM_LABELS.get(entry.status, entry.status)
+                    suffix = ""
+                    if entry.staged and not entry.unstaged:
+                        suffix = " · 已暂存"
+                    elif entry.staged and entry.unstaged:
+                        suffix = " · 暂存+改动"
+                    label = f"[{tag}] {entry.display_path}{suffix}"
+                    child = QTreeWidgetItem([label])
+                    child.setData(0, Qt.ItemDataRole.UserRole, entry.key)
+                    child.setToolTip(
+                        0,
+                        f"{entry.repo_rel_path or entry.display_path}（单击查看差异对比）",
+                    )
+                    flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                    if entry.checkable:
+                        flags |= Qt.ItemFlag.ItemIsUserCheckable
+                        child.setFlags(flags)
+                        child.setCheckState(
+                            0,
+                            Qt.CheckState.Checked
+                            if self._is_entry_checked(entry)
+                            else Qt.CheckState.Unchecked,
+                        )
+                    else:
+                        child.setFlags(flags)
+                    g.addChild(child)
+                    if prev_key and entry.key == prev_key:
+                        self._tree.setCurrentItem(child)
+                if entries and title in prev_expanded:
+                    g.setExpanded(prev_expanded[title])
+                else:
+                    g.setExpanded(expanded)
+                return g
+
+            _add_group(
+                "未保存草稿",
+                self._draft_entries,
+                expanded=bool(self._draft_entries),
+                empty_hint="（无未保存草稿）",
+            )
+            _add_group(
+                "当前文档待提交",
+                self._current_entries,
+                expanded=True,
+                empty_hint="（当前文档无待提交改动）",
+            )
+            if self._source == "git" and self.detection_mode() == "vcs":
+                if self._scope == "worktree":
+                    _add_group(
+                        "同工作树其他改动",
+                        self._other_worktree_entries,
+                        expanded=True,
+                        empty_hint="（工作树内无其他文档改动）",
+                    )
+                elif self._other_worktree_entries:
+                    g_hint = QTreeWidgetItem(
+                        [f"同工作树其他改动 ({len(self._other_worktree_entries)} · 切至「整个工作树」勾选)"]
+                    )
+                    g_hint.setFont(0, bold_font)
+                    g_hint.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                    self._tree.addTopLevelItem(g_hint)
+                    for entry in self._other_worktree_entries:
+                        self._entries_by_key[entry.key] = entry
+                        tag = _ITEM_LABELS.get(entry.status, entry.status)
+                        child = QTreeWidgetItem([f"[{tag}] {entry.display_path}"])
+                        child.setData(0, Qt.ItemDataRole.UserRole, entry.key)
+                        child.setToolTip(
+                            0,
+                            f"{entry.repo_rel_path}（单击查看差异；切换到「整个工作树」可勾选提交）",
+                        )
+                        child.setFlags(
+                            Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                        )
+                        g_hint.addChild(child)
+                    g_hint.setExpanded(
+                        prev_expanded.get("同工作树其他改动", False)
+                    )
+        finally:
+            self._populating_tree = False
+
+        scroll_bar.setValue(prev_scroll)
+        if prev_scroll:
+            # 重建后首次布局前滚动范围可能仍是旧值，下个事件循环再校正一次。
+            QTimer.singleShot(
+                0, lambda v=prev_scroll, bar=scroll_bar: bar.setValue(v)
+            )
+
+    def _on_tree_item_changed(self, tree_item: QTreeWidgetItem, column: int) -> None:
+        if self._populating_tree or column != 0:
+            return
+        key = tree_item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(key, str):
+            return
+        entry = self._entries_by_key.get(key)
+        if entry is None or not entry.checkable:
+            return
+        checked = tree_item.checkState(0) == Qt.CheckState.Checked
+        if entry.group == "current_doc":
+            if checked:
+                self._unchecked_current_keys.discard(key)
+            else:
+                self._unchecked_current_keys.add(key)
+        elif entry.group == "other_worktree":
+            if checked:
+                self._checked_other_keys.add(key)
+            else:
+                self._checked_other_keys.discard(key)
+        self._update_sidebar_sync_buttons()
+
+    def _is_check_indicator_click(
+        self, tree_item: QTreeWidgetItem, column: int
+    ) -> bool:
+        """本次鼠标点击是否落在该行的勾选指示器上。"""
+        if column != 0 or not (
+            tree_item.flags() & Qt.ItemFlag.ItemIsUserCheckable
+        ):
+            return False
+        pos = self._tree.viewport().mapFromGlobal(QCursor.pos())
+        item_rect = self._tree.visualItemRect(tree_item)
+        if not item_rect.isValid() or not item_rect.contains(pos):
+            return False
+        option = QStyleOptionViewItem()
+        option.initFrom(self._tree)
+        option.rect = item_rect
+        option.features |= QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+        option.widget = self._tree
+        check_rect = self._tree.style().subElementRect(
+            QStyle.SubElement.SE_ItemViewItemCheckIndicator,
+            option,
+            self._tree,
+        )
+        # 指示器边缘留 1px 容差，避免高 DPI 下点到边框被当成行点击。
+        return check_rect.adjusted(-1, -1, 1, 1).contains(pos)
+
+    def _on_tree_item_clicked(self, tree_item: QTreeWidgetItem, column: int) -> None:
+        if column != 0:
+            return
+        if self._is_check_indicator_click(tree_item, column):
+            # 点击勾选指示器同样会触发 itemClicked；勾选状态由 itemChanged
+            # 同步按钮，此时不要打开/聚焦中央差异页。
+            return
+        key = tree_item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(key, str):
+            return
+        entry = self._entries_by_key.get(key)
+        if entry is None:
+            return
+        if self._on_open_diff is not None:
+            self._on_open_diff(entry)
+        self._update_action_state()
+
+    def _on_tree_item_double_clicked(self, tree_item: QTreeWidgetItem, column: int) -> None:
+        if column != 0:
+            return
+        key = tree_item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(key, str):
+            return
+        entry = self._entries_by_key.get(key)
+        if entry is None:
+            return
+        if (
+            entry.group in ("draft", "current_doc")
+            and entry.status != "deleted"
+            and self._on_open_file is not None
+            and entry.rel_path.endswith((".md", ".markdown"))
+        ):
+            self._on_open_file(entry.rel_path)
+
+    def _on_tree_current_changed(self, _current, _previous) -> None:
+        self._update_action_state()
+
+    def _show_tree_context_menu(self, pos) -> None:
+        tree_item = self._tree.itemAt(pos)
+        entry = None
+        if tree_item is not None:
+            key = tree_item.data(0, Qt.ItemDataRole.UserRole)
+            if isinstance(key, str):
+                entry = self._entries_by_key.get(key)
+
+        menu = QMenu(self)
+        if entry is not None:
+            diff_act = QAction("在中央打开差异对比", menu)
+            diff_act.triggered.connect(lambda: self._on_open_diff and self._on_open_diff(entry))
+            menu.addAction(diff_act)
+
+            if entry.group == "draft" and self._on_save_draft is not None:
+                save_act = QAction("保存当前草稿", menu)
+                save_act.triggered.connect(lambda: self._on_save_draft(entry.rel_path))
+                menu.addAction(save_act)
+
+            if (
+                entry.group in ("draft", "current_doc")
+                and entry.status != "deleted"
+                and self._on_open_file is not None
+            ):
+                open_act = QAction("在编辑器中打开", menu)
+                open_act.triggered.connect(lambda: self._on_open_file(entry.rel_path))
+                menu.addAction(open_act)
+
+            if (
+                entry.item is not None
+                and self._writable
+                and (entry.item.restorable or (entry.item.is_rename and self._rollback_single is not None))
+            ):
+                menu.addSeparator()
+                rev_act = QAction("撤销此文件改动 (还原到基线)", menu)
+                rev_act.triggered.connect(lambda: self._confirm_and_restore(entry.item))
+                menu.addAction(rev_act)
+
+            copy_act = QAction("复制路径", menu)
+            copy_act.triggered.connect(
+                lambda: QApplication.clipboard().setText(entry.repo_rel_path or entry.display_path)
+            )
+            menu.addAction(copy_act)
+            menu.addSeparator()
+
+        refresh_act = QAction("刷新改动列表", menu)
+        refresh_act.triggered.connect(self._on_refresh_clicked)
+        menu.addAction(refresh_act)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        menu.exec(QCursor.pos())
+
+    def _populate_more_menu(self) -> None:
+        self._more_menu.clear()
+        refresh_act = self._more_menu.addAction("刷新改动 (Ctrl+R)")
+        refresh_act.triggered.connect(self._on_refresh_clicked)
+
+        if self._source == "git" and self._on_fetch_remote is not None:
+            fetch_act = self._more_menu.addAction("刷新远端状态 (git fetch)")
+            fetch_act.triggered.connect(self._on_fetch_remote_clicked)
+
+        self._more_menu.addSeparator()
+        vcs_mode_act = self._more_menu.addAction("检测模式：Git / 版本控制")
+        vcs_mode_act.setCheckable(True)
+        vcs_mode_act.setChecked(self.detection_mode() == "vcs")
+        vcs_mode_act.triggered.connect(lambda: self._switch_detection_mode("vcs"))
+
+        local_mode_act = self._more_menu.addAction("检测模式：本地快照记录")
+        local_mode_act.setCheckable(True)
+        local_mode_act.setChecked(self.detection_mode() == "local")
+        local_mode_act.triggered.connect(lambda: self._switch_detection_mode("local"))
+
+        if self.detection_mode() == "local" and self._on_set_baseline is not None:
+            base_act = self._more_menu.addAction("设为新基线")
+            base_act.setEnabled(self._writable and bool(self._items))
+            base_act.triggered.connect(self._on_set_baseline_clicked)
+
+        if self._source == "git" and self.detection_mode() == "vcs":
+            self._more_menu.addSeparator()
+            if self._on_stash is not None:
+                stash_act = self._more_menu.addAction("暂存工作区改动 (Stash)")
+                stash_act.setEnabled(
+                    self._writable and (bool(self._current_entries) or bool(self._other_worktree_entries))
+                )
+                stash_act.triggered.connect(self._on_stash_clicked)
+            if self._on_pop_stash is not None:
+                pop_act = self._more_menu.addAction("恢复暂存改动 (Stash Pop)")
+                pop_act.setEnabled(self._writable)
+                pop_act.triggered.connect(self._on_pop_stash_clicked)
+
+        self._more_menu.addSeparator()
+        rb_act = self._more_menu.addAction("回滚全部会话改动…")
+        rb_act.setEnabled(self._writable and bool(self._items))
+        rb_act.triggered.connect(self._on_rollback_all)
+
+        if self._on_export_review is not None:
+            rev_exp = self._more_menu.addAction("导出评审稿…")
+            rev_exp.triggered.connect(self._on_export_review)
+
+        rev_rec = self._more_menu.addAction("生成修订记录…")
+        rev_rec.setEnabled(self._has_revision_candidates())
+        rev_rec.triggered.connect(self._on_generate_revision_record)
+
+        if self._on_open_trash is not None:
+            self._more_menu.addSeparator()
+            trash_act = self._more_menu.addAction("浏览回收站…")
+            trash_act.triggered.connect(self._on_open_trash)
+
+    def _switch_detection_mode(self, mode: str) -> None:
+        idx = self._mode_combo.findData(mode)
+        if idx >= 0 and self._mode_combo.currentIndex() != idx:
+            self._mode_combo.setCurrentIndex(idx)
+
+    def _update_sidebar_sync_buttons(self) -> None:
+        if not self._sidebar_mode:
+            return
+        is_vcs = self._source in ("git", "svn") and self.detection_mode() == "vcs"
+        is_git = self._source == "git" and self.detection_mode() == "vcs"
+        checked = self.checked_entries()
+        count = len(checked)
+        self._sidebar_commit_btn.setText(f"提交勾选 ({count})" if count else "提交勾选")
+        self._sidebar_commit_btn.setEnabled(
+            bool(
+                self._writable
+                and is_vcs
+                and count > 0
+                and (self._on_commit_files is not None or self._on_commit is not None)
+            )
+        )
+        self._sidebar_pull_btn.setEnabled(bool(self._writable and is_vcs and self._on_pull is not None))
+        self._sidebar_push_btn.setEnabled(bool(self._writable and is_git and self._on_push is not None))
+        if self._sync_state is not None and is_git:
+            pull_tip = f"拉取更新（{self._sync_state.sync_badge_text}）"
+            push_tip = f"推送到 {self._sync_state.push_target_label}"
+            self._sidebar_push_btn.setText(f"推送 ↑{self._sync_state.ahead}" if self._sync_state.ahead else "推送 ↑")
+            self._sidebar_pull_btn.setText(f"拉取 ↓{self._sync_state.behind}" if self._sync_state.behind else "拉取 ↓")
+            self._sidebar_pull_btn.setToolTip(pull_tip)
+            self._sidebar_push_btn.setToolTip(push_tip)
+        else:
+            self._sidebar_pull_btn.setText("拉取 ↓")
+            self._sidebar_push_btn.setText("推送 ↑")
+
+    def _show_sync_banner(
+        self,
+        message: str,
+        *,
+        can_save_drafts: bool = False,
+        can_stash_retry: bool = False,
+        can_fetch: bool = True,
+    ) -> None:
+        self._sync_banner_label.setText(message)
+        self._banner_save_btn.setVisible(bool(can_save_drafts and self._on_save_all_drafts is not None))
+        self._banner_stash_btn.setVisible(bool(can_stash_retry and self._on_stash is not None))
+        self._banner_fetch_btn.setVisible(bool(can_fetch and self._on_fetch_remote is not None))
+        self._sync_banner.show()
+
+    def _on_banner_save_drafts(self) -> None:
+        if self._on_save_all_drafts is not None:
+            self._on_save_all_drafts()
+        self._sync_banner.hide()
+        self._on_refresh_clicked()
+
+    def _has_untracked_worktree_changes(self) -> bool:
+        """侧栏条目中是否存在未跟踪的新增文件（stash 需 -u 才能清空工作树）。"""
+        entries = (
+            *self._draft_entries,
+            *self._current_entries,
+            *self._other_worktree_entries,
+        )
+        return any(entry.untracked for entry in entries)
+
+    def _on_banner_stash_and_pull(self) -> None:
+        if self._on_stash is None:
+            return
+        include_untracked = self._has_untracked_worktree_changes()
+        message = "拉取更新前暂存改动" + (
+            "（含未跟踪文件）" if include_untracked else ""
+        )
+
+        def _do_stash() -> Tuple[bool, Optional[str]]:
+            try:
+                return self._on_stash(message, include_untracked=include_untracked)
+            except TypeError:
+                # 兼容旧实现：不支持 include_untracked 时退回仅暂存已跟踪改动。
+                return self._on_stash(message)
+
+        def _on_stash_done(result: Tuple[bool, Optional[str]]) -> None:
+            st_ok, st_err = result
+            if not st_ok:
+                QMessageBox.warning(
+                    self, "暂存失败", f"暂存本地改动失败：\n\n{st_err}"
+                )
+                return
+            self._sync_banner.hide()
+            self._on_refresh_clicked()
+            QTimer.singleShot(50, self._on_pull_clicked)
+
+        top = self.window() if hasattr(self, "window") and self.window() else self
+        run_async_operation(
+            top,
+            _do_stash,
+            title="正在暂存工作区改动…",
+            description="正在执行 git stash 暂存本地改动，随后重试拉取，请稍候…",
+            dark=getattr(self, "_dark", False),
+            on_success=_on_stash_done,
+        )
+
+    def _on_fetch_remote_clicked(self) -> None:
+        if self._on_fetch_remote is None:
+            return
+
+        def _on_done(result):
+            ok, err = result
+            if ok:
+                self._status_label.setText("已刷新远端引用与同步状态")
+                self._on_refresh_clicked()
+            else:
+                self._status_label.setText(f"刷新远端失败：{err}")
+                QMessageBox.warning(self, "刷新远端失败", f"获取远端状态失败：\n\n{err}")
+
+        top = self.window() if hasattr(self, "window") and self.window() else self
+        run_async_operation(
+            top,
+            self._on_fetch_remote,
+            title="正在刷新远端状态…",
+            description="正在执行 git fetch --prune 获取最新远端引用，不会修改本地工作区…",
+            dark=getattr(self, "_dark", False),
+            on_success=_on_done,
+        )
+
+    def preflight_pull(self) -> Tuple[bool, str, Optional[GitSyncState]]:
+        """执行拉取前的同步状态检查：识别无上游、分歧、草稿与非空工作树。"""
+        if self._source != "git" or self._on_inspect_sync is None:
+            return True, "", None
+        state = self._on_inspect_sync()
+        self._sync_state = state
+        self._render_sync_status()
+        self._update_sidebar_sync_buttons()
+        if state is None:
+            return True, "", None
+        if not state.can_fast_forward_pull:
+            return False, state.pull_guidance, state
+        return True, state.pull_guidance, state
+
+    def trigger_push(self) -> None:
+        self._on_push_clicked()
+
+    def trigger_pull(self) -> None:
+        self._on_pull_clicked()
+
     def _on_commit_clicked(self) -> None:
-        """「提交改动」：弹出专业 Git 提交对话框，收集勾选文件与提交信息后提交。"""
-        if not self._writable or not self._items or self._source not in ("git", "svn"):
+        """「提交改动 / 提交勾选」：仅作用于确认时勾选且可提交的文件（绝不包含草稿与 .state）。"""
+        if not self._writable or self._source not in ("git", "svn"):
             return
         if self._on_commit is None and self._on_commit_files is None:
             self._status_label.setText("提交功能不可用（未配置版本控制提交）")
             return
 
+        if self._sidebar_mode:
+            checked_entries = self.checked_entries()
+            if not checked_entries:
+                self._status_label.setText("请先勾选至少一个待提交文件")
+                return
+            dialog_items: List[ChangeItem] = []
+            for entry in checked_entries:
+                path_label = (
+                    entry.repo_rel_path
+                    if (self._scope == "worktree" or entry.group == "other_worktree")
+                    else entry.rel_path
+                )
+                dialog_items.append(
+                    ChangeItem(
+                        rel_path=path_label,
+                        status=entry.status,
+                        baseline_rel_path=entry.old_path or path_label,
+                        restorable=bool(entry.item.restorable) if entry.item is not None else False,
+                        old_path=entry.old_path,
+                    )
+                )
+        else:
+            if not self._items:
+                return
+            dialog_items = list(self._items)
+
         from doc_tool.ui.content.git_commit_dialog import GitCommitDialog
 
         dark = getattr(self, "_dark", False)
         can_push = bool(self._on_push is not None and self._source == "git")
-        dlg = GitCommitDialog(self._items, dark=dark, can_push=can_push, parent=self)
+        dlg = GitCommitDialog(dialog_items, dark=dark, can_push=can_push, parent=self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
         message = dlg.commit_message.strip()
-        selected_paths = dlg.selected_paths
-        if not message or not selected_paths:
-            return
+        selected_paths = list(dlg.selected_paths)
+        should_push = dlg.should_push
+        active_scope = self._scope if self._sidebar_mode else "current"
 
-        def _do_commit() -> List[str]:
-            if self._on_commit_files is not None:
-                return self._on_commit_files(selected_paths, message)
+        def _do_commit() -> Tuple[List[str], Optional[PushResult]]:
+            if self._on_commit_files is not None and selected_paths:
+                try:
+                    failures = self._on_commit_files(selected_paths, message, active_scope)
+                except TypeError:
+                    failures = self._on_commit_files(selected_paths, message)
             elif self._on_commit is not None:
-                return self._on_commit(message)
-            return []
+                failures = self._on_commit(message)
+            else:
+                return ["未配置提交处理函数"], None
 
-        def _on_commit_done(failures: List[str]) -> None:
+            push_res = None
+            if not failures and should_push and self._on_push is not None:
+                push_res = self._on_push()
+            return failures, push_res
+
+        def _on_commit_done(result: Tuple[List[str], Optional[PushResult]]) -> None:
+            failures, push_res = result
             if failures:
-                self._status_label.setText("提交失败：{0}".format("；".join(failures)))
+                self._status_label.setText(
+                    "提交失败：{0}".format(", ".join(failures))
+                )
                 QMessageBox.warning(self, "提交失败", "提交改动失败：\n\n" + "\n".join(failures))
                 return
 
             if self._on_restored is not None:
                 self._on_restored()
             self._update_action_state()
-            self._status_label.setText(f"已提交 {len(selected_paths)} 个文件改动到版本控制")
 
-            # 若用户在弹窗中点击了「提交并推送」
-            if dlg.should_push:
-                self._do_push()
+            if should_push and push_res is not None:
+                if push_res.ok:
+                    self._status_label.setText(
+                        f"已提交并推送（{len(selected_paths)} 项）：{push_res.summary}"
+                    )
+                    QMessageBox.information(
+                        self,
+                        "提交并推送成功",
+                        f"改动已提交并成功推送至远端。\n\n{push_res.summary}",
+                    )
+                else:
+                    self._status_label.setText(f"提交成功，但推送失败：{push_res.error}")
+                    QMessageBox.warning(
+                        self,
+                        "推送失败",
+                        f"改动已成功提交到本地仓库，但推送到远端失败：\n\n{push_res.error}",
+                    )
+            else:
+                self._status_label.setText(f"已提交 {len(selected_paths)} 项改动：{message}")
 
         top = self.window() if hasattr(self, "window") and self.window() else self
+        title = "正在提交并推送改动…" if should_push else "正在提交改动…"
+        desc = (
+            f"正在提交 {len(selected_paths)} 个文件并推送到远端，请稍候…"
+            if should_push
+            else f"正在提交选中的 {len(selected_paths)} 个文件到版本控制，请稍候…"
+        )
         run_async_operation(
             top,
             _do_commit,
-            title="正在提交改动到版本控制…",
-            description=f"正在提交勾选的 {len(selected_paths)} 个文件，请稍候…",
+            title=title,
+            description=desc,
             dark=dark,
             on_success=_on_commit_done,
         )
 
+    def _on_push_clicked(self) -> None:
+        """「推送」：展示实际跟踪目标与待推送提交数，确认后异步推送并刷新状态。"""
+        if not self._writable or self._on_push is None or self._source != "git":
+            return
+        state = self._on_inspect_sync() if self._on_inspect_sync is not None else self._sync_state
+        self._sync_state = state
+        self._render_sync_status()
+        self._update_sidebar_sync_buttons()
+
+        if state is not None and state.detached:
+            QMessageBox.warning(
+                self,
+                "无法推送",
+                "当前处于游离头指针 (Detached HEAD)，请先切到具体分支后再推送。",
+            )
+            return
+
+        if state is not None:
+            ahead_desc = f"待推送提交数：{state.ahead} 个" if state.upstream else "首次推送并建立远端跟踪分支"
+            behind_warn = (
+                f"\n注意：远端领先本地 {state.behind} 个提交，直接推送可能被远端拒绝。"
+                if state.behind > 0
+                else ""
+            )
+            prompt = (
+                f"当前分支：{state.branch}\n"
+                f"推送目标：{state.push_target_label}\n"
+                f"{ahead_desc}{behind_warn}\n\n确认推送？"
+            )
+        else:
+            prompt = "确定要将当前分支的本地提交推送至远端仓库吗？"
+
+        ans = QMessageBox.question(
+            self,
+            "推送当前分支",
+            prompt,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        def _on_push_done(res: PushResult) -> None:
+            if res.ok:
+                self._status_label.setText(res.summary or "推送成功")
+                if self._on_restored is not None:
+                    self._on_restored()
+                self._on_refresh_clicked()
+                QMessageBox.information(self, "推送成功", res.summary or "已成功推送到远端仓库。")
+            else:
+                self._status_label.setText(f"推送失败：{res.error}")
+                QMessageBox.warning(self, "推送失败", f"推送代码到远端失败：\n\n{res.error}")
+
+        top = self.window() if hasattr(self, "window") and self.window() else self
+        run_async_operation(
+            top,
+            self._on_push,
+            title="正在推送分支…",
+            description="正在将当前分支的本地提交推送到远端仓库，请稍候…",
+            dark=getattr(self, "_dark", False),
+            on_success=_on_push_done,
+        )
+
     def _on_stash_clicked(self) -> None:
-        """「暂存改动」：将当前工作区改动暂存（git stash push）。"""
-        if self._on_stash is None:
+        """「暂存改动」：将工作区未提交修改暂存到 git stash。"""
+        if not self._writable or self._on_stash is None or self._source != "git":
             return
         msg, ok = QInputDialog.getText(
             self,
-            "暂存工作区改动",
-            "请输入暂存备注（可留空）：",
+            "暂存改动 (Git Stash)",
+            "可选：输入暂存备注说明（留空则使用默认说明）：",
             QLineEdit.EchoMode.Normal,
             "",
         )
         if not ok:
             return
-        success, err = self._on_stash(msg.strip())
-        if not success:
-            if "没有需要暂存" in (err or ""):
+
+        def _on_stash_done(result: Tuple[bool, Optional[str]]) -> None:
+            st_ok, st_err = result
+            if st_ok:
+                self._status_label.setText("已将未提交改动暂存 (git stash)")
+                if self._on_restored is not None:
+                    self._on_restored()
+                self._update_action_state()
+            elif st_err and "没有需要暂存" in st_err:
                 ans = QMessageBox.question(
                     self,
                     "暂存改动",
@@ -1037,116 +1981,100 @@ class ChangesPanel(QWidget):
                 )
                 if ans == QMessageBox.StandardButton.Yes:
                     try:
-                        success, err = self._on_stash(msg.strip(), include_untracked=True)
+                        u_ok, u_err = self._on_stash(msg.strip(), include_untracked=True)
                     except TypeError:
-                        success, err = self._on_stash(msg.strip())
-                    if not success:
-                        QMessageBox.warning(self, "暂存失败", f"暂存改动失败：\n\n{err}")
-                        return
-                    else:
-                        self._status_label.setText("已暂存当前工作区改动（含未跟踪文件）。")
-                        self._update_action_state()
+                        u_ok, u_err = self._on_stash(msg.strip())
+                    if u_ok:
+                        self._status_label.setText("已将未提交改动（含未跟踪文件）暂存")
                         if self._on_restored is not None:
                             self._on_restored()
-                        return
-                else:
-                    return
-            QMessageBox.warning(self, "暂存失败", f"暂存改动失败：\n\n{err}")
-        else:
-            self._status_label.setText("已暂存当前工作区改动。")
-            self._update_action_state()
-            if self._on_restored is not None:
-                self._on_restored()
-
-    def _on_pop_stash_clicked(self) -> None:
-        """「恢复暂存」：恢复最近一次暂存的改动（git stash pop）。"""
-        if self._on_pop_stash is None:
-            return
-        success, err = self._on_pop_stash()
-        if not success:
-            if err and ("conflict" in err.lower() or "unmerged" in err.lower()):
-                self._status_label.setText("恢复暂存时发生冲突，请解决冲突后提交。")
-                self._update_action_state()
-                QMessageBox.warning(
-                    self,
-                    "恢复暂存发生冲突",
-                    f"恢复暂存改动时发生文件冲突：\n\n{err}\n\n冲突标记已写入对应文件，暂存记录仍被保留。请解决冲突后提交。",
-                )
+                        self._update_action_state()
+                    else:
+                        self._status_label.setText(f"暂存失败：{u_err}")
+                        QMessageBox.warning(self, "暂存失败", f"暂存改动失败：\n\n{u_err}")
             else:
-                QMessageBox.warning(self, "恢复暂存失败", f"恢复暂存改动失败：\n\n{err}")
-        else:
-            self._status_label.setText("已恢复最近一次暂存的改动。")
-            self._update_action_state()
-            if self._on_restored is not None:
-                self._on_restored()
-
-    def _on_push_clicked(self) -> None:
-        """「推送代码」：确认后执行 git push，将本地提交推送到远端。"""
-        if not self._writable or self._source != "git":
-            return
-        if self._on_push is None:
-            self._status_label.setText("推送功能不可用（未配置推送实现）")
-            return
-        ans = QMessageBox.question(
-            self,
-            "推送代码",
-            "确定要将当前分支的所有本地提交推送到远端仓库吗？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if ans != QMessageBox.StandardButton.Yes:
-            return
-        self._do_push()
-
-    def trigger_commit(self) -> None:
-        """程序化触发提交改动对话框。"""
-        self._on_commit_clicked()
-
-    def _do_push(self) -> None:
-        if self._on_push is None:
-            return
-
-        def _on_push_done(result: PushResult) -> None:
-            if result.ok:
-                if self._on_restored is not None:
-                    self._on_restored()
-                self._update_action_state()
-                self._status_label.setText(result.summary or "推送成功")
-                QMessageBox.information(self, "推送成功", result.summary or "已成功推送到远端仓库！")
-            else:
-                self._status_label.setText("推送失败：{0}".format(result.error or "未知原因"))
-                QMessageBox.warning(self, "推送失败", f"推送代码到远端失败：\n\n{result.error}")
+                self._status_label.setText(f"暂存失败：{st_err}")
+                QMessageBox.warning(self, "暂存失败", f"暂存改动失败：\n\n{st_err}")
 
         top = self.window() if hasattr(self, "window") and self.window() else self
         run_async_operation(
             top,
-            self._on_push,
-            title="正在推送代码到远端…",
-            description="正在与远端仓库通信并推送本地提交，请稍候…",
+            lambda: self._on_stash(msg.strip()),
+            title="正在暂存工作区改动…",
+            description="正在执行 git stash 将未提交修改暂存到栈区，请稍候…",
             dark=getattr(self, "_dark", False),
-            on_success=_on_push_done,
+            on_success=_on_stash_done,
+        )
+
+    def _on_pop_stash_clicked(self) -> None:
+        """「恢复暂存」：从 git stash 恢复最近一次暂存的改动。"""
+        if not self._writable or self._on_pop_stash is None or self._source != "git":
+            return
+
+        def _on_pop_done(result: Tuple[bool, Optional[str]]) -> None:
+            p_ok, p_err = result
+            if p_ok:
+                self._status_label.setText("已恢复最近一次暂存的改动 (git stash pop)")
+                if self._on_restored is not None:
+                    self._on_restored()
+                self._update_action_state()
+            else:
+                self._status_label.setText(f"恢复暂存失败：{p_err}")
+                QMessageBox.warning(self, "恢复暂存失败", f"恢复暂存改动失败：\n\n{p_err}")
+                if self._on_restored is not None:
+                    self._on_restored()
+
+        top = self.window() if hasattr(self, "window") and self.window() else self
+        run_async_operation(
+            top,
+            self._on_pop_stash,
+            title="正在恢复暂存改动…",
+            description="正在执行 git stash pop 恢复工作区改动，请稍候…",
+            dark=getattr(self, "_dark", False),
+            on_success=_on_pop_done,
         )
 
     def _on_pull_clicked(self) -> None:
-        """「拉取更新」：确认后执行 git pull / svn update，并反馈结果。
+        """「拉取」：先检查上游、分歧与工作树草稿/未提交改动，安全条件下快进拉取。"""
+        if not self._writable or self._on_pull is None:
+            return
+        if self._source not in ("git", "svn"):
+            return
 
-        成功后状态行展示摘要（更新了 N 个文件 / 已是最新版本）；存在冲突时
-        弹窗列出冲突文件并提示手工解决；失败时展示命令错误文本。
-        """
-        if not self._writable or self._source not in ("git", "svn"):
+        can_pull, guidance, state = self.preflight_pull()
+        if not can_pull and state is not None:
+            self._status_label.setText(guidance.splitlines()[0])
+            if self._sidebar_mode:
+                self._show_sync_banner(
+                    guidance,
+                    can_save_drafts=state.drafts_count > 0,
+                    can_stash_retry=(
+                        state.drafts_count == 0
+                        and bool(state.worktree_changed_files)
+                        and not state.is_diverged
+                    ),
+                    can_fetch=True,
+                )
+            QMessageBox.warning(self, "拉取前需处理当前状态", guidance)
             return
-        if self._on_pull is None:
-            self._status_label.setText("拉取功能不可用（未配置版本控制拉取）")
-            return
-        verb = "git pull" if self._source == "git" else "svn update"
-        answer = QMessageBox.question(
-            self,
-            "拉取更新",
-            "将执行 {0}，把远端最新变更合并到当前工作副本。\n\n"
-            "请先保存所有打开的编辑内容。确认？".format(verb),
-        )
+
+        if self._sidebar_mode:
+            self._sync_banner.hide()
+
+        verb = "git pull --ff-only" if self._source == "git" else "svn update"
+        if state is not None and state.upstream:
+            prompt = (
+                f"当前分支：{state.branch}\n"
+                f"跟踪上游：{state.upstream}\n"
+                f"{guidance}\n\n确认拉取？"
+            )
+        else:
+            prompt = f"将执行 {verb}，把远端最新变更同步到当前工作副本。\n\n请先保存所有打开的编辑内容。确认？"
+
+        answer = QMessageBox.question(self, "拉取更新", prompt)
         if answer != QMessageBox.StandardButton.Yes:
             return
+
         def _on_pull_done(result: PullResult) -> None:
             message = ""
             if result.conflicts:
@@ -1162,48 +2090,22 @@ class ChangesPanel(QWidget):
                     result.summary or "完成", len(result.conflicts)
                 )
             elif not result.ok:
-                self._status_label.setText(
-                    "拉取失败：{0}".format(result.error or "未知原因")
-                )
-                is_conflict = (
-                    "未提交的改动与远端冲突" in (result.error or "")
-                    or "未跟踪的新增文件与远端冲突" in (result.error or "")
-                    or "would be overwritten by merge" in (result.error or "")
-                    or "将因合并而覆盖" in (result.error or "")
-                    or "本地修改将被合并操作覆盖" in (result.error or "")
-                    or "未跟踪的工作区文件将被覆盖" in (result.error or "")
-                )
-                if is_conflict and self._on_stash is not None:
-                    is_untracked = (
-                        "未跟踪" in (result.error or "")
-                        or "untracked working tree files" in (result.error or "")
+                err_text = result.error or "未知原因"
+                self._status_label.setText("拉取失败：{0}".format(err_text.splitlines()[0]))
+                if self._sidebar_mode:
+                    self._show_sync_banner(
+                        err_text,
+                        can_save_drafts=False,
+                        can_stash_retry=False,
+                        can_fetch=True,
                     )
-                    ans = QMessageBox.question(
-                        self,
-                        "拉取失败 - 本地改动冲突",
-                        f"{result.error}\n\n是否尝试「暂存本地改动{'（含未跟踪文件）' if is_untracked else ''}并重新拉取」？",
-                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    )
-                    if ans == QMessageBox.StandardButton.Yes:
-                        try:
-                            st_ok, st_err = self._on_stash(
-                                "拉取更新前自动暂存", include_untracked=is_untracked
-                            )
-                        except TypeError:
-                            st_ok, st_err = self._on_stash("拉取更新前自动暂存")
-                        if st_ok:
-                            QTimer.singleShot(100, self._on_pull_clicked)
-                            return
-                        else:
-                            QMessageBox.warning(self, "暂存失败", f"自动暂存本地改动失败：\n\n{st_err}")
-                            return
-                else:
-                    QMessageBox.warning(self, "拉取失败", f"拉取更新失败：\n\n{result.error}")
+                QMessageBox.warning(self, "拉取失败", f"拉取更新失败：\n\n{err_text}")
                 return
             else:
                 message = "拉取完成：{0}".format(result.summary or "已更新")
             if self._on_restored is not None:
                 self._on_restored()
+            self._on_refresh_clicked()
             self._update_action_state()
             if message:
                 self._status_label.setText(message)
@@ -1213,7 +2115,7 @@ class ChangesPanel(QWidget):
             top,
             self._on_pull,
             title="正在拉取远端更新…",
-            description=f"正在执行 {verb} 获取最新改动并执行合并，请稍候…",
+            description=f"正在执行 {verb} 获取最新改动，请稍候…",
             dark=getattr(self, "_dark", False),
             on_success=_on_pull_done,
         )

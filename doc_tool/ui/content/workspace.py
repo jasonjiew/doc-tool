@@ -45,6 +45,7 @@ from doc_tool.application.content.tree import build_tree
 from doc_tool.application.content.vcs_changes import (
     ChangeDetectionService,
     GitBranch,
+    GitSyncState,
     PullResult,
     PushResult,
     commit_all,
@@ -106,6 +107,11 @@ def _index_service_for(content_root, *, state_dir: Optional[Path] = None,
                                    override_texts=override_texts)
     except Exception:  # noqa: BLE001 - 缓存不可用时退回无缓存索引，功能不受影响
         return ContentIndexService(content_root, override_texts=override_texts)
+
+
+# 侧栏同步状态缓存 TTL（秒）：inspect_sync_state 每次会起多个 git 子进程，
+# 保存正文 / 切换改动页的高频刷新用短 TTL 去抖；拉取预检仍走实时读取。
+_SYNC_STATE_CACHE_TTL = 2.5
 
 
 def build_content_context(
@@ -192,9 +198,13 @@ class ContentWorkspace(QWidget):
         text_resolver: Optional[Callable[[str, str], str]] = None,
         restore_drafts_choice=None,
         change_detection_mode: Optional[str] = None,
+        archived_session=None,
+        on_worktree_drafts_count: Optional[Callable[[], int]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
+        self._archived_session = archived_session
+        self._on_worktree_drafts_count = on_worktree_drafts_count
         self._content_root = Path(content_root).resolve()
         self._state_dir = Path(state_dir).resolve()
         if project_root is None:
@@ -226,6 +236,10 @@ class ContentWorkspace(QWidget):
         self._on_index_ready = on_index_ready
         self._on_branch_changed = on_branch_changed
         self._on_stage = on_stage
+        # 侧栏同步状态 TTL 缓存：(monotonic, worktree key, state)。
+        self._sync_state_cache: Optional[
+            Tuple[float, str, Optional[GitSyncState]]
+        ] = None
         self._closing = False
         self._unsaved_resolver = unsaved_resolver or confirm_unsaved_dialog
         self._restore_drafts_choice = (
@@ -250,12 +264,11 @@ class ContentWorkspace(QWidget):
         # 避免 .bak 污染 git/svn 工作树；本地项目保持原备份/回滚行为。
         # 采用轻量化目录检查，杜绝在主线程构造函数中运行外部 git 子进程造成挂起。
         self._vcs_managed = False
+        self.git_worktree_root = None
         try:
             from doc_tool.application.content.vcs_changes import find_git_repo_root, find_svn_wc_root
-            self._vcs_managed = (
-                find_git_repo_root(self._project_root) is not None
-                or find_svn_wc_root(self._project_root) is not None
-            )
+            self.git_worktree_root = find_git_repo_root(self._project_root)
+            self._vcs_managed = self.git_worktree_root is not None or find_svn_wc_root(self._project_root) is not None
         except Exception:  # noqa: BLE001  # 检测失败不阻断打开
             self._vcs_managed = False
         self._writer.set_backup_enabled(not self._vcs_managed)
@@ -318,21 +331,27 @@ class ContentWorkspace(QWidget):
             self._writer,
             on_saved=self._on_file_saved,
             on_current_changed=self._on_current_file_changed,
+            on_dirty_changed=self._on_editor_dirty_changed,
             assets_root=self._assets_root,
             writable=self._writable,
             autosave=self._autosave,
             text_resolver=text_resolver,
         )
 
+        # 左侧「改动」侧栏容器（与章节树共用左侧 Dock，单击文件在中央 TabsHost 打开只读差异标签页）
+        self.changes_host = QWidget(self)
+        self._changes_host_layout = QVBoxLayout(self.changes_host)
+        self._changes_host_layout.setContentsMargins(0, 0, 0, 0)
+        self._changes_host_layout.setSpacing(0)
+
         self.panels_host = QWidget(self)
         self._panels = QTabWidget(self.panels_host)
-        self._panels.setStyleSheet("QTabBar::tab { height: 24px; padding: 2px 8px; font-size: 11px; }")
         panels_layout = QVBoxLayout(self.panels_host)
         panels_layout.setContentsMargins(0, 0, 0, 0)
         panels_layout.addWidget(self._panels)
-        # 索引就绪前的占位
+        # 索引就绪前的占位（「改动」已迁至独立左侧栏，不再占据底部工具面板）
         self._placeholder_tabs: Dict[str, QWidget] = {}
-        for name in ("搜索", "替换", "重命名/重编号", "格式检查", "问题", "图片", "改动", "评审"):
+        for name in ("搜索", "替换", "重命名/重编号", "格式检查", "问题", "图片", "评审"):
             placeholder = QWidget(self.panels_host)
             self._panels.addTab(placeholder, name)
             self._placeholder_tabs[name] = placeholder
@@ -439,8 +458,6 @@ class ContentWorkspace(QWidget):
         self._ensure_snapshot_baseline()
         if getattr(self, "_on_stage", None) is not None:
             self._on_stage("正在准备工作区视图…")
-            from PySide6.QtWidgets import QApplication
-            QApplication.processEvents()
 
         try:
             self._populate_panels()
@@ -452,11 +469,24 @@ class ContentWorkspace(QWidget):
             self._on_status(
                 "内容索引就绪：{0} 个文件".format(len(self._index.files))
             )
+        restored_archived = False
+        archived = getattr(self, "_archived_session", None)
         try:
-            # 恢复会话正式打开标签（缺失跳过，不弹窗）
-            session = self._session_store.load()
-            if not session.empty:
-                self._restore_session_tabs(session)
+            if archived is not None:
+                self._archived_session = None
+                if self._archived_session_has_content(archived):
+                    self._restore_archived_session(archived)
+                    restored_archived = True
+                else:
+                    # 空归档（如索引就绪前捕获）不阻断磁盘会话与草稿恢复。
+                    session = self._session_store.load()
+                    if not session.empty:
+                        self._restore_session_tabs(session)
+            else:
+                # 恢复会话正式打开标签（缺失跳过，不弹窗）
+                session = self._session_store.load()
+                if not session.empty:
+                    self._restore_session_tabs(session)
         except Exception as exc:  # noqa: BLE001
             if self._on_status is not None:
                 self._on_status("会话恢复失败：{0}".format(str(exc)[:120]))
@@ -465,11 +495,13 @@ class ContentWorkspace(QWidget):
         if self._on_index_ready is not None:
             self._on_index_ready()
 
-        # 草稿恢复提示（若有弹窗）通过 singleShot 异步唤起，绝不阻塞加载遮罩淡出
-        drafts = self._autosave.list_drafts()
-        if drafts:
-            from PySide6.QtCore import QTimer
-            QTimer.singleShot(0, lambda: self._prompt_restore_drafts(drafts))
+        # 草稿恢复提示（若有弹窗）通过 singleShot 异步唤起，绝不阻塞加载遮罩淡出；
+        # 同窗热切换已原位恢复内存草稿时不再重复弹崩溃恢复确认。
+        if not restored_archived:
+            drafts = self._autosave.list_drafts()
+            if drafts:
+                from PySide6.QtCore import QTimer
+                QTimer.singleShot(0, lambda: self._prompt_restore_drafts(drafts))
 
     def _populate_panels(self) -> None:
         assert self._index is not None
@@ -579,7 +611,7 @@ class ContentWorkspace(QWidget):
             on_open_file=self.open_file,
             on_commit=self._commit_all_changes,
             on_commit_files=self._commit_selected_changes,
-            on_pull=self._pull_changes,
+            on_pull=self._pull_changes_safe,
             on_push=self._push_changes,
             on_stash=self.stash_changes,
             on_pop_stash=self.pop_stash,
@@ -588,14 +620,21 @@ class ContentWorkspace(QWidget):
             initial_detection_mode=self._change_detection_mode,
             on_set_baseline=self.set_current_as_baseline,
             on_refresh=self.refresh_changes,
+            sidebar_mode=True,
+            on_open_diff=self._open_diff_for_entry,
+            on_save_draft=self._save_draft_rel,
+            on_save_all_drafts=self._save_all_drafts,
+            on_inspect_sync=self._inspect_sync_state,
+            on_fetch_remote=self.fetch_branches,
+            on_open_trash=self.open_trash,
+            parent=self.changes_host,
         )
-        self._panels.addTab(changes, "改动")
-        self._remove_placeholder("改动")
+        while self._changes_host_layout.count():
+            old_it = self._changes_host_layout.takeAt(0)
+            if old_it.widget() is not None:
+                old_it.widget().deleteLater()
+        self._changes_host_layout.addWidget(changes)
         self._changes_panel = changes
-        from PySide6.QtWidgets import QPushButton
-        trash_button = QPushButton("浏览回收站", changes)
-        trash_button.clicked.connect(self.open_trash)
-        changes.layout().addWidget(trash_button)
         self._refresh_changes_panel(status)
         if self._on_branch_changed is not None and self._change_source == "git":
             try:
@@ -876,8 +915,11 @@ class ContentWorkspace(QWidget):
                 return
 
     def show_changes(self) -> None:
-        """切换到改动汇总面板。"""
-        self._select_panel("改动")
+        """刷新并聚焦左侧改动清单。"""
+        self._refresh_changes_panel()
+        panel = getattr(self, "_changes_panel", None)
+        if panel is not None and hasattr(panel, "_tree"):
+            panel._tree.setFocus()
 
     def trigger_commit(self) -> None:
         """聚焦改动面板并弹出提交对话框。"""
@@ -996,6 +1038,7 @@ class ContentWorkspace(QWidget):
         重新比对状态并推送到改动面板与章节树。
         """
         self._vcs.invalidate_cache()
+        self._invalidate_sync_state_cache()
         if self._index is not None:
             try:
                 self._index_service.refresh(self._index)
@@ -1121,10 +1164,10 @@ class ContentWorkspace(QWidget):
         return failures
 
     def _commit_selected_changes(
-        self, files: Sequence[str], message: str
+        self, files: Sequence[str], message: str, scope: str = "current"
     ) -> List[str]:
-        """改动面板提交勾选的文件改动。"""
-        report = self._vcs.detect()
+        """改动面板提交勾选的文件改动（支持当前文档与整个工作树范围）。"""
+        report = self._vcs.detect_worktree() if scope == "worktree" else self._vcs.detect()
         if report.source not in ("git", "svn"):
             return ["当前项目不在版本控制内，无法提交"]
         failures = commit_files(report, files, message)
@@ -1148,6 +1191,7 @@ class ContentWorkspace(QWidget):
             return PushResult(ok=False, error="当前项目不在 Git 版本控制内，无法推送")
         result = self._vcs.push()
         self._vcs.invalidate_cache()
+        self._invalidate_sync_state_cache()
         return result
 
     def get_cached_branches(self) -> Tuple[List[GitBranch], bool]:
@@ -1181,6 +1225,7 @@ class ContentWorkspace(QWidget):
         if not ok:
             return False, err
 
+        self._invalidate_sync_state_cache()
         # 重载所有已打开的文件标签页
         if hasattr(self, "tabs_host"):
             for rel in self.tabs_host.open_rel_paths():
@@ -1200,7 +1245,10 @@ class ContentWorkspace(QWidget):
 
     def fetch_branches(self, remote: str = "") -> Tuple[bool, Optional[str]]:
         """从远端拉取最新分支信息 (git fetch --prune)。"""
-        return self._vcs.fetch_remotes(remote=remote)
+        result = self._vcs.fetch_remotes(remote=remote)
+        # fetch 会改变 ahead/behind，侧栏同步状态缓存必须失效。
+        self._invalidate_sync_state_cache()
+        return result
 
     def delete_branch(self, branch_name: str, force: bool = False) -> Tuple[bool, Optional[str]]:
         """删除本地分支。"""
@@ -1209,8 +1257,10 @@ class ContentWorkspace(QWidget):
     def rename_branch(self, old_name: str, new_name: str) -> Tuple[bool, Optional[str]]:
         """重命名本地分支。"""
         ok, err = self._vcs.rename_branch(old_name, new_name)
-        if ok and self._on_branch_changed is not None:
-            self._on_branch_changed(new_name)
+        if ok:
+            self._invalidate_sync_state_cache()
+            if self._on_branch_changed is not None:
+                self._on_branch_changed(new_name)
         return ok, err
 
     def stash_changes(
@@ -1245,14 +1295,266 @@ class ContentWorkspace(QWidget):
             )
         result = pull_changes(report)
         self._vcs.invalidate_cache()
+        self._invalidate_sync_state_cache()
         return result
 
+    def _pull_changes_safe(self) -> PullResult:
+        """侧栏安全拉取：Git 模式使用 --ff-only 避免静默合并分歧或破坏工作区。"""
+        report = self._vcs.detect()
+        if report.source not in ("git", "svn"):
+            return PullResult(
+                ok=False, summary="", error="当前项目未在版本控制内，无法拉取"
+            )
+        result = pull_changes(report, ff_only=(report.source == "git"))
+        self._vcs.invalidate_cache()
+        self._invalidate_sync_state_cache()
+        return result
+
+    def _draft_count_for_sync(self) -> int:
+        if self._on_worktree_drafts_count is not None:
+            try:
+                return max(0, int(self._on_worktree_drafts_count()))
+            except Exception:
+                pass
+        return sum(1 for ed in self.tabs_host.editors() if ed.is_dirty())
+
+    def _inspect_sync_state(self) -> Optional[GitSyncState]:
+        """实时检查 Git 同步状态（拉取/推送预检必须走这里）。"""
+        return self._vcs.inspect_sync_state(drafts_count=self._draft_count_for_sync())
+
+    def _invalidate_sync_state_cache(self) -> None:
+        self._sync_state_cache = None
+
+    def _inspect_sync_state_cached(self) -> Optional[GitSyncState]:
+        """侧栏刷新用的同步状态（短 TTL 去抖，避免每次保存都起多个 git 进程）。"""
+        worktree_key = (
+            str(self.git_worktree_root.resolve())
+            if self.git_worktree_root is not None
+            else str(self._project_root)
+        )
+        now = time.monotonic()
+        cached = self._sync_state_cache
+        if cached is not None:
+            cached_at, cached_key, cached_state = cached
+            if (
+                cached_key == worktree_key
+                and now - cached_at <= _SYNC_STATE_CACHE_TTL
+            ):
+                return cached_state
+        state = self._inspect_sync_state()
+        self._sync_state_cache = (now, worktree_key, state)
+        return state
+
+    def _build_draft_sidebar_entries(self):
+        from doc_tool.ui.content.changes_panel import SidebarChangeEntry
+
+        entries = []
+        for ed in self.tabs_host.editors():
+            if not ed.is_dirty():
+                continue
+            rel = ed.current_rel_path()
+            if not rel:
+                continue
+            abs_p = self._writer.resolve(rel)
+            repo_rel = rel
+            if self.git_worktree_root is not None:
+                try:
+                    repo_rel = abs_p.resolve().relative_to(self.git_worktree_root.resolve()).as_posix()
+                except ValueError:
+                    repo_rel = rel
+            entries.append(
+                SidebarChangeEntry(
+                    key=f"draft:{rel}",
+                    group="draft",
+                    display_path=rel,
+                    rel_path=rel,
+                    repo_rel_path=repo_rel,
+                    status="draft",
+                    abs_path=str(abs_p),
+                    checkable=False,
+                )
+            )
+        return entries
+
+    def _on_editor_dirty_changed(self, _rel_path: str, _dirty: bool) -> None:
+        panel = getattr(self, "_changes_panel", None)
+        if panel is not None and hasattr(panel, "set_draft_entries"):
+            panel.set_draft_entries(self._build_draft_sidebar_entries())
+
+    def _save_draft_rel(self, rel_path: str) -> None:
+        for ed in self.tabs_host.editors():
+            if ed.current_rel_path() == rel_path and ed.is_dirty():
+                ed.save()
+                break
+
+    def _save_all_drafts(self) -> None:
+        self.tabs_host.save_all()
+        self._refresh_changes_panel()
+
+    def _read_git_head_text(self, repo_rel_path: str) -> Optional[str]:
+        """读取 HEAD 中的文本内容。
+
+        返回 ``None`` 表示内容无法安全按文本展示（二进制/非 UTF-8），调用方
+        应显示占位而不是把文件当成「整篇删除」；返回 ``""`` 仅表示读取失败
+        或文件确为空文本，调用方仍可回退本地快照基线。
+        """
+        if self.git_worktree_root is None or not repo_rel_path:
+            return ""
+        import subprocess
+
+        try:
+            proc = subprocess.run(
+                ["git", "show", f"HEAD:{repo_rel_path.replace(chr(92), '/')}"],
+                cwd=str(self.git_worktree_root),
+                capture_output=True,
+                timeout=5,
+            )
+            if proc.returncode == 0:
+                raw = proc.stdout or b""
+                if b"\x00" in raw:
+                    return None
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    return None
+                # 与文本模式读取工作树文件一致：统一换行符后再比较。
+                return text.replace("\r\n", "\n").replace("\r", "\n")
+        except Exception:
+            pass
+        return ""
+
+    def _open_diff_for_entry(self, entry) -> None:
+        """单击侧栏改动项：在中央 TabsHost 打开只读差异对比标签页。"""
+        _TEXT_EXTS = (".md", ".markdown", ".yml", ".yaml", ".txt", ".json", ".csv", ".xml", ".html", ".css", ".js", ".py")
+        if entry.group == "draft":
+            disk_path = self._writer.resolve(entry.rel_path)
+            try:
+                old_text = disk_path.read_text(encoding="utf-8") if disk_path.is_file() else ""
+            except (OSError, UnicodeError):
+                old_text = ""
+            new_text = ""
+            for ed in self.tabs_host.editors():
+                if ed.current_rel_path() == entry.rel_path:
+                    new_text = ed.plain_text()
+                    break
+            self.tabs_host.open_diff_tab(
+                entry.key,
+                entry.display_path,
+                old_text=old_text,
+                new_text=new_text,
+                display_path=entry.display_path,
+                status="draft",
+                old_label="磁盘已保存版本",
+                new_label="当前未保存草稿",
+                edit_rel_path=entry.rel_path,
+                on_open_editor=lambda rel=entry.rel_path: self.open_file(rel, source="改动草稿"),
+            )
+            return
+
+        target_path = entry.display_path or entry.repo_rel_path or entry.rel_path
+        is_text = target_path.lower().endswith(_TEXT_EXTS)
+        can_edit = (
+            entry.group == "current_doc"
+            and entry.status != "deleted"
+            and entry.rel_path.lower().endswith((".md", ".markdown"))
+        )
+        edit_cb = (lambda rel=entry.rel_path: self.open_file(rel, source="差异对比")) if can_edit else None
+
+        if not is_text:
+            status_cn = {"added": "新增", "modified": "已修改", "deleted": "已删除", "renamed": "重命名"}.get(
+                entry.status, entry.status
+            )
+            self.tabs_host.open_diff_tab(
+                entry.key,
+                target_path,
+                display_path=entry.repo_rel_path or entry.display_path,
+                status=entry.status,
+                non_text_message=f"（{status_cn}：非文本文件，不显示文本差异）",
+                edit_rel_path=entry.rel_path if can_edit else None,
+                on_open_editor=edit_cb,
+            )
+            return
+
+        if entry.status == "added":
+            old_text = ""
+        elif self._change_source == "git" and entry.repo_rel_path:
+            head_text = self._read_git_head_text(
+                entry.old_path or entry.repo_rel_path
+            )
+            if head_text is None:
+                self.tabs_host.open_diff_tab(
+                    entry.key,
+                    target_path,
+                    display_path=entry.repo_rel_path or entry.display_path,
+                    status=entry.status,
+                    non_text_message=(
+                        "（HEAD 基线内容为二进制或编码不可识别，未生成文本差异）"
+                    ),
+                    edit_rel_path=entry.rel_path if can_edit else None,
+                    on_open_editor=edit_cb,
+                )
+                return
+            old_text = head_text
+            if not old_text and entry.item is not None and entry.group == "current_doc":
+                old_text = self._snapshot.content_of(entry.item.baseline_rel_path) or ""
+        elif entry.item is not None:
+            old_text = self._snapshot.content_of(entry.item.baseline_rel_path) or ""
+        else:
+            old_text = ""
+
+        if entry.status == "deleted":
+            new_text = ""
+        else:
+            disk_p = Path(entry.abs_path) if entry.abs_path else (self._content_root / entry.rel_path)
+            unreadable = False
+            try:
+                new_text = disk_p.read_text(encoding="utf-8") if disk_p.is_file() else ""
+            except UnicodeError:
+                new_text = ""
+                unreadable = True
+            except OSError:
+                new_text = ""
+            if new_text and "\x00" in new_text:
+                unreadable = True
+            if unreadable:
+                self.tabs_host.open_diff_tab(
+                    entry.key,
+                    target_path,
+                    display_path=entry.repo_rel_path or entry.display_path,
+                    status=entry.status,
+                    non_text_message=(
+                        "（当前工作树文件为二进制或编码不可识别，未生成文本差异）"
+                    ),
+                    edit_rel_path=entry.rel_path if can_edit else None,
+                    on_open_editor=edit_cb,
+                )
+                return
+
+        self.tabs_host.open_diff_tab(
+            entry.key,
+            target_path,
+            old_text=old_text,
+            new_text=new_text,
+            display_path=entry.repo_rel_path or entry.display_path,
+            status=entry.status,
+            old_label="HEAD 基线" if self._change_source == "git" else "本地基线",
+            new_label="当前工作树文件",
+            edit_rel_path=entry.rel_path if can_edit else None,
+            on_open_editor=edit_cb,
+        )
+
     def _refresh_changes_panel(self, status: Optional[Dict[str, str]] = None) -> None:
-        """刷新改动面板（根据面板当前选择的模式推送本地或版本控制改动点）。"""
+        """刷新改动面板（侧栏三分组：未保存草稿 / 当前文档待提交 / 同工作树其他改动 + 分支同步状态）。"""
+        from doc_tool.ui.content.changes_panel import SidebarChangeEntry
+
         panel = getattr(self, "_changes_panel", None)
         if panel is None or self._index is None:
             return
         mode = panel.detection_mode() if hasattr(panel, "detection_mode") else self._change_detection_mode
+        draft_entries = self._build_draft_sidebar_entries()
+        other_entries: List[SidebarChangeEntry] = []
+        sync_state = None
+
         if mode == "local":
             self._ensure_snapshot_baseline()
             local_status = self._snapshot.diff(
@@ -1262,13 +1564,128 @@ class ContentWorkspace(QWidget):
             for entry in self._writer.manifest.entries:
                 if entry.operation == OP_DELETE and entry.rel_path.startswith("assets/"):
                     local_status[entry.rel_path] = "deleted"
+            items = self._change_items(local_status, source="local")
             panel.set_source("local", "本地记录模式")
-            panel.set_items(self._change_items(local_status, source="local"))
+            panel.set_items(items)
+            current_entries = [
+                SidebarChangeEntry(
+                    key=f"doc:{it.rel_path}",
+                    group="current_doc",
+                    display_path=it.rel_path,
+                    rel_path=it.rel_path,
+                    repo_rel_path=it.rel_path,
+                    status=it.status,
+                    abs_path=str(self._content_root / it.rel_path),
+                    old_path=it.baseline_rel_path if it.is_rename else None,
+                    checkable=False,
+                    item=it,
+                )
+                for it in items
+            ]
         else:
             if status is None:
                 status = self._status_map()
+            items = self._change_items(status, source=self._change_source)
             panel.set_source(self._change_source, self._change_source_note)
-            panel.set_items(self._change_items(status, source=self._change_source))
+            panel.set_items(items)
+
+            # 按当前项目与整个工作树构建 Git 精确映射
+            current_repo_paths: set = set()
+            current_entries: List[SidebarChangeEntry] = []
+            repo_root = self.git_worktree_root.resolve() if self.git_worktree_root is not None else None
+            wt_report = self._vcs.detect_worktree() if self._change_source == "git" else None
+            wt_by_path = {f.path: f for f in wt_report.files} if wt_report is not None else {}
+
+            for it in items:
+                if it.rel_path == "project.yml":
+                    abs_p = (self._project_root / "project.yml").resolve()
+                else:
+                    abs_p = (self._content_root / it.rel_path).resolve()
+                repo_rel = it.rel_path
+                if repo_root is not None:
+                    try:
+                        repo_rel = abs_p.relative_to(repo_root).as_posix()
+                    except ValueError:
+                        repo_rel = it.rel_path
+                current_repo_paths.add(repo_rel)
+                cf = wt_by_path.get(repo_rel)
+                current_entries.append(
+                    SidebarChangeEntry(
+                        key=f"doc:{repo_rel}",
+                        group="current_doc",
+                        display_path=it.rel_path,
+                        rel_path=it.rel_path,
+                        repo_rel_path=repo_rel,
+                        status=it.status,
+                        abs_path=str(abs_p),
+                        old_path=cf.old_path if cf is not None else (it.baseline_rel_path if it.is_rename else None),
+                        staged=bool(cf.staged) if cf is not None else False,
+                        unstaged=bool(cf.unstaged) if cf is not None else False,
+                        untracked=bool(cf.untracked) if cf is not None else False,
+                        checkable=self._change_source in ("git", "svn"),
+                        item=it,
+                    )
+                )
+
+            if wt_report is not None and wt_report.source == "git":
+                proj_prefix = ""
+                if repo_root is not None:
+                    try:
+                        rel_proj = self._project_root.resolve().relative_to(repo_root).as_posix()
+                        proj_prefix = (rel_proj + "/") if rel_proj not in ("", ".") else ""
+                    except ValueError:
+                        proj_prefix = ""
+                for cf in wt_report.files:
+                    if cf.path in current_repo_paths:
+                        continue
+                    if proj_prefix and cf.path.startswith(proj_prefix):
+                        # 同项目但不在 content_root/project.yml 内的可提交文件（如 README / 模板）归当前文档待提交
+                        rel_in_proj = cf.path[len(proj_prefix):]
+                        current_entries.append(
+                            SidebarChangeEntry(
+                                key=f"doc:{cf.path}",
+                                group="current_doc",
+                                display_path=rel_in_proj,
+                                rel_path=rel_in_proj,
+                                repo_rel_path=cf.path,
+                                status=cf.change_type,
+                                abs_path=cf.abs_path,
+                                old_path=cf.old_path,
+                                staged=cf.staged,
+                                unstaged=cf.unstaged,
+                                untracked=cf.untracked,
+                                checkable=True,
+                                item=None,
+                            )
+                        )
+                        current_repo_paths.add(cf.path)
+                    else:
+                        other_entries.append(
+                            SidebarChangeEntry(
+                                key=f"wt:{cf.path}",
+                                group="other_worktree",
+                                display_path=cf.path,
+                                rel_path=cf.path,
+                                repo_rel_path=cf.path,
+                                status=cf.change_type,
+                                abs_path=cf.abs_path,
+                                old_path=cf.old_path,
+                                staged=cf.staged,
+                                unstaged=cf.unstaged,
+                                untracked=cf.untracked,
+                                checkable=True,
+                                item=None,
+                            )
+                        )
+                sync_state = self._inspect_sync_state_cached()
+
+        if hasattr(panel, "set_sidebar_data"):
+            panel.set_sidebar_data(
+                drafts=draft_entries,
+                current_items=current_entries,
+                other_worktree_items=other_entries,
+                sync_state=sync_state,
+            )
 
     def open_trash(self):
         from doc_tool.ui.content.recovery_dialog import RecoveryDialog
@@ -1278,6 +1695,7 @@ class ContentWorkspace(QWidget):
     def _after_restore(self, rel_path: Optional[str] = None) -> None:
         """改动面板恢复单个文件后：重建索引与树并刷新徽标/面板。"""
         self._vcs.invalidate_cache()
+        self._invalidate_sync_state_cache()
         if hasattr(self, "tabs_host"):
             if rel_path is not None and not rel_path.startswith('assets/'):
                 self.tabs_host.reload_file(rel_path)
@@ -2096,6 +2514,7 @@ class ContentWorkspace(QWidget):
         既有的「正文已变化，请重新检查」过期判定，不新增第二套状态。
         """
         self._vcs.invalidate_cache()
+        self._invalidate_sync_state_cache()
         # MAIN2-C 3.4：先标过期再刷新——顺序反了会把刚按当前正文重算出的结果
         # 立刻又标成过期（面板的 run_check 会重建 _text_overrides）。
         stale = [
@@ -2361,6 +2780,12 @@ class ContentWorkspace(QWidget):
                 view_mode = editor.view_mode()
             if hasattr(editor, "font_step"):
                 font_step = editor.font_step()
+        branch_name = ""
+        try:
+            cached_branches, _ = self.get_cached_branches()
+            branch_name = next((b.name for b in cached_branches if b.is_current), "")
+        except Exception:
+            branch_name = ""
         return SessionState(
             dock_visibility=dict(dock_visibility),
             dock_state=dock_state,
@@ -2372,6 +2797,7 @@ class ContentWorkspace(QWidget):
             cursor_positions=cursors,
             view_mode=view_mode,
             font_step=font_step,
+            branch_name=branch_name,
         )
 
     def _default_restore_drafts_choice(self, rels: List[str]) -> bool:
@@ -2395,19 +2821,104 @@ class ContentWorkspace(QWidget):
         return box.clickedButton() is restore_btn
 
     def _restore_drafts_and_session(self) -> None:
-        """索引就绪后：恢复会话标签（正式内容），再提示草稿恢复。
-
-        会话标签一律从磁盘正式内容恢复；任何自动草稿都经显式「恢复/忽略」
-        确认后才加载。绝不静默用草稿替换正式视图——否则用户此前「忽略」的
-        崩溃草稿会在会话恢复时复活，且后续一次保存就可能把正式文件覆盖成
-        旧草稿内容。
-        """
+        """索引就绪后：优先恢复同窗热切换暂存会话，否则按磁盘会话与草稿恢复。"""
+        archived = getattr(self, "_archived_session", None)
+        if archived is not None:
+            self._archived_session = None
+            if self._archived_session_has_content(archived):
+                self._restore_archived_session(archived)
+                return
         session = self._session_store.load()
         if not session.empty:
             self._restore_session_tabs(session)
         drafts = self._autosave.list_drafts()
         if drafts:
             self._prompt_restore_drafts(drafts)
+
+    @staticmethod
+    def _archived_session_has_content(archived) -> bool:
+        """归档会话是否真的包含待恢复的编辑现场（空归档不抑制草稿恢复）。"""
+        return bool(
+            getattr(archived, "open_tabs", None)
+            or getattr(archived, "dirty_buffers", None)
+        )
+
+    def _restore_archived_session(self, archived) -> None:
+        """恢复同窗热切换暂存的编辑现场（页签、草稿、光标与滚动；不写正式文件）。"""
+        tabs_widget = getattr(self.tabs_host, "_tabs", None)
+        if tabs_widget is not None:
+            tabs_widget.blockSignals(True)
+        missing_tabs = []
+        current_branch = ""
+        try:
+            branches, _ = self.get_cached_branches()
+            current_branch = next((b.name for b in branches if b.is_current), "")
+        except Exception:
+            current_branch = ""
+        branch_changed = bool(
+            archived.needs_branch_sync
+            and archived.branch_name
+            and current_branch
+            and archived.branch_name != current_branch
+        )
+        try:
+            for rel in archived.open_tabs:
+                if self.tabs_host.editor_for(rel) is not None:
+                    continue
+                is_active = rel == archived.current_file
+                if (not branch_changed) and rel in archived.dirty_buffers:
+                    self.tabs_host.open_draft(
+                        rel,
+                        archived.dirty_buffers[rel],
+                        activate=False,
+                        lazy_preview=not is_active,
+                        disk_baseline_hash=archived.disk_baselines.get(rel),
+                    )
+                    continue
+                text = self._session_tab_text(rel)
+                if text is None:
+                    missing_tabs.append(rel)
+                    continue
+                self.tabs_host.open_file(
+                    rel,
+                    text,
+                    activate=False,
+                    lazy_preview=not is_active,
+                )
+        finally:
+            if tabs_widget is not None:
+                tabs_widget.blockSignals(False)
+
+        if archived.current_file and self.tabs_host.editor_for(archived.current_file):
+            self.tabs_host.activate(archived.current_file)
+            self._on_current_file_changed(archived.current_file)
+        elif self.tabs_host.current_rel_path():
+            self._on_current_file_changed(self.tabs_host.current_rel_path())
+
+        for rel, enabled in (archived.preview_enabled or {}).items():
+            editor = self.tabs_host.editor_for(rel)
+            if editor is not None:
+                editor.set_preview_enabled(enabled)
+        for rel, position in (archived.cursor_positions or {}).items():
+            editor = self.tabs_host.editor_for(rel)
+            if editor is not None and hasattr(editor, "set_cursor_position"):
+                editor.set_cursor_position(position)
+        for rel in self.tabs_host.open_rel_paths():
+            editor = self.tabs_host.editor_for(rel)
+            if editor is None:
+                continue
+            if hasattr(editor, "set_font_step"):
+                editor.set_font_step(archived.font_step or 1.0)
+            if hasattr(editor, "set_view_mode"):
+                editor.set_view_mode(archived.view_mode or "write")
+        for rel, position in (archived.scroll_positions or {}).items():
+            editor = self.tabs_host.editor_for(rel)
+            if editor is not None:
+                editor.set_scroll_position(position)
+        if missing_tabs and self._on_status is not None:
+            self._on_status(
+                "分支已切换，以下原章节在当前分支不存在：{0}".format("、".join(missing_tabs[:3]))
+            )
 
     def _restore_session_tabs(self, session: SessionState) -> None:
         """按会话恢复打开标签/当前文件/预览/滚动；缺失文件跳过不阻断。
@@ -2417,9 +2928,6 @@ class ContentWorkspace(QWidget):
         """
         if getattr(self, "_on_stage", None) is not None:
             self._on_stage("正在恢复工作区标签…")
-            from PySide6.QtWidgets import QApplication
-
-            QApplication.processEvents()
 
         # 批量恢复标签时临时阻断 currentChanged 信号，避免多标签产生级联重绘与状态刷新风暴
         tabs_widget = getattr(self.tabs_host, "_tabs", None)
