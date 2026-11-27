@@ -423,7 +423,7 @@ def filter_validation_report_content(
     return "\n".join(result_lines).strip() + "\n", matched_count
 
 
-def load_recent_projects() -> List[RecentEntry]:
+def load_recent_projects(*, include_unavailable: bool = False) -> List[RecentEntry]:
     """加载最近项目列表。"""
     recent_path = _recent_file()
     if not recent_path.exists():
@@ -433,7 +433,9 @@ def load_recent_projects() -> List[RecentEntry]:
         entries = [RecentEntry.from_dict(item) for item in data if isinstance(item, dict)]
     except (json.JSONDecodeError, OSError):
         return []
-    # 过滤掉不存在的路径；单条坏路径只跳过该条，不让整表加载失败。
+    if include_unavailable:
+        return entries
+    # Offline documents remain in the personal records for the workbench picker.
     kept: List[RecentEntry] = []
     for entry in entries:
         try:
@@ -441,13 +443,6 @@ def load_recent_projects() -> List[RecentEntry]:
                 kept.append(entry)
         except (OSError, ValueError):
             continue
-    # 有陈旧条目被过滤时，把清理结果写回文件（尽力而为），避免脏数据
-    # 长期滞留，导致界面始终显示「暂无有效最近项目」。
-    if len(kept) != len(entries):
-        try:
-            _save_recent_projects(kept)
-        except OSError:
-            pass
     return kept
 
 
@@ -462,7 +457,7 @@ def add_recent_project(project_root: str, manifest: ProjectManifest) -> None:
         document_type=manifest.documentType,
         last_opened=datetime.now(timezone.utc).isoformat(timespec="seconds"),
     )
-    entries = load_recent_projects()
+    entries = load_recent_projects(include_unavailable=True)
     # 移除重复（规范化路径大小写与斜杠，防止 Windows 下出现重复条目）
     norm_entry_path = os.path.normcase(os.path.normpath(entry.path))
     entries = [
@@ -480,7 +475,7 @@ def set_recent_pinned(project_root: str, pinned: bool) -> bool:
     返回是否命中了记录；命中的记录会保留原有名称/类型/时间等元信息。
     """
     target = os.path.normcase(os.path.normpath(str(project_root)))
-    entries = load_recent_projects()
+    entries = load_recent_projects(include_unavailable=True)
     hit = False
     for entry in entries:
         if os.path.normcase(os.path.normpath(entry.path)) == target:
@@ -498,7 +493,7 @@ def remove_recent_project(project_root: str) -> None:
     except Exception:
         resolved_root = None
     target_norm = os.path.normcase(os.path.normpath(project_root))
-    entries = load_recent_projects()
+    entries = load_recent_projects(include_unavailable=True)
 
     def _matches(e: RecentEntry) -> bool:
         if e.path == project_root:

@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QStackedWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -209,6 +210,7 @@ class TaskDock(QWidget):
         self._dark = False
         self._has_result = False
         self._on_select_round = on_select_round
+        self._export_active = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -233,6 +235,7 @@ class TaskDock(QWidget):
         self._results_view = ExportResultsView(
             on_open_format=on_open_format,
             on_locate_format=on_locate_format,
+            on_open_directory=on_open_directory,
             on_retry_formats=on_retry_formats,
             on_regenerate_round=on_regenerate_round,
             on_change_destination=on_change_destination,
@@ -242,7 +245,24 @@ class TaskDock(QWidget):
             on_refresh_fields=on_refresh_fields,
             parent=self,
         )
-        self._stack.addWidget(self._results_view)
+        self._export_page = QWidget(self)
+        self._export_layout = QVBoxLayout(self._export_page)
+        self._export_layout.setContentsMargins(0, 0, 0, 0)
+        self._export_layout.addWidget(self._results_view, 1)
+        detail_row = QHBoxLayout()
+        self._export_details = QToolButton(self._export_page)
+        self._export_details.setText("步骤、进度与日志")
+        self._export_details.setCheckable(True)
+        self._export_details.toggled.connect(self._toggle_export_details)
+        detail_row.addWidget(self._export_details)
+        detail_row.addStretch(1)
+        self._export_cancel = QPushButton("取消导出", self._export_page)
+        self._export_cancel.setProperty("btnRole", "secondary")
+        self._export_cancel.clicked.connect(self._handle_cancel)
+        self._export_cancel.hide()
+        detail_row.addWidget(self._export_cancel)
+        self._export_layout.addLayout(detail_row)
+        self._stack.addWidget(self._export_page)
 
         self._idle_card = _IdleCard(
             on_validate=on_validate,
@@ -327,6 +347,7 @@ class TaskDock(QWidget):
 
     def show_idle(self, result: Optional[ResultState], project_open: bool) -> None:
         """空闲态：渲染最近结果卡片（属于当前项目）或引导卡片。"""
+        self.reset_export_mode()
         self._stack.setCurrentWidget(self._idle_card)
         self._title.setText("任务 / 结果")
         self._elapsed.setText("")
@@ -344,7 +365,11 @@ class TaskDock(QWidget):
         elapsed: int = 0,
     ) -> None:
         """运行态：步骤清单 + 日志流 + 取消入口。"""
-        self._stack.setCurrentWidget(self._running_page)
+        if self._export_active:
+            self._stack.setCurrentWidget(self._export_page)
+        else:
+            self._restore_task_details()
+            self._stack.setCurrentWidget(self._running_page)
         self._title.setText("正在运行：{0}".format(task_label))
         self._step_list.set_steps(steps, current_stage)
         done = sum(
@@ -356,11 +381,13 @@ class TaskDock(QWidget):
         running_weight = 0.45 if any(s.status == "running" for s in steps) else 0.0
         self._step_footer.set_progress(done, len(steps), running_weight=running_weight)
         self._step_footer.set_elapsed(elapsed)
-        self._cancel_btn.setEnabled(True)
-        self._cancel_status.setText("")
+        if not self._export_active or self._export_cancel.isEnabled():
+            self._cancel_btn.setEnabled(True)
+            self._cancel_status.setText("")
 
     def show_result(self, task_label: str, result: ResultState, steps: List[StepItem]) -> None:
         """终态：结果卡片 + 后续操作 + 保留终态步骤清单。"""
+        self._restore_task_details()
         self._stack.setCurrentWidget(self._result_page)
         self._title.setText("任务结果：{0}".format(task_label))
         self._elapsed.setText("")
@@ -386,6 +413,8 @@ class TaskDock(QWidget):
     def set_cancel_waiting(self, waiting: bool, stage_label: str = "") -> None:
         """取消请求已接收，等待安全阶段边界。"""
         self._cancel_btn.setEnabled(not waiting)
+        self._export_cancel.setEnabled(not waiting)
+        self._export_cancel.setText("正在取消…" if waiting else "取消导出")
         if waiting:
             self._cancel_status.setText(
                 "等待安全停止点（{0}）…".format(stage_label) if stage_label else "正在取消…"
@@ -404,12 +433,63 @@ class TaskDock(QWidget):
 
     # --- 成果（非模态，逐文件） ---
 
+    def begin_export(self) -> None:
+        self._export_active = True
+        self._stack.removeWidget(self._running_page)
+        self._export_layout.addWidget(self._running_page)
+        self._export_details.setChecked(False)
+        self._running_page.hide()
+        self._cancel_btn.hide()
+        self._export_cancel.setEnabled(True)
+        self._export_cancel.setText("取消导出")
+        self._export_cancel.show()
+        self._results_view.clear()
+        self._stack.setCurrentWidget(self._export_page)
+
+    def finish_export(self, steps, *, show_diagnostics=False) -> None:
+        self._export_active = False
+        self._has_result = True
+        self._export_cancel.hide()
+        # 退出导出模式：运行页放回主栈并恢复取消按钮，避免后续普通任务沿用导出态。
+        self._restore_task_details()
+        self._step_list.set_steps(steps)
+        if show_diagnostics:
+            # 结果页要展开阶段诊断时再把步骤页嵌回成果页（并隐藏已失效的取消按钮）。
+            self._export_details.setChecked(True)
+            self._stack.removeWidget(self._running_page)
+            self._export_layout.addWidget(self._running_page)
+            self._running_page.show()
+            self._cancel_btn.hide()
+        elif self._export_details.isChecked():
+            self._export_details.setChecked(False)
+        self._stack.setCurrentWidget(self._export_page)
+
+    def _toggle_export_details(self, visible) -> None:
+        if self._running_page.parentWidget() is self._export_page:
+            self._running_page.setVisible(visible)
+
+    def _restore_task_details(self) -> None:
+        if self._running_page.parentWidget() is self._export_page:
+            self._export_layout.removeWidget(self._running_page)
+            self._stack.addWidget(self._running_page)
+            self._cancel_btn.show()
+
+    def reset_export_mode(self) -> None:
+        """退出导出模式：切换文档后不得沿用上一个文档的成果页与「取消导出」。"""
+        self._export_active = False
+        self._restore_task_details()
+        self._export_cancel.hide()
+        self._export_cancel.setEnabled(True)
+        self._export_cancel.setText("取消导出")
+        self._export_details.setChecked(False)
+
     def show_results(self, rounds, selected_round_id: str = "") -> None:
         """展示成果页：本项目最近轮次 + 逐文件状态/路径/打开动作。"""
-        self._stack.setCurrentWidget(self._results_view)
-        self._title.setText("成果")
-        self._elapsed.setText("")
-        self._results_view.render(rounds, selected_round_id)
+        self._stack.setCurrentWidget(self._export_page)
+        if not self._export_active:
+            self._title.setText("成果")
+            self._elapsed.setText("")
+        self._results_view.render(rounds, selected_round_id, running=self._export_active)
         self._has_result = True
 
     def results_view(self):
@@ -418,6 +498,7 @@ class TaskDock(QWidget):
     def clear_result(self) -> None:
         """项目切换后清除不属于当前项目的结果（结果归属校验）。"""
         self._has_result = False
+        self.reset_export_mode()
         self._results_view.clear()
         self.show_idle(None, project_open=False)
 

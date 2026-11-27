@@ -30,6 +30,7 @@ from doc_tool.application.intake_contract import (
     SCOPE_CHAPTERS,
     SCOPE_CURRENT_CHAPTER,
     SCOPE_PROJECT,
+    TEMPLATE_KIND_EXISTING,
     TEMPLATE_KIND_PROJECT,
     ExportScope,
     TemplateSelection,
@@ -423,6 +424,31 @@ def _variant_texts(project_root, variant_id: str, snapshot, manifest) -> Dict[st
         return {}
 
 
+def _template_body_strip_warning(
+    label_prefix: str, tpl_path: Path, *, ignore_errors: bool = False
+) -> Optional[str]:
+    """检测模板是否含旧正文并返回提示文案；纯空白模板返回 None。"""
+    from doc_tool.application.export_template import inspect_template_body_content
+
+    try:
+        body_info = inspect_template_body_content(tpl_path)
+    except Exception:  # noqa: BLE001 - 兼容极简测试占位模板文件
+        if ignore_errors:
+            return None
+        raise
+    if not body_info.has_body_content:
+        return None
+    return (
+        "{0}「{1}」包含原文档正文（自「{2}」起 {3} 个区块），"
+        "导出时已自动清除旧正文，仅保留封面、目录与模板样式。".format(
+            label_prefix,
+            tpl_path.name,
+            body_info.first_block_label or "正文起点",
+            body_info.removed_blocks,
+        )
+    )
+
+
 def _resolve_template_for_snapshot(
     paths: ProjectPaths,
     manifest: ProjectManifest,
@@ -441,7 +467,12 @@ def _resolve_template_for_snapshot(
             heading_styles=dict(manifest.headingStyles or {}),
             body_style=manifest.bodyStyle or "",
         )
-        return frozen, dict(manifest.headingStyles or {}), manifest.bodyStyle or "", []
+        warnings: List[str] = []
+        if project_tpl.is_file():
+            strip_note = _template_body_strip_warning("项目模板", project_tpl, ignore_errors=True)
+            if strip_note:
+                warnings.append(strip_note)
+        return frozen, dict(manifest.headingStyles or {}), manifest.bodyStyle or "", warnings
 
     chosen = Path(sel.template_path) if sel.template_path else Path()
     if not sel.template_path or not chosen.is_file():
@@ -465,6 +496,10 @@ def _resolve_template_for_snapshot(
     resolved_headings = dict(compat["headingStyles"])
     resolved_body = str(compat["bodyStyle"] or "")
     adjustments = list(compat["warnings"])
+    if sel.kind == TEMPLATE_KIND_EXISTING:
+        strip_note = _template_body_strip_warning("所选模板", chosen)
+        if strip_note:
+            adjustments.append(strip_note)
     frozen = TemplateSelection(
         kind=sel.kind,
         template_path=str(chosen.resolve()),
@@ -745,6 +780,12 @@ def capture_snapshot(
     snapshot.workDir = _materialize(
         snapshot, paths, manifest, content_root, selected, captured_texts, effective_work_root,
     )
+    materialized_tpl = Path(snapshot.workDir) / "template" / "template.docx"
+    if materialized_tpl.is_file():
+        actual_snap_tpl_sha = _file_hash(materialized_tpl)
+        if actual_snap_tpl_sha and actual_snap_tpl_sha != snapshot.templateHash:
+            snapshot.templateHash = actual_snap_tpl_sha
+            snapshot.configHash = _config_hash(manifest, snapshot)
     snapshot.cacheKey = snapshot_cache_key(snapshot)
     return snapshot
 
@@ -905,8 +946,21 @@ def _materialize(
         if snapshot.templateSelection.template_path
         else paths.resolve(manifest.relative_template_docx())
     )
+    target_tpl = root / "template" / "template.docx"
     if chosen_tpl.is_file():
-        shutil.copy2(str(chosen_tpl), str(root / "template" / "template.docx"))
+        if snapshot.templateSelection.kind == TEMPLATE_KIND_EXISTING:
+            from doc_tool.application.export_template import prepare_existing_template_docx
+
+            prepare_existing_template_docx(chosen_tpl, target_tpl)
+        elif snapshot.templateSelection.is_project_default:
+            try:
+                from doc_tool.application.export_template import prepare_existing_template_docx
+
+                prepare_existing_template_docx(chosen_tpl, target_tpl)
+            except Exception:  # noqa: BLE001 - 兼容极简测试占位模板文件
+                shutil.copy2(str(chosen_tpl), str(target_tpl))
+        else:
+            shutil.copy2(str(chosen_tpl), str(target_tpl))
     if snapshot.templateSelection.is_project_default:
         source_docx = paths.resolve(manifest.relative_source_docx())
         try:

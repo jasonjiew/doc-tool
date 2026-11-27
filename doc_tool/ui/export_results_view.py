@@ -12,11 +12,14 @@ UI 包 UI-C 3.1/3.3 的视图层：
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+import threading
+import weakref
 from typing import Callable, List, Optional
 
-from PySide6.QtCore import Qt
-from doc_tool.application.intake_contract import FORMAT_DOCX
+from PySide6.QtCore import Qt, Signal
+from doc_tool.application.intake_contract import FORMAT_DOCX, FORMAT_PDF
 from doc_tool.ui.flow_row import FlowRow
 from PySide6.QtWidgets import (
     QComboBox,
@@ -61,14 +64,98 @@ def _is_origin_unavailable(round_view) -> bool:
     return False
 
 
+class _FormatRow(QFrame):
+    def __init__(self, view):
+        super().__init__(view._rows_host)
+        self.setProperty("cardClass", "result")
+        self.item = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(2)
+        self.title = QLabel(self)
+        self.path = QLabel(self)
+        self.reason = QLabel(self)
+        for label in (self.title, self.path, self.reason):
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            layout.addWidget(label)
+        self.path.setObjectName("statusMuted")
+        self.path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.reason.setObjectName("statusMuted")
+        buttons = FlowRow(stack_below=320, parent=self)
+        self._buttons = buttons
+        self.open = QPushButton("打开", self)
+        self.open.clicked.connect(lambda: view._open_format(self.item.format, self.item.path))
+        self.locate = QPushButton("定位文件", self)
+        self.locate.clicked.connect(lambda: view._locate_format(self.item.path))
+        self.recover = QPushButton(self)
+        self.recover.clicked.connect(self._recover)
+        self.locate_source = QPushButton("定位问题", self)
+        self.locate_source.clicked.connect(self._locate_source_clicked)
+        self._source_location = None
+        self._view = view
+        for button in (self.open, self.locate, self.recover, self.locate_source):
+            button.setProperty("btnRole", "compact")
+            buttons.add(button)
+        layout.addWidget(buttons)
+
+    def update_format(self, item, *, primary, refresh, retry) -> None:
+        self.item = item
+        self.title.setText(item.describe())
+        self.path.setText(item.path)
+        self.path.setVisible(bool(item.path))
+        self.reason.setText(item.message if item.can_open else "")
+        self.reason.setVisible(bool(self.reason.text()))
+        self.open.setVisible(item.can_open)
+        self.open.setText("打开 Word" if item.format == FORMAT_DOCX else "打开")
+        role = "primary" if primary else "compact"
+        if self.open.property("btnRole") != role:
+            self.open.setProperty("btnRole", role)
+            self.open.style().unpolish(self.open)
+            self.open.style().polish(self.open)
+        self.locate.setVisible(item.file_available)
+        self.recover.setVisible(refresh or retry)
+        self.recover.setText("更新目录" if refresh else "补 PDF（原轮）")
+        first_loc = None
+        for loc in getattr(item, "locations", None) or ():
+            loc_path = loc.get("path") or loc.get("relPath")
+            if loc_path:
+                first_loc = (str(loc_path), loc.get("line"))
+                break
+        self._source_location = first_loc
+        self.locate_source.setVisible(
+            bool(first_loc) and not self._view._running and self._view._on_locate_source is not None
+        )
+
+    def _locate_source_clicked(self) -> None:
+        if self._source_location is not None:
+            path, line = self._source_location
+            self._view._locate_source(path, line)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._buttons.apply_width(max(0, event.size().width() - 16))
+
+    def _recover(self):
+        if self.item.format == FORMAT_DOCX:
+            self._view._invoke(self._view._on_refresh_fields)
+        elif self._view._on_retry_formats is not None:
+            self._view._invoke(
+                lambda current: self._view._on_retry_formats(replace(current, formats=[self.item]))
+            )
+
+
 class ExportResultsView(QWidget):
     """成果页：轮次选择 + 逐文件结果 + 恢复动作。"""
+
+    paths_checked = Signal(int, object)
 
     def __init__(
         self,
         *,
         on_open_format: Optional[Callable[[str, str], None]] = None,
         on_locate_format: Optional[Callable[[str], None]] = None,
+        on_open_directory: Optional[Callable[[str], None]] = None,
         on_retry_formats: Optional[Callable[[object], None]] = None,
         on_regenerate_round: Optional[Callable[[object], None]] = None,
         on_change_destination: Optional[Callable[[object], None]] = None,
@@ -81,6 +168,7 @@ class ExportResultsView(QWidget):
         super().__init__(parent)
         self._on_open_format = on_open_format
         self._on_locate_format = on_locate_format
+        self._on_open_directory = on_open_directory
         self._on_retry_formats = on_retry_formats
         self._on_regenerate_round = on_regenerate_round
         self._on_change_destination = on_change_destination
@@ -91,6 +179,12 @@ class ExportResultsView(QWidget):
         self._primary_action_kind = ""
         self._rounds: List[object] = []
         self._current = None
+        self._format_rows = {}
+        self._path_generation = 0
+        self._path_probe_request = None
+        self._path_probe_running = False
+        self._running = False
+        self.paths_checked.connect(self._apply_path_checks, Qt.ConnectionType.QueuedConnection)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 0, 4, 0)
@@ -113,6 +207,13 @@ class ExportResultsView(QWidget):
         self._summary.setObjectName("statusMuted")
         self._summary.setWordWrap(True)
         layout.addWidget(self._summary)
+        self._open_directory_btn = QPushButton("打开本轮目录", self)
+        self._open_directory_btn.setProperty("btnRole", "compact")
+        self._open_directory_btn.clicked.connect(
+            lambda: self._invoke(lambda view: self._on_open_directory(view.destination))
+        )
+        self._open_directory_btn.hide()
+        layout.addWidget(self._open_directory_btn)
 
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
@@ -121,6 +222,12 @@ class ExportResultsView(QWidget):
         self._rows_layout = QVBoxLayout(self._rows_host)
         self._rows_layout.setContentsMargins(0, 0, 0, 0)
         self._rows_layout.setSpacing(4)
+        self._empty_formats = QLabel("本轮没有格式结果（命令未产出文件）。", self._rows_host)
+        self._empty_formats.setObjectName("statusMuted")
+        self._empty_formats.setWordWrap(True)
+        self._rows_layout.addWidget(self._empty_formats)
+        self._rows_layout.addStretch(1)
+        self._empty_formats.hide()
         scroll.setWidget(self._rows_host)
         layout.addWidget(scroll, 1)
 
@@ -134,7 +241,7 @@ class ExportResultsView(QWidget):
         self._primary_btn.setObjectName("resultsPrimaryBtn")
         self._primary_btn.setProperty("btnRole", "primary")
         self._primary_btn.clicked.connect(self._handle_primary_action)
-        layout.addWidget(self._primary_btn)
+        layout.insertWidget(2, self._primary_btn)
 
         actions = FlowRow(stack_below=380, parent=self)
         actions.inner_layout.setContentsMargins(0, 0, 0, 0)
@@ -203,7 +310,8 @@ class ExportResultsView(QWidget):
             self._round_box.setCurrentIndex(index)
         self._round_box.blockSignals(False)
 
-    def render(self, rounds: List[object], selected_round_id: str = "") -> None:
+    def render(self, rounds: List[object], selected_round_id: str = "", *, running=False) -> None:
+        self._running = running
         self.set_rounds(rounds, selected_round_id)
         self._render_current()
 
@@ -217,10 +325,71 @@ class ExportResultsView(QWidget):
         return self._rounds[-1] if self._rounds else None
 
     def _render_current(self) -> None:
+        self._path_generation += 1
         round_view = self.current_round()
-        self._current = round_view
-        self._clear_rows()
         if round_view is None:
+            self._paint_round(None)
+            return
+        provisional = [
+            replace(item, path_available=bool(item.path and item.usable))
+            for item in round_view.formats
+        ]
+        self._paint_round(replace(round_view, formats=provisional))
+        paths = {item.path for item in round_view.formats if item.path}
+        if not paths:
+            return
+        # 单个常驻探测线程 + 最新请求槽位：进度事件里重复渲染只覆盖请求，
+        # 不再为每次重绘新建线程（慢速/网络盘上线程会持续堆积）。
+        self._path_probe_request = (self._path_generation, paths)
+        if self._path_probe_running:
+            return
+        self._path_probe_running = True
+        widget = weakref.ref(self)
+
+        def check_paths():
+            while True:
+                view = widget()
+                if view is None:
+                    return
+                request = view._path_probe_request
+                if request is None:
+                    view._path_probe_running = False
+                    # 退出前复查一次：主线程可能恰好在这个窗口写入新请求。
+                    if view._path_probe_request is None:
+                        return
+                    view._path_probe_running = True
+                    continue
+                view._path_probe_request = None
+                generation, pending_paths = request
+                checked = {}
+                for path in pending_paths:
+                    try:
+                        checked[path] = Path(path).is_file()
+                    except (OSError, ValueError):
+                        checked[path] = False
+                try:
+                    view.paths_checked.emit(generation, checked)
+                except RuntimeError:
+                    return
+
+        threading.Thread(target=check_paths, daemon=True).start()
+
+    def _apply_path_checks(self, generation, checked) -> None:
+        if generation != self._path_generation or self._current is None:
+            return
+        formats = [
+            replace(item, path_available=bool(checked.get(item.path)))
+            for item in self._current.formats
+        ]
+        self._paint_round(replace(self._current, formats=formats))
+
+    def _paint_round(self, round_view) -> None:
+        self._current = round_view
+        self._open_directory_btn.setVisible(
+            bool(round_view and round_view.destination and self._on_open_directory)
+        )
+        if round_view is None:
+            self._update_rows(None)
             self._summary.setText("本项目还没有可显示的出稿成果。")
             self._warning.setText("")
             self._primary_btn.setVisible(False)
@@ -245,8 +414,10 @@ class ExportResultsView(QWidget):
                 self._primary_btn.setText("打开 Word")
                 self._primary_btn.setToolTip("")
             self._primary_action_kind = "open_word"
-            self._primary_btn.setVisible(True)
-            self._primary_btn.setEnabled(True)
+            self._primary_btn.setVisible(False)
+        elif self._running:
+            self._primary_action_kind = ""
+            self._primary_btn.hide()
         elif getattr(round_view, "primary_location", None):
             self._primary_btn.setText("定位问题")
             self._primary_action_kind = "locate_problem"
@@ -288,14 +459,12 @@ class ExportResultsView(QWidget):
             warnings.insert(0, "本轮包含 {0} 章未保存修改（源文件未被改写）".format(unsaved))
         self._warning.setText("\n".join(warnings[:3]))
 
-        for item in round_view.formats:
-            self._add_row(item)
-        if not round_view.formats:
-            empty = QLabel("本轮没有格式结果（命令未产出文件）。", self._rows_host)
-            empty.setObjectName("statusMuted")
-            empty.setWordWrap(True)
-            self._rows_layout.addWidget(empty)
-        self._rows_layout.addStretch(1)
+        self._update_rows(round_view)
+
+        if self._running:
+            self._settings_btn.hide()
+            self._more_btn.hide()
+            return
 
         # 交互简化：区分「完全成功」与「失败/待补缺」两类状态，精简次级操作按钮
         is_clean_success = (
@@ -354,70 +523,29 @@ class ExportResultsView(QWidget):
         self._copy_diag_btn.setEnabled(True)
         self._copy_diag_btn.setVisible(False)
 
-    def _add_row(self, item) -> None:
-        row = QFrame(self._rows_host)
-        row.setProperty("cardClass", "result")
-        layout = QVBoxLayout(row)
-        layout.setContentsMargins(8, 6, 8, 6)
-        layout.setSpacing(2)
-        title = QLabel(item.describe(), row)
-        title.setWordWrap(True)
-        layout.addWidget(title)
-        if item.path:
-            path_label = QLabel(item.path, row)
-            path_label.setObjectName("statusMuted")
-            path_label.setWordWrap(True)
-            path_label.setTextInteractionFlags(
-                Qt.TextInteractionFlag.TextSelectableByMouse
+    def _update_rows(self, round_view) -> None:
+        formats = round_view.formats if round_view else []
+        keys = {item.format for item in formats}
+        for key in self._format_rows.keys() - keys:
+            row = self._format_rows.pop(key)
+            self._rows_layout.removeWidget(row)
+            row.hide()
+            row.deleteLater()
+        self._empty_formats.setVisible(round_view is not None and not formats)
+        for position, item in enumerate(formats):
+            row = self._format_rows.get(item.format)
+            if row is None:
+                row = _FormatRow(self)
+                self._format_rows[item.format] = row
+                self._rows_layout.insertWidget(position, row)
+            row.update_format(
+                item,
+                primary=item.format == FORMAT_DOCX and item.can_open,
+                refresh=(not self._running and item.format == FORMAT_DOCX and item.can_open
+                         and item.status == "pending-refresh" and self._on_refresh_fields is not None),
+                retry=(not self._running and item.format == FORMAT_PDF and item.status in ("failed", "pending-convert")
+                       and self._on_retry_formats is not None and not _is_origin_unavailable(round_view)),
             )
-            layout.addWidget(path_label)
-        # 可打开但状态为“待刷新”时，标题只显示状态；把真实原因补一行，
-        # 否则远程机器上“为什么没刷新”在界面上完全看不出来。
-        if item.can_open and item.message:
-            reason_label = QLabel(item.message, row)
-            reason_label.setObjectName("statusMuted")
-            reason_label.setWordWrap(True)
-            layout.addWidget(reason_label)
-        buttons = QHBoxLayout()
-        buttons.setContentsMargins(0, 0, 0, 0)
-        if item.can_open:
-            open_btn = QPushButton("打开", row)
-            open_btn.setProperty("btnRole", "compact")
-            open_btn.clicked.connect(
-                lambda _checked=False, f=item.format, p=item.path: self._open_format(f, p)
-            )
-            buttons.addWidget(open_btn)
-        if item.path and Path(item.path).exists():
-            locate_btn = QPushButton("定位文件", row)
-            locate_btn.setProperty("btnRole", "compact")
-            locate_btn.clicked.connect(
-                lambda _checked=False, p=item.path: self._locate_format(p)
-            )
-            buttons.addWidget(locate_btn)
-        if getattr(item, "locations", None):
-            first_loc = item.locations[0]
-            if first_loc.get("path"):
-                loc_btn = QPushButton("定位问题", row)
-                loc_btn.setProperty("btnRole", "compact")
-                loc_btn.clicked.connect(
-                    lambda _checked=False, p=first_loc.get("path"), l=first_loc.get("line"): self._locate_source(p, l)
-                )
-                buttons.addWidget(loc_btn)
-        if item.is_stale:
-            hint = QLabel("路径已失效：可重新定位或按当前修改重新生成", row)
-            hint.setObjectName("statusWarning")
-            hint.setWordWrap(True)
-            buttons.addWidget(hint, 1)
-        buttons.addStretch(1)
-        layout.addLayout(buttons)
-        self._rows_layout.addWidget(row)
-
-    def _clear_rows(self) -> None:
-        while self._rows_layout.count():
-            item = self._rows_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
 
     def clear(self) -> None:
         self._rounds = []
@@ -425,9 +553,11 @@ class ExportResultsView(QWidget):
         self._round_box.blockSignals(True)
         self._round_box.clear()
         self._round_box.blockSignals(False)
-        self._clear_rows()
+        self._path_generation += 1
+        self._update_rows(None)
         self._summary.setText("")
         self._warning.setText("")
+        self._open_directory_btn.hide()
         self._primary_btn.setVisible(False)
         self._copy_diag_btn.setVisible(False)
         self._more_btn.setVisible(False)
@@ -472,12 +602,7 @@ class ExportResultsView(QWidget):
     def _handle_primary_action(self) -> None:
         if self._current is None:
             return
-        if self._primary_action_kind == "open_word":
-            for item in self._current.formats:
-                if item.format == FORMAT_DOCX and item.can_open:
-                    self._open_format(item.format, item.path)
-                    return
-        elif self._primary_action_kind == "locate_problem":
+        if self._primary_action_kind == "locate_problem":
             loc = getattr(self._current, "primary_location", None)
             if loc:
                 target_path = loc.get("path") or loc.get("relPath", "")

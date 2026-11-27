@@ -13,7 +13,8 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+import os
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -43,6 +44,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -73,6 +75,7 @@ from doc_tool.application.intake_contract import (
     ExportScope,
     TemplateSelection,
     format_label,
+    fresh_output_path,
     sha256_file,
 )
 from doc_tool.application.export_template import (
@@ -174,6 +177,14 @@ def describe_request(request: ExportRequest, *, total_chapters: int = 0) -> str:
     )
 
 
+@dataclass(frozen=True)
+class ExportDraftState:
+    request: ExportRequest
+    source_choice: str
+    chapter_count: int
+    filename: str
+
+
 class ExportSettingsDialog(QDialog):
     """导出设置：基础字段可直接提交，高级区折叠。"""
 
@@ -202,6 +213,9 @@ class ExportSettingsDialog(QDialog):
         project_heading_styles: Optional[Dict[int, str]] = None,
         project_body_style: str = "",
         template_library_factory: Optional[Callable[..., Any]] = None,
+        compact: bool = False,
+        default_destination: str = "",
+        check_conflicts: Optional[Callable[..., Sequence[Dict[str, Any]]]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -209,6 +223,10 @@ class ExportSettingsDialog(QDialog):
         self.resize(960, 680)
         self.setMinimumSize(620, 520)
         self._project_root = str(project_root or "")
+        self._compact_session = compact
+        self._default_destination = str(default_destination or destination or "")
+        self._refresh_default = bool(refresh_default)
+        self._check_conflicts = check_conflicts
         self._chapters = list(
             selectable_chapters if selectable_chapters is not None else (chapters or [])
         )
@@ -268,13 +286,21 @@ class ExportSettingsDialog(QDialog):
         splitter.setObjectName("exportSettingsSplitter")
         splitter.setChildrenCollapsible(False)
         splitter.setHandleWidth(8)
-        outer_layout.addWidget(splitter, 1)
+        self._details_splitter = splitter
+        self._views = None
+        if compact:
+            self._views = QStackedWidget(self)
+            self._views.addWidget(splitter)
+            outer_layout.addWidget(self._views, 1)
+        else:
+            outer_layout.addWidget(splitter, 1)
 
         left_scroll = QScrollArea(splitter)
         left_scroll.setObjectName("exportLeftScrollArea")
         left_scroll.setFrameShape(QFrame.Shape.NoFrame)
         left_scroll.setWidgetResizable(True)
-        left_scroll.setMinimumWidth(338)
+        left_scroll.setMinimumWidth(0 if compact else 338)
+        self._left_scroll = left_scroll
         left_content = QWidget(left_scroll)
         left_content.setObjectName("exportLeftContent")
         left_layout = QVBoxLayout(left_content)
@@ -512,18 +538,11 @@ class ExportSettingsDialog(QDialog):
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
         self._source_combo.setMinimumContentsLength(10)
-        if self._conflicts:
-            self._source_combo.addItem("请选择内容来源（检测到外部与窗口修改冲突）", "")
-            self._source_combo.addItem("采用窗口修改（未纳入外部磁盘修改）", SOURCE_MODE_CURRENT_BUFFER)
-            self._source_combo.addItem("采用磁盘修改（未纳入窗口未保存修改）", SOURCE_MODE_SAVED)
-            self._source_combo.setCurrentIndex(0)
-        else:
-            self._source_combo.addItem("当前编辑内容（含未保存修改）", SOURCE_MODE_CURRENT_BUFFER)
-            self._source_combo.addItem("已保存版本", SOURCE_MODE_SAVED)
-            if self._unsaved_count == 0:
-                idx = self._source_combo.findData(SOURCE_MODE_SAVED)
-                if idx >= 0:
-                    self._source_combo.setCurrentIndex(idx)
+        self._populate_source_choices(
+            "" if self._conflicts else (
+                SOURCE_MODE_CURRENT_BUFFER if compact or self._unsaved_count else SOURCE_MODE_SAVED
+            )
+        )
         self._source_combo.currentIndexChanged.connect(self._on_source_changed)
         source_col.addWidget(self._source_combo)
         self._source_hint = QLabel("", source_container)
@@ -886,10 +905,224 @@ class ExportSettingsDialog(QDialog):
         self._buttons.accepted.connect(self._on_submit)
         outer_layout.addWidget(self._buttons)
         self._buttons.rejected.connect(self.reject)
+        self._submit_btn.setDefault(True)
+        if compact:
+            self._build_compact_confirmation(outer_layout)
 
         self._on_scope_changed(0)
         self._sync_template_controls()
         self._refresh_summary()
+        if compact:
+            self._set_confirmation_view(True)
+
+    def _populate_source_choices(self, choice: str) -> None:
+        combo = self._source_combo
+        previous = combo.blockSignals(True)
+        combo.clear()
+        if self._conflicts:
+            combo.addItem("内容冲突，请选择来源", "")
+            combo.addItem("采用窗口修改", SOURCE_MODE_CURRENT_BUFFER)
+            combo.addItem("采用磁盘修改", SOURCE_MODE_SAVED)
+        else:
+            combo.addItem("当前编辑内容", SOURCE_MODE_CURRENT_BUFFER)
+            combo.addItem("已保存版本", SOURCE_MODE_SAVED)
+        combo.setCurrentIndex(max(0, combo.findData(choice)))
+        combo.blockSignals(previous)
+
+    def _build_compact_confirmation(self, outer_layout) -> None:
+        self._compact_page = QWidget(self)
+        self._compact_page.setObjectName("exportQuickConfirmation")
+        self._views.addWidget(self._compact_page)
+        form = QFormLayout(self._compact_page)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+
+        def summary_row(label, action, callback):
+            row = QWidget(self._compact_page)
+            layout = QHBoxLayout(row)
+            layout.setContentsMargins(0, 0, 0, 0)
+            value = QLabel(row)
+            value.setTextFormat(Qt.TextFormat.PlainText)
+            value.setWordWrap(True)
+            value.setMinimumWidth(160)
+            layout.addWidget(value, 1)
+            button = QPushButton(action, row)
+            button.setAutoDefault(False)
+            button.clicked.connect(callback)
+            layout.addWidget(button)
+            form.addRow(label, row)
+            return value
+
+        self._compact_scope = summary_row("范围", "改选章节…", self._focus_chapter_settings)
+        source = QWidget(self._compact_page)
+        source_layout = QHBoxLayout(source)
+        source_layout.setContentsMargins(0, 0, 0, 0)
+        self._compact_source = QComboBox(source)
+        self._compact_source.setObjectName("exportQuickSource")
+        source_layout.addWidget(self._compact_source, 1)
+        self._compact_conflict_options = QButtonGroup(source)
+        self._compact_conflict_buttons = {}
+        for key, caption in (
+            (SOURCE_MODE_CURRENT_BUFFER, "采用窗口修改"),
+            (SOURCE_MODE_SAVED, "采用磁盘修改"),
+        ):
+            button = QPushButton(caption, source)
+            button.setCheckable(True)
+            button.setAutoDefault(False)
+            button.clicked.connect(
+                lambda _, mode=key: self._select_combo_data(self._source_combo, mode)
+            )
+            self._compact_conflict_options.addButton(button)
+            self._compact_conflict_buttons[key] = button
+            source_layout.addWidget(button)
+        form.addRow("内容", source)
+        self._compact_source_hint = QLabel(self._compact_page)
+        self._compact_source_hint.setWordWrap(True)
+        self._compact_source_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self._compact_source_hint.setObjectName("statusMuted")
+        form.addRow("", self._compact_source_hint)
+        self._compact_template = summary_row("模板", "更换模板…", self._focus_template_settings)
+
+        output = QWidget(self._compact_page)
+        output_layout = QVBoxLayout(output)
+        output_layout.setContentsMargins(0, 0, 0, 0)
+        self._compact_name = QLineEdit(output)
+        self._compact_name.setObjectName("exportQuickFilename")
+        self._compact_name.setToolTip("编辑自定义文件名，留空时自动命名")
+        output_layout.addWidget(self._compact_name)
+        directory_row = QHBoxLayout()
+        self._compact_destination = QLineEdit(output)
+        self._compact_destination.setObjectName("exportQuickDestination")
+        directory_row.addWidget(self._compact_destination, 1)
+        choose = QPushButton("改目录…", output)
+        choose.setAutoDefault(False)
+        choose.clicked.connect(self._pick_destination)
+        directory_row.addWidget(choose)
+        output_layout.addLayout(directory_row)
+        form.addRow("输出", output)
+
+        self._compact_source.currentIndexChanged.connect(
+            lambda index: self._source_combo.setCurrentIndex(index)
+        )
+        self._compact_destination.textChanged.connect(self._destination_entry.setText)
+        self._compact_name.textChanged.connect(self._name_entry.setText)
+        self._toggle_details = QPushButton(self)
+        self._toggle_details.setObjectName("exportToggleDetails")
+        self._toggle_details.setAutoDefault(False)
+        self._toggle_details.clicked.connect(
+            lambda: self._set_confirmation_view(self._views.currentWidget() is not self._compact_page)
+        )
+        outer_layout.insertWidget(1, self._toggle_details, alignment=Qt.AlignmentFlag.AlignLeft)
+
+    def _focus_chapter_settings(self) -> None:
+        self._set_confirmation_view(False, focus=False)
+        self._select_combo_data(self._scope_combo, SCOPE_CHAPTERS)
+        self._chapter_search.setFocus()
+
+    def _focus_template_settings(self) -> None:
+        self._set_confirmation_view(False, focus=False)
+        self._left_scroll.ensureWidgetVisible(self._template_card, 0, 0)
+        self._template_mode_buttons[self.template_kind()].setFocus()
+
+    def _set_confirmation_view(self, compact: bool, *, focus: bool = True) -> None:
+        page = self._compact_page if compact else self._details_splitter
+        self._views.setCurrentWidget(page)
+        other = self._details_splitter if compact else self._compact_page
+        other.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        page.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self._toggle_details.setText("详细设置（多格式、选章、排版）…" if compact else "← 返回简洁确认")
+        self.setWindowTitle("导出 Word" if compact else "导出设置")
+        available = (self.parentWidget() or self).screen().availableGeometry()
+        width = min(560 if compact else 960, int(available.width() * 0.92))
+        limit_height = int(available.height() * 0.88)
+        self.setMinimumSize(0, 0)
+        self.layout().activate()
+        height = min(self.sizeHint().height() if compact else 680, limit_height)
+        self.resize(width, height)
+        if self.isVisible():
+            frame = self.frameGeometry()
+            frame.moveCenter(available.center())
+            self.move(frame.topLeft())
+        if focus and compact:
+            self._submit_btn.setFocus()
+        self._refresh_summary()
+
+    def _advanced_custom_labels(self, request: ExportRequest) -> List[str]:
+        """简洁确认页不显示的高级字段一旦偏离默认值，就在这里点名，避免静默提交。"""
+        layout = dict(request.layout or {})
+        labels: List[str] = []
+        if request.strict:
+            labels.append("严格模式")
+        if request.layout_profile != MODE_TEMPLATE:
+            labels.append("正文自适应排版")
+        if str(layout.get("image_width") or "auto-width") != "auto-width":
+            labels.append("图片原始宽度")
+        if str(layout.get("table_width") or TABLE_KEEP) != TABLE_KEEP:
+            labels.append("表格列宽适配")
+        if layout.get("repeat_header"):
+            labels.append("表头跨页重复")
+        if layout.get("allow_row_split") is False:
+            labels.append("禁止行跨页")
+        if layout.get("page_break_before_chapter"):
+            labels.append("章前分页")
+        landscape = list(layout.get("landscape_chapters") or [])
+        if landscape:
+            labels.append("横向页面 {0} 章".format(len(landscape)))
+        if bool(request.refresh) != bool(getattr(self, "_refresh_default", True)):
+            labels.append("字段刷新" if request.refresh else "关闭字段刷新")
+        if request.include_original:
+            labels.append("纳入原件")
+        if request.variant_id:
+            labels.append("文档变体")
+        return labels
+
+    def _update_compact_draft(self, draft: ExportDraftState) -> None:
+        request = draft.request
+        scope = request.scope
+        self._compact_scope.setText(
+            "请选择章节" if scope.kind == SCOPE_CHAPTERS and not scope.chapters
+            else scope.describe(draft.chapter_count)
+        )
+        self._compact_template.setText(request.effective_template_selection().display_label())
+        self._compact_source_hint.setText(self._source_hint.text())
+        self._compact_source.setVisible(not self._conflicts)
+        self._compact_conflict_options.setExclusive(False)
+        self._sync_segmented_buttons(self._compact_conflict_buttons, draft.source_choice)
+        self._compact_conflict_options.setExclusive(True)
+        for button in self._compact_conflict_buttons.values():
+            button.setVisible(bool(self._conflicts))
+        if self._compact_source.count() != self._source_combo.count():
+            blocked = self._compact_source.blockSignals(True)
+            self._compact_source.clear()
+            for index in range(self._source_combo.count()):
+                self._compact_source.addItem(self._source_combo.itemText(index))
+            self._compact_source.blockSignals(blocked)
+        for widget, value in (
+            (self._compact_source, self._source_combo.currentIndex()),
+            (self._compact_name, self._name_entry.text()),
+            (self._compact_destination, self._destination_entry.text()),
+        ):
+            blocked = widget.blockSignals(True)
+            if widget is self._compact_source:
+                widget.setCurrentIndex(value)
+            else:
+                widget.setText(value)
+            widget.blockSignals(blocked)
+        self._compact_name.setPlaceholderText(draft.filename or "按文档编号、名称和版本命名")
+        self._compact_name.setToolTip(draft.filename or "留空时自动命名")
+        advanced = self._advanced_custom_labels(request)
+        custom = (
+            scope.kind != SCOPE_PROJECT or request.formats != [FORMAT_DOCX]
+            or request.effective_template_selection().kind != TEMPLATE_KIND_PROJECT
+            or draft.source_choice == SOURCE_MODE_SAVED or bool(request.output_name)
+            or bool(advanced)
+        )
+        compact_visible = self._views.currentWidget() is self._compact_page
+        self._summary.setVisible(not compact_visible or custom)
+        if compact_visible and advanced:
+            self._summary.setText(
+                self._summary.text() + "\n已自定义：" + "、".join(advanced)
+            )
+        self._submit_btn.setEnabled(bool(draft.source_choice))
 
     # --- 小工具 ---
 
@@ -1324,6 +1557,9 @@ class ExportSettingsDialog(QDialog):
                 project_heading_styles=self._project_heading_styles,
                 project_body_style=self._project_body_style,
             )
+            from doc_tool.application.export_template import inspect_template_body_content
+
+            body_info = inspect_template_body_content(cand)
             tpl_sha = sha256_file(cand)
         except Exception as exc:
             if show_errors:
@@ -1350,9 +1586,14 @@ class ExportSettingsDialog(QDialog):
             self._template_mode_combo.setCurrentIndex(idx)
             self._template_mode_combo.blockSignals(False)
         notes = list(compat.get("warnings") or [])
-        status_msg = "已选用模板：{0}（H1={1}）".format(
-            cand.name, sel.heading_styles.get(1, "Heading1")
-        )
+        if body_info.has_body_content:
+            status_msg = "已选用模板：{0}（含原正文，导出时将自动清除旧正文仅保留模板；H1={1}）".format(
+                cand.name, sel.heading_styles.get(1, "Heading1")
+            )
+        else:
+            status_msg = "已选用模板：{0}（H1={1}）".format(
+                cand.name, sel.heading_styles.get(1, "Heading1")
+            )
         if notes:
             status_msg += "；" + "；".join(notes[:2])
         self._set_template_status(status_msg, tone="success")
@@ -2018,6 +2259,7 @@ class ExportSettingsDialog(QDialog):
 
     def _refresh_summary(self, *_args) -> None:
         request = self.request()
+        filename = ""
         self._summary.setText(
             "本次将提交：{0}".format(describe_request(request, total_chapters=len(self._chapters)))
         )
@@ -2033,6 +2275,8 @@ class ExportSettingsDialog(QDialog):
                         custom = custom[:-5].strip()
                     if custom:
                         filename = custom + ".docx"
+                if self._compact_session and filename and request.destination:
+                    filename = fresh_output_path(Path(request.destination) / filename).name
                 self._filename_preview.setText("Word 文件名：" + filename)
                 self._summary.setText(self._summary.text() + "\nWord 文件名：" + filename)
             except Exception as exc:
@@ -2073,6 +2317,9 @@ class ExportSettingsDialog(QDialog):
             self._source_hint.setText("当前没有未保存修改：两种来源内容一致。")
         source_tone = "warning" if (self._conflicts or (self.source_mode() == SOURCE_MODE_SAVED and self._unsaved_count)) else "neutral"
         self._apply_dynamic_prop(self._source_hint, "statusTone", source_tone)
+        if self._views is not None and hasattr(self, "_compact_page"):
+            self._draft = ExportDraftState(request, self.source_mode(), len(self._chapters), filename)
+            self._update_compact_draft(self._draft)
 
         kind = self.scope_kind()
         total_chapters = len(self._chapters)
@@ -2102,9 +2349,9 @@ class ExportSettingsDialog(QDialog):
                 self._apply_dynamic_prop(self._chapter_hint, "statusTone", "neutral")
             elif total_chapters:
                 self._chapter_hint.setText(
-                    "已选 0 / {0} 章（请至少选择一章；若不选择任何章节，提交时将按整份文档回退）。".format(
-                        total_chapters
-                    )
+                    (f"已选 0 / {total_chapters} 章，请至少选择一章。"
+                     if self._compact_session else
+                     f"已选 0 / {total_chapters} 章（提交时将按整份文档回退）。")
                 )
                 self._apply_dynamic_prop(self._chapter_hint, "statusTone", "warning")
         elif kind == SCOPE_CURRENT_CHAPTER:
@@ -2123,6 +2370,7 @@ class ExportSettingsDialog(QDialog):
         self._error_label.setText("")
         candidates = [
             getattr(self, "_destination_entry", None),
+            getattr(self, "_compact_destination", None),
             getattr(self, "_name_entry", None),
             getattr(self, "_scope_combo", None),
             getattr(self, "_source_combo", None),
@@ -2156,7 +2404,37 @@ class ExportSettingsDialog(QDialog):
                 pass
 
     def _on_submit(self) -> None:
+        if self._request is not None:
+            return
         self._clear_errors()
+        if self._compact_session:
+            draft = self._draft
+            if draft.request.scope.kind == SCOPE_CHAPTERS and not draft.request.scope.chapters:
+                self._set_field_error(None, "请在「改选章节」中至少选择一章。")
+                return
+            requested = str(draft.request.destination or self._default_destination)
+            if requested:
+                target = Path(requested)
+                # 不存在的目录交给服务端 resolve_export_directory 按设计 mkdir/回退；
+                # 这里只拦截相对路径、同名的已存在文件与已存在但不可写的目录。
+                if (
+                    not target.is_absolute()
+                    or (target.exists() and not target.is_dir())
+                    or (target.is_dir() and not os.access(target, os.W_OK))
+                ):
+                    self._set_field_error(
+                        self._compact_destination if self._views.currentWidget() is self._compact_page
+                        else self._destination_entry,
+                        "输出目录不可用，请选择一个可写目录。",
+                    )
+                    return
+            if self._check_conflicts is not None:
+                conflicts = list(self._check_conflicts(draft.request.scope))
+                if conflicts != self._conflicts:
+                    previous = draft.source_choice
+                    self._conflicts = conflicts
+                    self._populate_source_choices("" if conflicts else previous or SOURCE_MODE_CURRENT_BUFFER)
+                    self._on_source_changed()
         if self._template_runner is not None and self._template_runner.is_running:
             self._set_field_error(
                 self._cancel_template_task_btn,

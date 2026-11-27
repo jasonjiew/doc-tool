@@ -1584,6 +1584,113 @@ def qn_attr(tag: str) -> str:
     return _qn(tag)
 
 
+def _normalize_standard_table_style(
+    el,
+    document_type: str,
+    style: Optional[str],
+    widths: List[int],
+    tw_type: str,
+    tw_w: int,
+    trh: Optional[str],
+    fm: Dict,
+) -> Tuple[Optional[str], List[int], str, int, Optional[str], Dict]:
+    """智能对齐标准文档表格规范：
+
+    1. 两列功能卡片表（含“功能编号/用户需求编号/功能描述/模块名称”等）：
+       自动套用标准功能卡片表样式（style=43/45，tw=9859，cols=1810,8049）。
+    2. 五列需求验收表（“需求标识/描述/数据类型/输入限制/验收标准”）：
+       自动套用标准 5 列验收表样式（cols=1792,1665,1620,2303,2474）。
+    3. 兜底补齐：若列宽缺失（如 Word 省略 tblGrid），由单元格宽度或等分宽度自动补齐，
+       避免生成无效的 ``cols=``。
+    """
+    rows_text: List[List[str]] = []
+    for tr in el.findall(_qn("tr")):
+        row: List[str] = []
+        for tc in tr.findall(_qn("tc")):
+            cell_txt = "".join(_para_text(p) for p in tc.findall(_qn("p"))).strip()
+            row.append(cell_txt)
+        if row:
+            rows_text.append(row)
+
+    if not rows_text:
+        return style, widths, tw_type, tw_w, trh, fm
+
+    max_cols = max(len(r) for r in rows_text)
+
+    # 1. 判定两列功能卡片表：必须命中“功能编号/需求编号”等表头，或至少命中两个特征词；
+    #    仅含“输入/输出/业务规则”等泛化词的两列表格不再误套标准功能卡片样式。
+    if max_cols == 2 and len(rows_text) >= 1:
+        first_col_texts = [r[0] for r in rows_text if len(r) >= 1]
+        feature_keywords = (
+            "功能编号", "用户需求编号", "功能描述", "功能名称", "模块编号",
+            "模块名称", "设计编号", "关联设计编号", "业务规则", "前置条件",
+            "后置条件", "输入", "输出", "处理流程", "算法说明",
+        )
+        feature_header_markers = (
+            "功能编号", "用户需求编号", "模块编号", "设计编号", "关联设计编号",
+        )
+        has_feature_header = bool(first_col_texts) and any(
+            marker in first_col_texts[0] for marker in feature_header_markers
+        )
+        matched_keywords = {
+            kw
+            for kw in feature_keywords
+            for cell in first_col_texts
+            if kw in cell
+        }
+        is_feature_table = has_feature_header or len(matched_keywords) >= 2
+        if is_feature_table:
+            generic_styles = ("", "TableGrid", "NormalTable", "TableNormal", "None", "a3")
+            if style is None or style in generic_styles:
+                style = "45" if document_type == "design" else "43"
+            widths = [1810, 8049]
+            tw_type = "dxa"
+            tw_w = 9859
+            trh = trh or "553"
+            if fm.get("cm") is None:
+                fm["cm"] = ("0", "108", "0", "108")
+            if fm.get("ind") is None:
+                fm["ind"] = ("0", "dxa")
+            if fm.get("lay") is None:
+                fm["lay"] = "autofit"
+            if fm.get("bd") is None:
+                fm["bd"] = "single:auto:4:0"
+            if fm.get("va") is None:
+                fm["va"] = "center"
+            return style, widths, tw_type, tw_w, trh, fm
+
+    # 2. 判定五列需求验收表
+    if max_cols == 5 and len(rows_text) >= 1:
+        header = [c.strip() for c in rows_text[0]]
+        if "需求标识" in header[0] and ("描述" in header[1] or "验收标准" in header[-1]):
+            generic_styles = ("", "TableGrid", "NormalTable", "TableNormal", "None", "a3")
+            if style is None or style in generic_styles:
+                style = "43"
+            if not widths or len(widths) != 5:
+                widths = [1792, 1665, 1620, 2303, 2474]
+            tw_type = tw_type or "auto"
+            tw_w = tw_w if tw_type != "auto" else 0
+            trh = trh or "485"
+            if fm.get("cm") is None:
+                fm["cm"] = ("0", "108", "0", "108")
+            if fm.get("ind") is None:
+                fm["ind"] = ("0", "dxa")
+            if fm.get("lay") is None:
+                fm["lay"] = "fixed"
+            if fm.get("bd") is None:
+                fm["bd"] = "single:auto:4:0"
+            if fm.get("va") is None:
+                fm["va"] = "center"
+            return style, widths, tw_type, tw_w, trh, fm
+
+    # 3. 兜底补齐：若 widths 仍为空，按列数等分，避免出现 cols= 空串
+    if not widths and max_cols > 0:
+        base_w = tw_w if (tw_w and tw_w > 0) else 9000
+        widths = [max(int(base_w / max_cols), 500)] * max_cols
+
+    return style, widths, tw_type, tw_w, trh, fm
+
+
 def _emit_table(
     el,
     tables_dir,
@@ -1602,6 +1709,9 @@ def _emit_table(
             style, widths, tw_type, tw_w = _table_meta(el)
             trh = _table_trh_mode(el)
             fm = _table_fmt_meta(el)
+            style, widths, tw_type, tw_w, trh, fm = _normalize_standard_table_style(
+                el, document_type, style, widths, tw_type, tw_w, trh, fm
+            )
             w_str = ",".join(str(w) for w in widths)
             trh_str = " trh={0}".format(trh) if trh else ""
             extra = []
@@ -1751,7 +1861,20 @@ def _find_anchor_line(lines, anchor: str, claimed: set):
 def _table_is_simple(tbl) -> bool:
     for node in tbl.iter():
         ln = etree.QName(node).localname
-        if ln in ("gridSpan", "vMerge", "drawing", "pict", "imagedata"):
+        if ln == "gridSpan":
+            val = node.get(_qn("val")) or node.get("val")
+            try:
+                if val is not None and int(val) <= 1:
+                    continue
+            except (ValueError, TypeError):
+                pass
+            return False
+        if ln == "vMerge":
+            val = node.get(_qn("val")) or node.get("val")
+            if val == "none":
+                continue
+            return False
+        if ln in ("drawing", "pict", "imagedata"):
             return False
     if tbl.find(".//" + _qn("tbl")) is not None:
         return False
@@ -1828,6 +1951,19 @@ def _table_meta(el) -> Tuple[Optional[str], List[int], str, int]:
                 widths.append(int(v) if v else 0)
             except (ValueError, TypeError):
                 widths.append(0)
+    if not widths:
+        first_tr = el.find(_qn("tr"))
+        if first_tr is not None:
+            for tc in first_tr.findall(_qn("tc")):
+                tcPr = tc.find(_qn("tcPr"))
+                if tcPr is not None:
+                    tcW = tcPr.find(_qn("tcW"))
+                    if tcW is not None:
+                        v = tcW.get(_qn("w"))
+                        try:
+                            widths.append(int(v) if v else 0)
+                        except (ValueError, TypeError):
+                            pass
     return style, widths, tw_type or "dxa", tw_w
 
 

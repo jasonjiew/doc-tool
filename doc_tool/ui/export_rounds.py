@@ -17,6 +17,7 @@ UI 包 UI-C 的纯逻辑层（无 Qt 依赖，可直接单测）：
 from __future__ import annotations
 
 from doc_tool.domain.export_diagnostics import ExportDiagnostics
+from doc_tool.application.project_export import EXPORT_HISTORY_LIMIT
 
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,7 +34,7 @@ from doc_tool.application.intake_contract import (
 )
 
 #: 单项目保留的历史轮次上限（足够回看，不无限增长）。
-DEFAULT_ROUND_LIMIT = 12
+DEFAULT_ROUND_LIMIT = EXPORT_HISTORY_LIMIT
 
 
 def _status_label(status: str) -> str:
@@ -53,6 +54,7 @@ class RoundFormatView:
     failed_stage: str = ""
     error_code: str = ""
     locations: List[Dict[str, Any]] = field(default_factory=list)
+    path_available: Optional[bool] = None
 
     @property
     def label(self) -> str:
@@ -60,17 +62,23 @@ class RoundFormatView:
 
     @property
     def status_text(self) -> str:
-        return _status_label(self.status)
+        return "正在生成…" if self.status == "in-progress" else _status_label(self.status)
 
     @property
     def can_open(self) -> bool:
         """是否可立即打开：状态可用且路径仍是真实文件。"""
-        return bool(self.usable and self.path and Path(self.path).is_file())
+        return bool(self.usable and self.path and self.file_available)
+
+    @property
+    def file_available(self) -> bool:
+        if self.path_available is not None:
+            return self.path_available
+        return bool(self.path and Path(self.path).is_file())
 
     @property
     def is_stale(self) -> bool:
         """曾经可用但路径已失效（被移动/删除）：需要重新定位或重新生成。"""
-        return bool(self.usable and self.path and not Path(self.path).is_file())
+        return bool(self.usable and self.path and not self.file_available)
 
     def describe(self) -> str:
         if self.can_open:
@@ -112,6 +120,8 @@ class ExportRoundView:
     locations: List[Dict[str, Any]] = field(default_factory=list)
     template_selection: Optional[TemplateSelection] = None
     template_label: str = ""
+    source_branch: str = ""
+    document_version: str = ""
 
     @property
     def diagnostics_markdown(self) -> str:
@@ -174,11 +184,15 @@ class ExportRoundView:
         )
 
     def summary_line(self) -> str:
-        return "第 {0} 轮 · {1} · {2}".format(
+        label = "第 {0} 轮 · {1} · {2}".format(
             self.round_id[-6:] if self.round_id else "-",
             self.scope_text or "整份文档",
             "当前编辑内容" if self.source_mode == "current-buffer" else "已保存版本",
         )
+        facts = [self.created_at.replace("T", " ")[:16], self.source_branch]
+        if self.document_version:
+            facts.append(f"v{self.document_version}")
+        return " · ".join(filter(None, (*facts, label)))
 
 
 def round_view_from_report(report) -> ExportRoundView:
@@ -229,6 +243,8 @@ def round_view_from_report(report) -> ExportRoundView:
         round_id=str(getattr(report, "roundId", "") or ""),
         capture_id=str(getattr(report, "captureId", "") or ""),
         created_at=str(getattr(report, "createdAt", "") or ""),
+        source_branch=str(getattr(report, "sourceBranch", "") or ""),
+        document_version=str(getattr(report, "documentVersion", "") or ""),
         project_root=str(getattr(report, "projectRoot", "") or ""),
         source_mode=str(getattr(report, "sourceMode", "") or ""),
         scope_text=scope_text,
@@ -239,7 +255,7 @@ def round_view_from_report(report) -> ExportRoundView:
         unsaved_chapters=[
             str(item) for item in getattr(report, "unsavedChapters", None) or []
         ],
-        index_path=str(getattr(report, "indexPath", "") or ""),
+        index_path=str(getattr(report, "historyIndexPath", "") or getattr(report, "indexPath", "") or ""),
         docx_path=str(getattr(report, "docxPath", "") or ""),
         scope=ExportScope.from_dict(scope.to_dict()) if scope is not None and hasattr(scope, "to_dict") else None,
         execution_id=str(getattr(report, "executionId", "") or ""),

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -66,6 +67,7 @@ from doc_tool.domain.cancellation import CancellationToken
 #: 聚合索引文件名（写在导出目录）。
 INDEX_NAME = "export-result.json"
 INDEX_SCHEMA_VERSION = 1
+EXPORT_HISTORY_LIMIT = 12
 
 
 @dataclass
@@ -105,6 +107,8 @@ class ExportReport:
     diagnosticsMdPath: str = ""
     templateSelection: TemplateSelection = field(default_factory=TemplateSelection)
     templateHash: str = ""
+    historyIndexPath: str = ""
+    sourceBranch: str = ""
 
     # --- 查询 ---
 
@@ -202,6 +206,7 @@ class ExportReport:
             "diagnosticsMdPath": self.diagnosticsMdPath,
             "templateSelection": self.templateSelection.to_dict(),
             "templateHash": self.templateHash,
+            "sourceBranch": self.sourceBranch,
         }
 
     def to_dict(self) -> Dict[str, object]:
@@ -225,7 +230,59 @@ def write_export_index(report: ExportReport, destination: Optional[Path] = None)
     except OSError:
         shutil.move(str(tmp), str(target))
     report.indexPath = str(target)
+    try:
+        _record_export_history(report)
+    except OSError as exc:
+        report.warnings.append(f"本轮成果已生成，无法保存在项目历史中：{exc}")
     return target
+
+
+def _history_directory(project_root: str) -> Path:
+    from doc_tool.domain.paths import ProjectPaths
+
+    return ProjectPaths(Path(project_root)).state_dir / "export-rounds"
+
+
+def _record_export_history(report: ExportReport) -> None:
+    if not report.projectRoot or not report.roundId or report.readonlyProject:
+        return
+    from doc_tool.application.content.writer import atomic_write
+
+    directory = _history_directory(report.projectRoot)
+    directory.mkdir(parents=True, exist_ok=True)
+    name = hashlib.sha256(report.roundId.encode("utf-8")).hexdigest()
+    path = directory / (name + ".json")
+    atomic_write(path, json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    report.historyIndexPath = str(path)
+    for stale in _history_paths(directory)[EXPORT_HISTORY_LIMIT:]:
+        stale.unlink(missing_ok=True)
+
+
+def _history_paths(directory: Path) -> List[Path]:
+    stamped = []
+    for path in directory.glob("*.json"):
+        try:
+            stamped.append((path.stat().st_mtime_ns, path))
+        except FileNotFoundError:
+            continue
+    return [path for _, path in sorted(stamped, reverse=True)]
+
+
+def read_export_history(project_root: str) -> List[ExportReport]:
+    """Load the bounded project history, oldest first, keeping legacy indices readable."""
+    if not project_root:
+        return []
+    try:
+        paths = _history_paths(_history_directory(project_root))[:EXPORT_HISTORY_LIMIT]
+    except OSError:
+        return []
+    root_key = os.path.normcase(os.path.abspath(project_root))
+    history = []
+    for path in reversed(paths):
+        report = read_export_index(path)
+        if report and report.projectRoot and os.path.normcase(os.path.abspath(report.projectRoot)) == root_key:
+            history.append(report)
+    return history
 
 
 def read_export_index(path) -> Optional[ExportReport]:
@@ -277,6 +334,7 @@ def read_export_index(path) -> Optional[ExportReport]:
             data.get("templateSelection") or data.get("template_selection")
         ),
         templateHash=str(data.get("templateHash") or ""),
+        sourceBranch=str(data.get("sourceBranch") or ""),
     )
     return report
 
@@ -953,6 +1011,8 @@ def run_project_export(
     only_formats: Optional[Sequence[str]] = None,
     word_available: Optional[bool] = None,
     expected_hashes: Optional[Dict[str, str]] = None,
+    on_round_progress: Optional[Callable[[ExportReport], None]] = None,
+    source_branch: str = "",
 ) -> ExportReport:
     """执行一次统一出稿（多格式、同源、部分成功保留）。
 
@@ -1097,7 +1157,19 @@ def run_project_export(
     docx_path = _verified_docx_path(prior) if prior is not None and origin_known else ""
     # V4.0 40-D：本轮 Word 阶段事实（由 _run_docx 填充，缺项表示本轮未刷新/未知）。
     word_facts: Dict[str, object] = {}
+    report.sourceBranch = prior.sourceBranch if prior is not None else source_branch
 
+    def publish_progress() -> None:
+        if on_round_progress is None:
+            return
+        display = list(report.results)
+        display.extend(
+            FormatResult(format=fmt, status="in-progress")
+            for fmt in formats if report.result_for(fmt) is None
+        )
+        on_round_progress(replace(report, results=display, docxPath=docx_path))
+
+    publish_progress()
     for fmt in formats:
         previous = report.result_for(fmt)
         if cancel_token is not None:
@@ -1191,6 +1263,7 @@ def run_project_export(
             result.attempts = previous.attempts + 1
         report.results = [item for item in report.results if item.format != fmt]
         report.results.append(result)
+        publish_progress()
 
     report.docxPath = docx_path or (prior.docxPath if prior else "")
     # V4.0 40-D：阶段事实进入成果页/结果页，说明“卡在哪一步、是否已清理”。
@@ -1254,6 +1327,15 @@ def run_project_export(
         for loc in r.locations:
             if loc not in diag.locations:
                 diag.locations.append(loc)
+    if diag.failedStage in ("validate_pre", "validate_post") and report.snapshotWorkDir:
+        val_name = (
+            "{0}-validation-pre.md" if diag.failedStage == "validate_pre" else "{0}-validation.md"
+        ).format(report.documentType)
+        val_report = Path(report.snapshotWorkDir) / "logs" / val_name
+        if val_report.is_file():
+            ref = desensitize_path(str(val_report), str(project_root))
+            if ref and ref not in diag.reportRefs:
+                diag.reportRefs.append(ref)
     try:
         diag_dir = Path(destination) / "diagnostics" / exec_id
         if diag.save(diag_dir):

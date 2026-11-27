@@ -33,6 +33,7 @@ PINNED_PYSIDE = "PySide6==6.8.3"
 
 #: 高保真预览必需的 Qt 模块（任一缺失都会让构造直接失败）。
 REQUIRED_MODULES: Tuple[str, ...] = (
+    "PySide6.QtNetwork",
     "PySide6.QtWebEngineWidgets",
     "PySide6.QtWebEngineCore",
     "PySide6.QtWebChannel",

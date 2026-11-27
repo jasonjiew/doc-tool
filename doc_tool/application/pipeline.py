@@ -14,10 +14,11 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 # 进度回调类型：(stage, status, detail) -> None。后台线程内调用，
 # 实现方需自行线程安全地转发到 UI 线程（例如经队列）。可选参数：
@@ -786,10 +787,15 @@ def _project_reuse_resolver(paths, variables: Optional[Dict[str, str]] = None):
     return _counting_resolver
 
 
-def _validation_failure_lines(manifest, paths) -> "List[str]":
-    """读取校验报告里的失败行（供展开项目的结果说明使用）。"""
+def _validation_failure_lines(
+    manifest,
+    paths,
+    *,
+    report_path: Optional[Path] = None,
+) -> "List[str]":
+    """读取校验报告里的失败行。"""
     try:
-        report = paths.logs_dir / "{0}-validation.md".format(manifest.documentType)
+        report = report_path or (paths.logs_dir / "{0}-validation.md".format(manifest.documentType))
         text = report.read_text(encoding="utf-8")
     except (OSError, AttributeError):
         return []
@@ -798,6 +804,68 @@ def _validation_failure_lines(manifest, paths) -> "List[str]":
         for line in text.splitlines()
         if line.strip().startswith("- [FAIL]")
     ]
+
+
+_VALIDATION_MD_LOC_RE = re.compile(r"\(([^()\r\n]+?\.(?:md|markdown))(?::(\d+))?\)", re.IGNORECASE)
+
+
+def _validation_failure_locations(
+    failures: "Sequence[str]",
+    content_root: Optional[Path] = None,
+) -> "List[Dict[str, object]]":
+    """从校验失败摘要中提取结构化 Markdown 位置列表（去重并限制条数）。"""
+    locations: List[Dict[str, object]] = []
+    seen = set()
+    for failure in failures:
+        check_name = failure.split(" — ", 1)[0].strip()
+        for match in _VALIDATION_MD_LOC_RE.finditer(failure):
+            raw_path = match.group(1).strip()
+            line_str = match.group(2)
+            line_no = int(line_str) if line_str and line_str.isdigit() else None
+            key = (os.path.normcase(raw_path), line_no)
+            if key in seen:
+                continue
+            seen.add(key)
+            locations.append({
+                "path": raw_path,
+                "relPath": _relative_to(raw_path, content_root),
+                "line": line_no,
+                "message": check_name,
+                "hint": "",
+                "rule": "validation",
+            })
+            if len(locations) >= _MAX_LOCATIONS:
+                return locations
+    return locations
+
+
+def _validation_failure_details(
+    manifest,
+    paths,
+    *,
+    report_path: Path,
+    content_root: Optional[Path],
+    prefix: str,
+) -> "Tuple[str, Dict[str, object]]":
+    """生成校验失败阶段事件所需的摘要文本与结构化 metrics。"""
+    failures = _validation_failure_lines(manifest, paths, report_path=report_path)
+    metrics: Dict[str, object] = {}
+    if report_path.is_file():
+        metrics["reportPath"] = str(report_path)
+    if failures:
+        metrics["validationFailures"] = list(failures[:10])
+        locs = _validation_failure_locations(failures, content_root)
+        if locs:
+            metrics["locations"] = locs
+            if locs[0].get("relPath"):
+                metrics["rel_path"] = locs[0]["relPath"]
+            if locs[0].get("line") is not None:
+                metrics["line"] = locs[0]["line"]
+        summary = "；".join(failures[:2])
+        if len(summary) > 220:
+            summary = summary[:219] + "…"
+        return "{0}：{1}".format(prefix, summary), metrics
+    return prefix, metrics
 
 
 def _reuse_stage_detail(resolver) -> str:
@@ -1222,13 +1290,14 @@ def _run_pipeline_inner(
     result.events.append(StageEvent(STAGE_VALIDATE_PRE, "started"))
     log.info(STAGE_VALIDATE_PRE, "started")
     try:
+        pre_report_path = paths.logs_dir / "{0}-validation-pre.md".format(manifest.documentType)
         ok = validate_with_project(
             manifest,
             paths,
             output_override=str(temp_output),
             baseline=effective_baseline,
             require_refreshed=False,
-            report_override=str(paths.logs_dir / "{0}-validation-pre.md".format(manifest.documentType)),
+            report_override=str(pre_report_path),
             asset_overrides=asset_overrides,
             prepared_texts=prepared_texts,
             merge_policy=merge_policy,
@@ -1236,7 +1305,7 @@ def _run_pipeline_inner(
             chapter_order=effective_order,
         )
         expanded = int(getattr(reuse_resolver, "changed", 0) or 0)
-        failures = _validation_failure_lines(manifest, paths) if not ok and expanded else []
+        failures = _validation_failure_lines(manifest, paths, report_path=pre_report_path) if not ok and expanded else []
         baseline_checks = {"原 Word 与重建 Word 业务元素顺序/文本严格一致", "原 Word Heading 层次未改变"}
         only_baseline_changed = bool(failures) and all(
             line.split(" — ", 1)[0].strip() in baseline_checks for line in failures
@@ -1261,11 +1330,25 @@ def _run_pipeline_inner(
             ok = True
             validation_warned = True
         if not validation_warned:
-            result.events.append(StageEvent(
-                STAGE_VALIDATE_PRE,
-                "succeeded" if ok else "failed",
-                detail="校验通过" if ok else "校验未通过",
-            ))
+            if ok:
+                result.events.append(StageEvent(
+                    STAGE_VALIDATE_PRE, "succeeded", detail="校验通过",
+                ))
+            else:
+                fail_detail, fail_metrics = _validation_failure_details(
+                    manifest,
+                    paths,
+                    report_path=pre_report_path,
+                    content_root=content_root,
+                    prefix="校验未通过",
+                )
+                result.events.append(StageEvent(
+                    STAGE_VALIDATE_PRE,
+                    "failed",
+                    detail=fail_detail,
+                    metrics=fail_metrics,
+                    error_code=ValidationError.code,
+                ))
             log.info(STAGE_VALIDATE_PRE, "succeeded" if ok else "failed")
             _record_stage(STAGE_VALIDATE_PRE, "succeeded" if ok else "failed")
         if not ok:
@@ -1440,11 +1523,26 @@ def _run_pipeline_inner(
                 chapter_scope=effective_scope or None,
                 chapter_order=effective_order,
             )
-            result.events.append(StageEvent(
-                STAGE_VALIDATE_POST,
-                "succeeded" if ok else "failed",
-                detail="刷新后校验通过" if ok else "刷新后校验未通过",
-            ))
+            if ok:
+                result.events.append(StageEvent(
+                    STAGE_VALIDATE_POST, "succeeded", detail="刷新后校验通过",
+                ))
+            else:
+                post_report_path = paths.logs_dir / "{0}-validation.md".format(manifest.documentType)
+                post_detail, post_metrics = _validation_failure_details(
+                    manifest,
+                    paths,
+                    report_path=post_report_path,
+                    content_root=content_root,
+                    prefix="刷新后校验未通过",
+                )
+                result.events.append(StageEvent(
+                    STAGE_VALIDATE_POST,
+                    "failed",
+                    detail=post_detail,
+                    metrics=post_metrics,
+                    error_code=ValidationError.code,
+                ))
             log.info(STAGE_VALIDATE_POST, "succeeded" if ok else "failed")
             _record_stage(STAGE_VALIDATE_POST, "succeeded" if ok else "failed")
             post_ok = ok

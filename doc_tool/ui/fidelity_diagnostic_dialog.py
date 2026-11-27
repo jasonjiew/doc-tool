@@ -93,6 +93,16 @@ class FidelityDiagnosticDialog(QDialog):
         self._btn_recheck.clicked.connect(self._recheck)
         buttons.addWidget(self._btn_recheck)
 
+        self._btn_open_app_dir = QPushButton("打开程序目录", self)
+        self._btn_open_app_dir.setToolTip("在资源管理器中打开当前应用的安装或运行目录")
+        self._btn_open_app_dir.clicked.connect(self._open_app_dir)
+        buttons.addWidget(self._btn_open_app_dir)
+
+        self._btn_run_diagnose = QPushButton("运行诊断脚本", self)
+        self._btn_run_diagnose.setToolTip("运行安装目录下的 diagnose.cmd 进行环境深度检测")
+        self._btn_run_diagnose.clicked.connect(self._run_diagnose_script)
+        buttons.addWidget(self._btn_run_diagnose)
+
         self._btn_open_dir = QPushButton("打开资源目录", self)
         self._btn_open_dir.clicked.connect(self._open_resource_dir)
         buttons.addWidget(self._btn_open_dir)
@@ -119,6 +129,47 @@ class FidelityDiagnosticDialog(QDialog):
         self._btn_install.setVisible(bool(report.can_install))
         self._btn_compat.setVisible(not report.compat_mode)
         self._btn_open_dir.setVisible(not self._resource_available())
+        self._btn_run_diagnose.setVisible(self._diagnose_script_path() is not None)
+
+    def _app_directory(self):
+        from pathlib import Path
+        if getattr(sys, "frozen", False):
+            return Path(sys.executable).resolve().parent
+        return Path(__file__).resolve().parent.parent.parent
+
+    def _diagnose_script_path(self):
+        from pathlib import Path
+        app_dir = self._app_directory()
+        candidates = [
+            app_dir / "diagnose.cmd",
+            app_dir / "packaging" / "portable" / "diagnose.cmd",
+            app_dir / "dist" / "diagnose.cmd",
+        ]
+        for c in candidates:
+            if c.is_file():
+                return c
+        return None
+
+    def _open_app_dir(self) -> None:
+        from pathlib import Path
+        target = self._app_directory()
+        if target.is_dir():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+            self._status.setText("已打开程序目录：{0}".format(target))
+        else:
+            self._status.setText("程序目录不存在：{0}".format(target))
+
+    def _run_diagnose_script(self) -> None:
+        script = self._diagnose_script_path()
+        if script and script.is_file():
+            import subprocess
+            try:
+                subprocess.Popen(f'start "DocTool 环境诊断" cmd /c "{script}"', shell=True)
+                self._status.setText("已在外部窗口启动 diagnose.cmd 诊断脚本。")
+            except Exception as exc:
+                self._status.setText("启动诊断脚本失败：{0}".format(exc))
+        else:
+            self._status.setText("未在安装目录或工程中找到 diagnose.cmd 脚本。")
 
     def _resource_available(self) -> bool:
         return (resource_directory() / "preview.html").is_file()

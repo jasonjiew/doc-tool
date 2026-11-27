@@ -50,6 +50,11 @@ from doc_tool.domain.ooxml import (
     resolve_heading_styles_from_xml,
     heading_style_usage,
 )
+from doc_tool.domain.split_rules import (
+    CLUSTER_CHAPTER_NUMERIC,
+    RULE_NUMBERING,
+    match_text_heading_rule,
+)
 from doc_tool.kernel_shared.toc_cache import _toc_fields
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -119,6 +124,18 @@ class WordTemplatePlan:
         return "保留前 {0} 个区块（封面/修订记录/目录等），自“{1}”起清除 {2} 个旧正文区块。".format(
             kept, target_label or f"块 #{self.cut_start_index + 1}", removed
         )
+
+
+@dataclass(frozen=True)
+class TemplateBodyInspection:
+    """只读探测已有模板是否仍包含可清除的正文章节内容。"""
+
+    has_body_content: bool
+    cut_start_index: Optional[int] = None
+    reason: str = "none"  # "first_heading1" | "fallback_heading" | "post_toc_heading" | "chapter_heading" | "none"
+    first_block_label: str = ""
+    removed_blocks: int = 0
+    heading_style_map: Dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -732,3 +749,137 @@ def analyze_template_style_compatibility(
         "changePlan": change_plan,
         "warnings": list(dict.fromkeys(warnings)),
     }
+
+
+def inspect_template_body_content(template_docx: Union[str, Path]) -> TemplateBodyInspection:
+    """检测已有 ``.docx`` 模板是否仍携带正文内容，并确定安全清除起点。
+
+    - 若存在非目录的 Word 标题段落（Heading 1~6 / outlineLvl），直接复用
+      ``default_body_start_index`` 给出的首个标题作为清除起点；
+    - 若全篇未定义/未使用 Word 标题样式，但在目录之后仍存在编号章节标题，
+      或存在顶层章节标题（如 ``第1章 ...``），也识别为含正文需要清除；
+    - 纯空白模板（仅含封面/修订记录/目录/样式）返回 ``has_body_content=False``。
+    """
+    tpl = Path(template_docx)
+    if not tpl.exists() or not tpl.is_file():
+        raise ExportTemplateError("所选模板文件不存在：{0}".format(tpl))
+    if tpl.suffix.lower() != ".docx":
+        raise ExportTemplateError("仅支持 .docx 模板文件：{0}".format(tpl.name))
+
+    try:
+        with read_docx_package(tpl) as package:
+            names = package.names
+            document_xml = package.read("word/document.xml")
+            styles_xml = package.read("word/styles.xml") if "word/styles.xml" in names else b""
+    except OOXMLSecurityError as exc:
+        raise ExportTemplateError(_format_security_error(tpl, exc)) from exc
+    except OSError as exc:
+        raise ExportTemplateError("读取模板文件失败：{0}".format(exc)) from exc
+
+    try:
+        root = parse_xml_safe(document_xml, "word/document.xml")
+    except OOXMLSecurityError as exc:
+        raise ExportTemplateError(_format_security_error(tpl, exc)) from exc
+
+    body = root.find(_qn("body"))
+    if body is None:
+        return TemplateBodyInspection(has_body_content=False)
+
+    children = normalize_template_body(body)
+    heading_style_map = _parse_heading_styles(styles_xml)
+
+    def _detected(cut_idx: int, reason_code: str) -> TemplateBodyInspection:
+        removed = sum(1 for el in children[cut_idx:] if _local_tag(el) != "sectPr")
+        label = _describe_body_block(
+            cut_idx, children[cut_idx], heading_style_map, is_toc=False
+        ).label
+        return TemplateBodyInspection(
+            has_body_content=True,
+            cut_start_index=cut_idx,
+            reason=reason_code,
+            first_block_label=label,
+            removed_blocks=removed,
+            heading_style_map=dict(heading_style_map),
+        )
+
+    _start_idx, cut_idx, reason = default_body_start_index(
+        children,
+        heading_style_map,
+        allow_missing_headings=True,
+    )
+    if reason in ("first_heading1", "fallback_heading") and cut_idx is not None:
+        return _detected(cut_idx, reason)
+
+    toc_indices = toc_element_indices(children)
+    if toc_indices:
+        max_toc = max(toc_indices)
+        for idx in range(max_toc + 1, len(children)):
+            if idx in toc_indices or _local_tag(children[idx]) != "p":
+                continue
+            txt = _para_text(children[idx]).strip()
+            if txt and match_text_heading_rule(txt, body_index=idx, rules=(RULE_NUMBERING,)) is not None:
+                return _detected(idx, "post_toc_heading")
+    else:
+        for idx, el in enumerate(children):
+            if _local_tag(el) != "p":
+                continue
+            txt = _para_text(el).strip()
+            if not txt:
+                continue
+            hit = match_text_heading_rule(txt, body_index=idx, rules=(RULE_NUMBERING,))
+            if (
+                hit is not None
+                and hit.level == 1
+                and hit.cluster == CLUSTER_CHAPTER_NUMERIC
+                and hit.prefix_token.lower().startswith(("第", "chapter"))
+            ):
+                return _detected(idx, "chapter_heading")
+
+    return TemplateBodyInspection(
+        has_body_content=False,
+        heading_style_map=dict(heading_style_map),
+    )
+
+
+def prepare_existing_template_docx(
+    source_docx: Union[str, Path],
+    destination_docx: Union[str, Path],
+) -> TemplateBodyInspection:
+    """将用户提供的已有 ``.docx`` 准备为可用导出模板，自动剥离原文档正文。
+
+    - 若检测到文档内含正文章节，在副本 ``destination_docx`` 中自清除起点起剥离旧正文，
+      清理目录缓存与孤立辅助部件/媒体，仅保留封面、修订表、目录域、页眉页脚与样式；
+    - 若已是干净模板（无正文），原样复制到 ``destination_docx``；
+    - 源文件永不被修改，输出副本确保可写。
+    """
+    src = Path(source_docx)
+    dst = Path(destination_docx)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    info = inspect_template_body_content(src)
+    if info.has_body_content and info.cut_start_index is not None:
+        try:
+            generate_template(
+                src,
+                dst,
+                heading_style_map=dict(info.heading_style_map),
+                allow_missing_headings=True,
+                cut_start_index=info.cut_start_index,
+                clean_auxiliary=True,
+                prune_unreferenced_media=True,
+            )
+        except OOXMLSecurityError as exc:
+            dst.unlink(missing_ok=True)
+            raise ExportTemplateError(_format_security_error(src, exc)) from exc
+        except ExportTemplateError:
+            dst.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            dst.unlink(missing_ok=True)
+            raise ExportTemplateError("清除模板原有正文失败：{0}".format(exc)) from exc
+    else:
+        shutil.copyfile(str(src), str(dst))
+    try:
+        os.chmod(str(dst), 0o666)
+    except OSError:
+        pass
+    return info
