@@ -17,6 +17,8 @@ XLSX/CSV → PDF 走后者）。
 
 from __future__ import annotations
 
+import io
+import re
 import csv
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -121,7 +123,9 @@ def _read_csv(source: Path) -> TableBook:
     sample = next((line for line in lines if line.strip()), "")
     if not sample:
         raise TableConvertError(details={"source": source.name})
-    reader = csv.reader(lines, delimiter=_sniff_delimiter(sample))
+    # StringIO 保留字段内的换行：Excel Alt+Enter 的多行单元格不能被
+    # splitlines() 先切断成多条记录。
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=_sniff_delimiter(sample))
     rows = [[_cell_text(cell) for cell in row] for row in reader if row]
     while rows and not any(rows[-1]):
         rows.pop()
@@ -155,9 +159,15 @@ def rows_to_xlsx(rows: List[List[str]], target: Path, sheet_name: str = "Sheet1"
     target.parent.mkdir(parents=True, exist_ok=True)
     workbook = Workbook()
     worksheet = workbook.active
-    worksheet.title = sheet_name[:31] or "Sheet1"
-    for row in rows:
-        worksheet.append(row)
+    # Excel 工作表名不允许 / \ ? * [ ] :，CSV 文件名可能含 [ ]；统一替换后再截断。
+    safe_title = re.sub(r"[\\/:*?\[\]]", "_", str(sheet_name or "")).strip()
+    worksheet.title = (safe_title or "Sheet1")[:31]
+    for row_index, row in enumerate(rows, start=1):
+        for column_index, value in enumerate(row, start=1):
+            cell = worksheet.cell(row=row_index, column=column_index, value=value)
+            # CSV 内容一律按文本写入，禁止 openpyxl 把 "=..." 推断成公式
+            # （既会改变用户数据，也是典型的公式注入入口）。
+            cell.data_type = "s"
     workbook.save(str(target))
 
 

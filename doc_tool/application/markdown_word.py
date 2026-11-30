@@ -18,7 +18,9 @@
 from __future__ import annotations
 
 import html as _html
+import os
 import re
+from urllib.parse import quote as _url_quote
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
@@ -106,13 +108,17 @@ def _fit_image_width(declared: Optional[Tuple[int, int]], path: Path) -> Optiona
 
 
 def _resolve_image(
-    raw: str, base_dir: Path, declared: Optional[Tuple[int, int]]
+    raw: str,
+    base_dir: Path,
+    declared: Optional[Tuple[int, int]],
+    *,
+    output_dir: Optional[Path] = None,
 ) -> Tuple[Optional[str], Optional[int]]:
-    """把 Markdown 里的图片引用解析成绝对 file URI + 显示宽度。
+    """把 Markdown 里的图片引用解析成 HTML 可用地址 + 显示宽度。
 
-    Word 导入 HTML 时按 HTML 文件所在位置解析相对路径，而 HTML 落在临时目录，
-    所以这里必须给绝对地址。远程图片原样交给 Word（内网环境通常拉不到，
-    由调用方的产物说明兜底）。
+    ``output_dir`` 为空时返回绝对 ``file://`` URI（Word 导入临时 HTML 时必须）；
+    给出 ``output_dir`` 时返回相对该目录的 POSIX 路径，供直接落盘的 HTML 使用，
+    这样 HTML 与 assets/图片一起拷走或共享后仍能显示。
     """
     if raw.startswith(("http://", "https://", "file:", "data:")):
         return raw, None
@@ -122,10 +128,17 @@ def _resolve_image(
     if not candidate.is_file():
         return None, None
     resolved = candidate.resolve()
-    return resolved.as_uri(), _fit_image_width(declared, resolved)
+    width = _fit_image_width(declared, resolved)
+    if output_dir is None:
+        return resolved.as_uri(), width
+    try:
+        relative = os.path.relpath(str(resolved), str(Path(output_dir).resolve()))
+    except (OSError, ValueError):
+        return resolved.as_uri(), width
+    return _url_quote(relative.replace("\\", "/"), safe="/:"), width
 
 
-def _inline(text: str, base_dir: Path) -> str:
+def _inline(text: str, base_dir: Path, output_dir: Optional[Path] = None) -> str:
     """行内元素：先摘行内代码占位，再转义，最后按序替换图片/链接/强调。
 
     图片 ``<img>`` 与链接 ``<a>`` 标签生成后要占位暂存——URL 里常见下划线
@@ -150,11 +163,13 @@ def _inline(text: str, base_dir: Path) -> str:
         declared = None
         if match.group(3) and match.group(4):
             declared = (int(match.group(3)), int(match.group(4)))
-        href, width = _resolve_image(match.group(2), base_dir, declared)
+        href, width = _resolve_image(match.group(2), base_dir, declared, output_dir=output_dir)
         if href is None:
             # 取不到图片：保留可见的替代文字，绝不静默丢内容。
             return "[{0}]".format(alt)
-        attrs = 'src="{0}" alt="{1}"'.format(_html.escape(href, quote=True), alt)
+        attrs = 'src="{0}" alt="{1}"'.format(
+            _html.escape(href, quote=True), _html.escape(alt, quote=True)
+        )
         if width:
             attrs += ' width="{0}"'.format(width)
         return _stash("<img {0}/>".format(attrs))
@@ -195,7 +210,9 @@ def _alignments(cells: Sequence[str]) -> List[str]:
     return out
 
 
-def _render_table(table_lines: Sequence[str]) -> str:
+def _render_table(
+    table_lines: Sequence[str], base_dir: Path, output_dir: Optional[Path] = None
+) -> str:
     header: List[str] = []
     body: List[List[str]] = []
     aligns: List[str] = []
@@ -215,7 +232,7 @@ def _render_table(table_lines: Sequence[str]) -> str:
     parts: List[str] = ["<table>"]
     parts.append("<thead><tr>")
     parts.extend(
-        "<th>{0}</th>".format(_inline(cell, Path())) for cell in header
+        "<th>{0}</th>".format(_inline(cell, base_dir, output_dir)) for cell in header
     )
     parts.append("</tr></thead>")
     if body:
@@ -225,14 +242,18 @@ def _render_table(table_lines: Sequence[str]) -> str:
             for index, cell in enumerate(row):
                 align = aligns[index] if index < len(aligns) else "left"
                 style = "" if align == "left" else ' style="text-align:{0}"'.format(align)
-                parts.append("<td{0}>{1}</td>".format(style, _inline(cell, Path())))
+                parts.append("<td{0}>{1}</td>".format(
+                    style, _inline(cell, base_dir, output_dir)
+                ))
             parts.append("</tr>")
         parts.append("</tbody>")
     parts.append("</table>")
     return "".join(parts)
 
 
-def _render_list(items: Sequence[_ListItem], base_dir: Path) -> str:
+def _render_list(
+    items: Sequence[_ListItem], base_dir: Path, output_dir: Optional[Path] = None
+) -> str:
     """渲染同层列表；比当前层更深的连续项作为上一项的嵌套列表递归下去。"""
     if not items:
         return ""
@@ -248,9 +269,9 @@ def _render_list(items: Sequence[_ListItem], base_dir: Path) -> str:
                 group.append(items[index])
                 index += 1
             # 嵌套块必然紧跟在刚输出的一个 <li>…</li> 之后。
-            out[-1] = out[-1][: -len("</li>")] + _render_list(group, base_dir) + "</li>"
+            out[-1] = out[-1][: -len("</li>")] + _render_list(group, base_dir, output_dir) + "</li>"
             continue
-        out.append("<li>{0}</li>".format(_inline(item.text, base_dir)))
+        out.append("<li>{0}</li>".format(_inline(item.text, base_dir, output_dir)))
         index += 1
     out.append("</{0}>".format(tag))
     return "".join(out)
@@ -268,8 +289,18 @@ def read_markdown_text(path: Path) -> str:
     return read_text_file(path)
 
 
-def markdown_to_word_html(md_text: str, base_dir: Path, title: str = "") -> str:
-    """把 Markdown 渲染成供 Word 导入的完整 HTML 文档（内嵌排版样式）。"""
+def markdown_to_word_html(
+    md_text: str,
+    base_dir: Path,
+    title: str = "",
+    *,
+    output_dir: Optional[Path] = None,
+) -> str:
+    """把 Markdown 渲染成完整 HTML 文档（内嵌排版样式）。
+
+    ``output_dir`` 为空时图片用绝对 file URI（交给 Word 导入临时 HTML）；
+    给出时用相对 ``output_dir`` 的路径，供直接落盘的 HTML 使用。
+    """
     base_dir = Path(base_dir)
     lines = md_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     body: List[str] = []
@@ -281,7 +312,7 @@ def markdown_to_word_html(md_text: str, base_dir: Path, title: str = "") -> str:
             text = " ".join(part.strip() for part in paragraph).strip()
             del paragraph[:]
             if text:
-                body.append("<p>{0}</p>".format(_inline(text, base_dir)))
+                body.append("<p>{0}</p>".format(_inline(text, base_dir, output_dir)))
 
     while index < len(lines):
         raw = lines[index]
@@ -319,7 +350,7 @@ def markdown_to_word_html(md_text: str, base_dir: Path, title: str = "") -> str:
             flush_paragraph()
             level = len(heading.group(1))
             body.append("<h{0}>{1}</h{0}>".format(
-                level, _inline(heading.group(2), base_dir)))
+                level, _inline(heading.group(2), base_dir, output_dir)))
             index += 1
             continue
 
@@ -335,7 +366,7 @@ def markdown_to_word_html(md_text: str, base_dir: Path, title: str = "") -> str:
             while index < len(lines) and lines[index].strip().startswith("|"):
                 table_lines.append(lines[index].strip())
                 index += 1
-            table = _render_table(table_lines)
+            table = _render_table(table_lines, base_dir, output_dir)
             if table:
                 body.append(table)
             continue
@@ -350,7 +381,7 @@ def markdown_to_word_html(md_text: str, base_dir: Path, title: str = "") -> str:
                 quoted.append(match.group(1))
                 index += 1
             body.append("<blockquote><p>{0}</p></blockquote>".format(
-                _inline(" ".join(part.strip() for part in quoted).strip(), base_dir)))
+                _inline(" ".join(part.strip() for part in quoted).strip(), base_dir, output_dir)))
             continue
 
         if _UL_RE.match(raw) or _OL_RE.match(raw):
@@ -368,7 +399,7 @@ def markdown_to_word_html(md_text: str, base_dir: Path, title: str = "") -> str:
                     ordered=number is not None,
                 ))
                 index += 1
-            body.append(_render_list(items, base_dir))
+            body.append(_render_list(items, base_dir, output_dir))
             continue
 
         image_only = _IMAGE_ONLY_RE.match(stripped)
@@ -378,19 +409,23 @@ def markdown_to_word_html(md_text: str, base_dir: Path, title: str = "") -> str:
             declared = None
             if image_only.group(3) and image_only.group(4):
                 declared = (int(image_only.group(3)), int(image_only.group(4)))
-            href, width = _resolve_image(image_only.group(2), base_dir, declared)
+            href, width = _resolve_image(image_only.group(2), base_dir, declared, output_dir=output_dir)
             if href is None:
                 body.append("<p>{0}</p>".format(
                     _html.escape("[{0}]".format(alt) if alt else stripped, quote=False)))
             else:
-                attrs = 'src="{0}" alt="{1}"'.format(_html.escape(href, quote=True), alt)
+                attrs = 'src="{0}" alt="{1}"'.format(
+            _html.escape(href, quote=True), _html.escape(alt, quote=True)
+        )
                 if width:
                     attrs += ' width="{0}"'.format(width)
                 body.append(
                     '<p style="text-align:center"><img {0}/></p>'.format(attrs)
                 )
                 if alt:
-                    body.append('<p class="caption">{0}</p>'.format(alt))
+                    body.append('<p class="caption">{0}</p>'.format(
+                        _html.escape(alt, quote=False)
+                    ))
             index += 1
             continue
 

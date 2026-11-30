@@ -358,6 +358,25 @@ class DocxToMarkdownTests(unittest.TestCase):
         # 模板的图片都在首个 Heading 1 之前，不在正文提取范围。
         self.assertEqual(outcome.images, 0)
 
+    def test_cover_before_first_heading_is_retained(self):
+        """第一个标题之前的封面/摘要不能被静默丢弃。"""
+        from doc_tool.application.docx_markdown import docx_to_markdown
+
+        h1 = _heading_style_id(1)
+        body = (
+            '<w:p><w:r><w:t>内部资料 请勿外传（封面）</w:t></w:r></w:p>'
+            '<w:p><w:pPr><w:pStyle w:val="{0}"/></w:pPr><w:r><w:t>第一章 概述</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>正文内容。</w:t></w:r></w:p>'
+        ).format(h1)
+        dest = self.root / "cover.docx"
+        _rewrite_docx_body(dest, body)
+        outcome = docx_to_markdown(dest, self.root / "cover.md")
+        self.assertTrue(outcome.ok, outcome.detail)
+        text_out = (self.root / "cover.md").read_text(encoding="utf-8")
+        self.assertIn("# 前言", text_out)
+        self.assertIn("内部资料 请勿外传（封面）", text_out)
+        self.assertIn("# 第一章 概述", text_out)
+
     def test_image_link_rewrite_strips_size_dialect(self):
         from doc_tool.application.docx_markdown import _rewrite_line
 
@@ -500,6 +519,34 @@ class MarkdownWordRendererTests(unittest.TestCase):
         self.assertNotIn("P:sz", html)
         self.assertNotIn("EMPTY_PAR", html)
         self.assertIn("<p>正文</p>", html)
+
+    def test_html_image_urls_are_relative_to_output(self):
+        """落盘 HTML 的图片必须是相对路径，不能写死 file:///C:/...。"""
+        from doc_tool.application.markdown_word import markdown_to_word_html
+
+        image = self.root / "pic.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\n")
+        html = markdown_to_word_html(
+            "![示意图](pic.png)", self.root, title="t", output_dir=self.root
+        )
+        self.assertIn('src="pic.png"', html)
+        self.assertNotIn("file:///", html)
+
+    def test_markdown_table_cells_render_images(self):
+        """表格单元格内的图片不能退化成纯文本占位。"""
+        from doc_tool.application.markdown_word import markdown_to_word_html
+
+        image = self.root / "cell.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\n")
+        html = markdown_to_word_html(
+            "| 图示 |\n| --- |\n| ![表内图](cell.png) |",
+            self.root,
+            title="t",
+            output_dir=self.root,
+        )
+        self.assertIn("<img", html)
+        self.assertIn('src="cell.png"', html)
+        self.assertIn('alt="表内图"', html)
 
     def test_read_markdown_text_strips_bom(self):
         from doc_tool.application.markdown_word import read_markdown_text
@@ -960,6 +1007,42 @@ class TableBackendTests(unittest.TestCase):
         from openpyxl import load_workbook
 
         workbook = load_workbook(str(self.root / "gbk.xlsx"))
+        self.assertEqual(workbook.active["A2"].value, "螺钉")
+
+    def test_csv_formula_cells_are_written_as_text(self):
+        """CSV 中以 = 开头的单元格不得被推断成 Excel 公式。"""
+        from openpyxl import load_workbook
+
+        source = self.root / "formula.csv"
+        source.write_text("=1+1,0023\n", encoding="utf-8-sig")
+        result = convert_paths([source])
+        self.assertTrue(result.success, result.summary())
+        worksheet = load_workbook(str(self.root / "formula.xlsx")).active
+        self.assertEqual(worksheet["A1"].value, "=1+1")
+        self.assertEqual(worksheet["A1"].data_type, "s")
+
+    def test_csv_quoted_multiline_cell_preserved(self):
+        """CSV 引号内的换行是单元格内容，不能被 splitlines 切断。"""
+        from openpyxl import load_workbook
+
+        source = self.root / "multi.csv"
+        source.write_text('a,"x\ny",b\n', encoding="utf-8-sig")
+        result = convert_paths([source])
+        self.assertTrue(result.success, result.summary())
+        worksheet = load_workbook(str(self.root / "multi.xlsx")).active
+        self.assertEqual(worksheet["B1"].value, "x\ny")
+
+    def test_csv_bracketed_filename_sanitizes_sheet_title(self):
+        """Windows 合法文件名里的 [ ] 不能直接进 Excel 工作表名。"""
+        from openpyxl import load_workbook
+
+        source = self.root / "[最终]报价.csv"
+        source.write_text("物料,数量\n螺钉,3\n", encoding="utf-8-sig")
+        result = convert_paths([source])
+        self.assertTrue(result.success, result.summary())
+        workbook = load_workbook(str(self.root / "[最终]报价.xlsx"))
+        self.assertNotIn("[", workbook.active.title)
+        self.assertNotIn("]", workbook.active.title)
         self.assertEqual(workbook.active["A2"].value, "螺钉")
 
     def test_xlsx_to_html_lists_every_sheet(self):

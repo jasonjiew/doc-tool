@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import tempfile
@@ -129,6 +130,10 @@ def docx_to_markdown(
                 # 导入那样以 E1002 拒绝。提取器会按最近标题级别平移层级，并在
                 # 完全没有标题时以「正文」作为单章。
                 allow_missing_headings=True,
+                # 保留第一个标题之前的封面/摘要等正文，避免转换结果只剩正文而
+                # 静默丢掉封面；提取器会把它作为独立的「前言」章节。
+                retain_pre_title_body=True,
+                pre_title_title="前言",
                 emit_complex_table_proxy=False,
             )
         except ValueError as exc:
@@ -156,11 +161,27 @@ def docx_to_markdown(
                 detail="提取结果为空：源文档没有可导出的正文章节。",
                 elapsed_seconds=monotonic() - started,
             )
+        # 覆盖同名输出时先清掉上次转换留下的受管资源子目录，避免旧图片/旧表格
+        # 在 assets 中继续存活、与新结果混在一起。
+        for managed in ("images", "tables"):
+            managed_dir = assets / managed
+            if managed_dir.is_dir():
+                shutil.rmtree(managed_dir, ignore_errors=True)
         copied_images = _mirror_dir(images_dir, assets / "images")
         copied_tables = _mirror_dir(tables_dir, assets / "tables")
         target.parent.mkdir(parents=True, exist_ok=True)
-        with open(str(target), "w", encoding="utf-8", newline="\n") as handle:
-            handle.write("\n".join(lines) + "\n")
+        # 先写临时文件再原子替换：写入失败时不留下被截断的半成品 Markdown。
+        tmp_target = target.with_name(target.name + ".tmp")
+        try:
+            with open(str(tmp_target), "w", encoding="utf-8", newline="\n") as handle:
+                handle.write("\n".join(lines) + "\n")
+            os.replace(str(tmp_target), str(target))
+        except OSError:
+            try:
+                tmp_target.unlink()
+            except OSError:
+                pass
+            raise
 
     detail = "{0} 章、图片 {1} 张、表格 {2} 个".format(
         result.chapter_count, copied_images, result.simple_table_count + copied_tables

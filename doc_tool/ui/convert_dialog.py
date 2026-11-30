@@ -592,8 +592,18 @@ class ConvertDialog(QDialog):
             try:
                 kind = detect_kind(path, self._target_format())
             except UnsupportedConversionError:
-                skipped.append(path.name)
-                continue
+                # 旧版 .doc 不支持 Markdown/HTML 等方向，但支持默认 PDF：不能因为
+                # 全局格式选错就把它当作「不支持的文件」静默跳过。
+                try:
+                    kind = detect_kind(path)
+                except UnsupportedConversionError:
+                    skipped.append(path.name)
+                    continue
+                self._details.appendPlainText(
+                    "ℹ️ {0}：当前转出格式不可用，已按默认方向（{1}）加入。".format(
+                        path.name, KIND_LABELS.get(kind, kind)
+                    )
+                )
 
             try:
                 size = path.stat().st_size
@@ -1165,7 +1175,9 @@ class ConvertDialog(QDialog):
 
         template_path = self._template_path()
         self._current_run_sources = active_sources
-        per_file = requested or max(self._estimate_timeout(path) for path in active_sources)
+        per_file = requested or max(
+            self._estimate_timeout(path, self._row_target(path)) for path in active_sources
+        )
         started = self._runner.start(
             TaskSpec(
                 name="convert",
@@ -1226,10 +1238,16 @@ class ConvertDialog(QDialog):
         self._set_status("转换中…（Word 在后台运行，可最小化本窗口）", "warning")
         self._timer.start()
 
-    def _estimate_timeout(self, path: Path) -> float:
-        """单个源文件的看门狗预算；方向判定失败的行按最常见方向兜底。"""
+    def _row_target(self, path: Path) -> Optional[str]:
+        """该行下拉框当前选中的转出格式；没有行级控件时回退全局格式。"""
+        combo = self._row_combos.get(str(path))
+        return combo.currentData() if combo is not None else self._target_format()
+
+    def _estimate_timeout(self, path: Path, target_format: Optional[str] = None) -> float:
+        """单个源文件的看门狗预算；优先按该行真实方向，避免行级覆盖后误判超时。"""
+        target = target_format if target_format is not None else self._row_target(path)
         try:
-            return float(default_timeout_for(detect_kind(path, self._target_format())))
+            return float(default_timeout_for(detect_kind(path, target)))
         except UnsupportedConversionError:
             return float(default_timeout_for("docx_to_pdf"))
 

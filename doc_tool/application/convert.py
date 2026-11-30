@@ -32,6 +32,7 @@ from doc_tool.domain.errors import (
     ConversionTargetExistsError,
     DocToolError,
     PageRangeError,
+    TableConvertError,
     TextEncodingError,
     UnsupportedConversionError,
     WordConvertError,
@@ -873,7 +874,9 @@ def _markdown_to_html(plan: ConversionPlan) -> OfflineOutcome:
             ok=False, reason="encoding_failed", error_code=exc.code,
             detail=exc.user_message + " " + exc.suggested_action,
         )
-    document = markdown_to_word_html(text, source.parent, title=source.stem)
+    document = markdown_to_word_html(
+        text, source.parent, title=source.stem, output_dir=plan.target.parent
+    )
     plan.target.parent.mkdir(parents=True, exist_ok=True)
     with open(str(plan.target), "w", encoding="utf-8", newline="\n") as handle:
         handle.write(document)
@@ -904,7 +907,9 @@ def _docx_to_html(plan: ConversionPlan) -> OfflineOutcome:
         if not outcome.ok:
             return outcome
         md_text = md_path.read_text(encoding="utf-8")
-    document = markdown_to_word_html(md_text, base_dir=target.parent, title=target.stem)
+    document = markdown_to_word_html(
+        md_text, base_dir=target.parent, title=target.stem, output_dir=target.parent
+    )
     with open(str(target), "w", encoding="utf-8", newline="\n") as handle:
         handle.write(document)
     outcome.detail = str(outcome.detail) + "；HTML 已生成（浏览器可直接打开）"
@@ -1270,6 +1275,11 @@ def convert_paths(
                 outcome = _OFFLINE_BACKENDS[direction.backend](plan)
         except Exception as exc:  # 后端意外异常（源被删、产物被占用等）：落成单文件失败，不拖垮整批
             outcome = None
+            # 纯 Python 的表格后端失败与 Word 无关，不能统一报 E6003 让用户去查 Word；
+            # 表格链路统一折算 E6006（与 TableConvertError 一致）。
+            table_backend = direction.backend in {
+                "xlsx_to_csv", "csv_to_xlsx", "xlsx_to_html", "table_to_pdf",
+            }
             crash_record = ConversionRecord(
                 source=plan.source,
                 target=plan.target,
@@ -1278,7 +1288,9 @@ def convert_paths(
                 ok=False,
                 reason="convert_failed",
                 detail=repr(exc)[:300],
-                error_code=WordConvertError.code,
+                error_code=(
+                    TableConvertError.code if table_backend else WordConvertError.code
+                ),
             )
         else:
             crash_record = None
