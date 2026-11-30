@@ -124,6 +124,11 @@ def docx_to_markdown(
             # Workbench-only proxy metadata must not leak into public Markdown.
             result = extract_content(
                 source, content_dir, images_dir, tables_dir, "general",
+                # 文档互转面向任意 Word 文件：没有标准 Heading 1（例如标题从
+                # Heading 4/5 开始、或只有正文段落）也应能导出，而不是像项目
+                # 导入那样以 E1002 拒绝。提取器会按最近标题级别平移层级，并在
+                # 完全没有标题时以「正文」作为单章。
+                allow_missing_headings=True,
                 emit_complex_table_proxy=False,
             )
         except ValueError as exc:

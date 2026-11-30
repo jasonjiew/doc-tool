@@ -371,15 +371,39 @@ class DocxToMarkdownTests(unittest.TestCase):
             ["![logo](a/images/image1.png)"],
         )
 
-    def test_missing_headings_maps_to_e1002(self):
+    def test_missing_headings_converts_as_body_chapter(self):
+        """文档互转不要求 Heading 1：无标题 Word 也应导出为「正文」单章。"""
         from doc_tool.application.docx_markdown import docx_to_markdown
 
         dest = self.root / "plain.docx"
         _rewrite_docx_body(dest, "<w:p><w:r><w:t>没有标题的正文</w:t></w:r></w:p>")
         outcome = docx_to_markdown(dest, self.root / "plain.md")
-        self.assertFalse(outcome.ok)
-        self.assertEqual(outcome.reason, "no_headings")
-        self.assertEqual(outcome.error_code, "E1002")
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(outcome.reason, "ok")
+        self.assertIsNone(outcome.error_code)
+        text = (self.root / "plain.md").read_text(encoding="utf-8")
+        self.assertIn("# 正文", text)
+        self.assertIn("没有标题的正文", text)
+
+    def test_heading_levels_starting_below_one_are_normalized(self):
+        """标题从 Heading 4/5 开始时按最小级别平移，而不是报 E1002。"""
+        from doc_tool.application.docx_markdown import docx_to_markdown
+
+        h4 = _heading_style_id(4)
+        h5 = _heading_style_id(5)
+        body = (
+            '<w:p><w:pPr><w:pStyle w:val="{0}"/></w:pPr><w:r><w:t>矢量报告需求说明书</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>一、整体业务需求描述</w:t></w:r></w:p>'
+            '<w:p><w:pPr><w:pStyle w:val="{1}"/></w:pPr><w:r><w:t>1.入口与权限</w:t></w:r></w:p>'
+        ).format(h4, h5)
+        dest = self.root / "low-headings.docx"
+        _rewrite_docx_body(dest, body)
+        outcome = docx_to_markdown(dest, self.root / "low-headings.md")
+        self.assertTrue(outcome.ok, outcome.detail)
+        text = (self.root / "low-headings.md").read_text(encoding="utf-8")
+        self.assertIn("# 矢量报告需求说明书", text)
+        self.assertIn("## 1.入口与权限", text)
+        self.assertIn("一、整体业务需求描述", text)
 
     def test_broken_docx_maps_to_e6003(self):
         from doc_tool.application.docx_markdown import docx_to_markdown
