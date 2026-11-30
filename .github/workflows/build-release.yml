@@ -32,7 +32,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  APP_VERSION: '3.1.0'
+  APP_VERSION: '3.2.0'
   COVERAGE_MIN: '60'
   PYTHONUTF8: '1'
   PYTHONDONTWRITEBYTECODE: '1'
@@ -116,13 +116,17 @@ jobs:
           if ($code -ne 0) {
             # 失败详情写入岗位注解（公开可读），并随 test-reports 上传：
             # 无人值守的标签发布也能定位到具体用例，而不只是“步骤退出码 1”。
+            # 先输出完整尾部，确保即使失败模式变化（超时/覆盖率/进程退出）也能
+            # 在 Actions 注解里看到真实原因，而不是只看到无关的 Traceback。
+            $tail = Get-Content test-run.log -Encoding UTF8 | Select-Object -Last 120
+            foreach ($line in $tail) { Write-Host ("::error::" + $line) }
             $lines = Get-Content test-run.log -Encoding UTF8 |
-              Select-String -Pattern '^(FAILED|ERROR):|^(FAIL|ERROR): |^FAILED \(|Traceback|AssertionError|覆盖率|未达到' |
+              Select-String -Pattern '^(FAILED|ERROR):|^(FAIL|ERROR): |^FAILED \(|Traceback|AssertionError|覆盖率|未达到|Coverage failure|TIMEOUT' |
               Select-Object -Last 40
             if ($lines) {
               foreach ($line in $lines) { Write-Host ("::error::" + $line.Line) }
             } else {
-              Write-Host '::error::测试步骤失败，但未匹配到失败行（详见 test-run.log）'
+              Write-Host '::error::测试步骤失败，详见上方 test-run.log 尾部'
             }
           }
           exit $code
