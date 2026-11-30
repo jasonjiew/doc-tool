@@ -2814,22 +2814,14 @@ class ConvertDialogTests(unittest.TestCase):
         self.assertEqual(dlg._target_format(), "pdf")
         dlg.close()
 
-    def test_legacy_doc_skipped_for_markdown_target(self):
-        from PySide6.QtWidgets import QMessageBox
-
+    def test_legacy_doc_falls_back_to_pdf_for_markdown_target(self):
+        """.doc 不支持 Markdown，但支持默认 PDF：应加入并提示方向回落，而不是静默跳过。"""
         dlg = self._dialog()
         dlg._format_combo.setCurrentIndex(dlg._format_combo.findData("md"))
-        warned = []
-        original = QMessageBox.warning
-        QMessageBox.warning = staticmethod(
-            lambda *args, **kwargs: warned.append(args[2] if len(args) > 2 else "")
-        )
-        try:
-            dlg._append([str(self.root / "old.doc")])
-        finally:
-            QMessageBox.warning = original
-        self.assertEqual(dlg._table.rowCount(), 0)
-        self.assertTrue(warned, ".doc 在 Markdown 转出格式下必须被拦下并提示")
+        dlg._append([str(self.root / "old.doc")])
+        self.assertEqual(dlg._table.rowCount(), 1)
+        self.assertEqual(dlg._table.item(0, 1).text(), "Word → PDF")
+        self.assertIn("默认方向", dlg._details.toPlainText())
         dlg.close()
 
     def test_markdown_summary_logged_on_append(self):
