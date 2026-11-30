@@ -15,6 +15,31 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.tests import core_fixtures as fixtures  # noqa: E402
 
+import os  # noqa: E402
+import shutil  # noqa: E402
+import tempfile  # noqa: E402
+
+_TEST_HOME: str = ""
+_OLD_HOME_ENV: dict = {}
+
+
+def setUpModule() -> None:
+    """隔离用户配置目录：并行跑测试文件时不能与真实 ~/.doctool 预设互相覆盖。"""
+    global _TEST_HOME, _OLD_HOME_ENV
+    _TEST_HOME = tempfile.mkdtemp(prefix="r5-presets-home-")
+    _OLD_HOME_ENV = {key: os.environ.get(key) for key in ("USERPROFILE", "HOME")}
+    os.environ["USERPROFILE"] = _TEST_HOME
+    os.environ["HOME"] = _TEST_HOME
+
+
+def tearDownModule() -> None:
+    for key, value in _OLD_HOME_ENV.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    shutil.rmtree(_TEST_HOME, ignore_errors=True)
+
 
 class IntakePresetServiceTests(unittest.TestCase):
     @classmethod
