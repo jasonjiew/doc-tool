@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import tempfile
+import time
 import zipfile
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -413,7 +415,29 @@ def apply_document_properties(path, overrides: Dict[str, str]) -> None:
                     output.writestr(info, original.read(info.filename))
             if "docProps/custom.xml" in items and "docProps/custom.xml" not in original.namelist():
                 output.writestr("docProps/custom.xml", items["docProps/custom.xml"])
-        os.replace(temporary, path)
+        _replace_file_with_retry(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.remove(temporary)
+
+
+def _replace_file_with_retry(temporary: str, target: Path, attempts: int = 5) -> None:
+    """替换目标文件；容忍 Windows 索引/杀软短时占用与受管盘跨卷错误。"""
+    last_exc: OSError | None = None
+    for attempt in range(attempts):
+        try:
+            os.replace(temporary, target)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(0.05 * (attempt + 1))
+        except OSError as exc:
+            last_exc = exc
+            break
+    try:
+        shutil.move(temporary, str(target))
+    except OSError:
+        if last_exc is not None:
+            raise last_exc
+        raise

@@ -68,6 +68,9 @@ jobs:
             test_safety_recovery.py `
             test_vcs_changes.py `
             test_revision_record.py `
+            test_multi_window.py `
+            test_open_target_resolution.py `
+            test_ui_polish_results.py `
             test_table_format.py `
             test_expression_contract.py `
             test_prepared_source.py `

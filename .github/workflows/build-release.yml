@@ -114,19 +114,23 @@ jobs:
           python scripts\tests\run_tests.py --coverage --coverage-min $env:COVERAGE_MIN --fail-fast --workers 2 2>&1 | Tee-Object -FilePath test-run.log
           $code = $LASTEXITCODE
           if ($code -ne 0) {
-            # 失败详情写入岗位注解（公开可读），并随 test-reports 上传：
-            # 无人值守的标签发布也能定位到具体用例，而不只是“步骤退出码 1”。
-            # 先输出完整尾部，确保即使失败模式变化（超时/覆盖率/进程退出）也能
-            # 在 Actions 注解里看到真实原因，而不是只看到无关的 Traceback。
-            $tail = Get-Content test-run.log -Encoding UTF8 | Select-Object -Last 120
-            foreach ($line in $tail) { Write-Host ("::error::" + $line) }
-            $lines = Get-Content test-run.log -Encoding UTF8 |
-              Select-String -Pattern '^(FAILED|ERROR):|^(FAIL|ERROR): |^FAILED \(|Traceback|AssertionError|覆盖率|未达到|Coverage failure|TIMEOUT' |
-              Select-Object -Last 40
-            if ($lines) {
-              foreach ($line in $lines) { Write-Host ("::error::" + $line.Line) }
+            # 先输出关键失败/覆盖率/超时摘要（GitHub Actions 每步最多展示 10 条 ::error:: 注解），
+            # 避免末尾 coverage report 占满注解额度，遮蔽真正失败的测试用例。
+            $headline = Get-Content test-run.log -Encoding UTF8 |
+              Select-String -Pattern '^== .*退出码: [1-9]|^(FAILED|ERROR):|^(FAIL|ERROR): |^FAILED \(|AssertionError|覆盖率|未达到|Coverage failure|TIMEOUT' |
+              Select-Object -First 8
+            if ($headline) {
+              foreach ($line in $headline) { Write-Host ("::error::" + $line.Line) }
             } else {
-              Write-Host '::error::测试步骤失败，详见上方 test-run.log 尾部'
+              $fallback = Get-Content test-run.log -Encoding UTF8 |
+                Select-String -Pattern 'Traceback|Error|Exception' |
+                Select-Object -Last 8
+              if ($fallback) {
+                foreach ($line in $fallback) { Write-Host ("::error::" + $line.Line) }
+              } else {
+                $tail = Get-Content test-run.log -Encoding UTF8 | Select-Object -Last 8
+                foreach ($line in $tail) { Write-Host ("::error::" + $line) }
+              }
             }
           }
           exit $code

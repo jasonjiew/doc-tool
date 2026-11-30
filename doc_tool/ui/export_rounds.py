@@ -19,6 +19,7 @@ from __future__ import annotations
 from doc_tool.domain.export_diagnostics import ExportDiagnostics
 from doc_tool.application.project_export import EXPORT_HISTORY_LIMIT
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -35,6 +36,18 @@ from doc_tool.application.intake_contract import (
 
 #: 单项目保留的历史轮次上限（足够回看，不无限增长）。
 DEFAULT_ROUND_LIMIT = EXPORT_HISTORY_LIMIT
+
+
+def _normalize_project_key(project_root) -> str:
+    """将项目路径归一化为规范键，兼容 Windows 8.3 短名与大小写差异。"""
+    raw = str(project_root or "").strip()
+    if not raw:
+        return ""
+    try:
+        resolved = str(Path(raw).resolve())
+    except (OSError, ValueError):
+        resolved = raw
+    return os.path.normcase(resolved)
 
 
 def _status_label(status: str) -> str:
@@ -300,13 +313,13 @@ class RoundStore:
         self._by_project: Dict[str, List[ExportRoundView]] = {}
 
     def record(self, view: ExportRoundView) -> None:
-        key = view.project_root or ""
+        key = _normalize_project_key(view.project_root)
         rounds = [item for item in self._by_project.get(key, []) if item.round_id != view.round_id]
         rounds.append(view)
         self._by_project[key] = rounds[-self._limit:]
 
     def for_project(self, project_root) -> List[ExportRoundView]:
-        return list(self._by_project.get(str(project_root or ""), []))
+        return list(self._by_project.get(_normalize_project_key(project_root), []))
 
     def latest(self, project_root) -> Optional[ExportRoundView]:
         rounds = self.for_project(project_root)
@@ -322,7 +335,7 @@ class RoundStore:
         if project_root is None:
             self._by_project.clear()
             return
-        self._by_project.pop(str(project_root or ""), None)
+        self._by_project.pop(_normalize_project_key(project_root), None)
 
 
 __all__ = [

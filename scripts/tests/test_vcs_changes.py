@@ -1305,6 +1305,8 @@ class VcsCommitPullTests(RepoFixtureMixin, unittest.TestCase):
         )
         _run_git(work, "config", "user.email", "t@t.t")
         _run_git(work, "config", "user.name", "t")
+        # 显式设为非 rebase 合并，避免未配置 pull.rebase 的裸 Git 环境分叉报错。
+        _run_git(work, "config", "pull.rebase", "false")
         project = work / "proj_a"
         (project / "content").mkdir(parents=True)
         (project / "project.yml").write_text(

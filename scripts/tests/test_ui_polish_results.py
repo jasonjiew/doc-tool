@@ -122,6 +122,26 @@ class RoundViewTests(unittest.TestCase):
         store.record(self._round("OTHER", "P2"))
         self.assertEqual(store.latest("P1").round_id, "OLD", "不覆盖当前项目视图")
 
+    def test_round_store_matches_equivalent_and_short_paths(self):
+        import tempfile
+        store = RoundStore()
+        with tempfile.TemporaryDirectory(prefix="round-store-long-dir-") as td:
+            resolved = Path(td).resolve()
+            store.record(self._round("R1", str(Path(td) / ".")))
+            self.assertEqual(store.latest(resolved).round_id, "R1")
+            if os.name == "nt":
+                from ctypes import create_unicode_buffer, windll
+                buf = create_unicode_buffer(512)
+                if windll.kernel32.GetShortPathNameW(str(resolved), buf, 512):
+                    short_path = buf.value
+                    store.record(self._round("R2", short_path))
+                    self.assertEqual(
+                        [item.round_id for item in store.for_project(resolved)],
+                        ["R1", "R2"],
+                    )
+                    store.clear(short_path)
+                    self.assertEqual(store.for_project(resolved), [])
+
 
 class MainWindowResultsTests(unittest.TestCase):
     @classmethod

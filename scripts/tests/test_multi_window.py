@@ -106,7 +106,9 @@ class BaseWindowCase(unittest.TestCase):
 
     def setUp(self) -> None:
         clear_vcs_cache()
-        self._tmp = Path(tempfile.mkdtemp(prefix="doctool-mw-"))
+        # Windows CI 的 TEMP 可能是 8.3 短名（如 C:\Users\RUNNER~1\...），
+        # 夹具先解析为规范长路径，避免与 resolve() 后的业务路径比对失配。
+        self._tmp = Path(tempfile.mkdtemp(prefix="doctool-mw-")).resolve()
         self.addCleanup(shutil.rmtree, self._tmp, ignore_errors=True)
         self.registry = WindowRegistry()
 
@@ -837,7 +839,8 @@ class SessionHubHotSwitchTests(unittest.TestCase):
     """任务 2.3：应用级 SessionRegistry + TaskHub 同窗热切换与后台导出归属。"""
 
     def setUp(self):
-        self._tmp = Path(tempfile.mkdtemp(prefix="doc_tool_hot_switch_"))
+        # 同样统一规范长路径，匹配 SessionRegistry/WindowRegistry 的 resolve() 语义。
+        self._tmp = Path(tempfile.mkdtemp(prefix="doc_tool_hot_switch_")).resolve()
         from PySide6.QtWidgets import QApplication
         self._app = QApplication.instance() or QApplication([])
 
