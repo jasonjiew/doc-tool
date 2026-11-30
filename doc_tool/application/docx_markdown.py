@@ -175,7 +175,12 @@ def docx_to_markdown(
         try:
             with open(str(tmp_target), "w", encoding="utf-8", newline="\n") as handle:
                 handle.write("\n".join(lines) + "\n")
-            os.replace(str(tmp_target), str(target))
+            try:
+                os.replace(str(tmp_target), str(target))
+            except OSError:
+                # 部分公司加密盘/受管盘上 os.replace 对中文文件名报 WinError 17
+                # （同目录也被判成不同卷）；退回 shutil.move，仍尽量保证成功。
+                shutil.move(str(tmp_target), str(target))
         except OSError:
             try:
                 tmp_target.unlink()
