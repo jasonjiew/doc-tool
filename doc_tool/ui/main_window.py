@@ -270,8 +270,11 @@ class MainWindow(QMainWindow):
         self._status_label.setObjectName("statusMuted")
         status_bar.addWidget(self._status_label)
 
-        # 在线自升级胶囊按钮（默认隐藏，发现新版本时显示）
+        # 在线自升级状态与状态栏胶囊按钮（默认隐藏，发现新版本时显示）
         self._available_update_manifest = None
+        self._update_check_in_progress = False
+        self._upgrade_in_progress = False
+        self._upgrade_cancel_event = None
         self._update_capsule = QPushButton("", self)
         self._update_capsule.setObjectName("updateCapsule")
         self._update_capsule.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -8038,6 +8041,17 @@ class MainWindow(QMainWindow):
         未保存保护：存在脏标签时先确认（保存/不保存/取消），取消中止退出；
         退出前持久化工作区会话与窗口几何。
         """
+        cancel_ev = getattr(self, "_upgrade_cancel_event", None)
+        if getattr(self, "_upgrade_in_progress", False) is True and cancel_ev is not None:
+            cancel_ev.set()
+            self._upgrade_in_progress = False
+            self._upgrade_cancel_event = None
+            for _ov, worker in list(getattr(self, "_active_async_overlays", []) or []):
+                try:
+                    if worker.isRunning():
+                        worker.wait(1500)
+                except RuntimeError:
+                    pass
         if self._close_after_task:
             # 已确认退出并请求安全停止：等任务停止回调 _finish_close 收尾。
             event.ignore()
@@ -8499,13 +8513,20 @@ class MainWindow(QMainWindow):
 
     def _on_check_update_manual(self) -> None:
         """手动检查更新（菜单栏触发）。"""
+        if getattr(self, "_update_check_in_progress", False) is True:
+            self.statusBar().showMessage("正在检查更新，请稍候...", 3000)
+            return
         from doc_tool.application.updater import run_update_check_async
         from doc_tool.ui.about_dialog import show_update_dialog
 
+        self._update_check_in_progress = True
         self.statusBar().showMessage("正在检查更新...", 3000)
 
         def _on_result(res):
             def _update_ui():
+                self._update_check_in_progress = False
+                if getattr(self, "_closed", False):
+                    return
                 if res.error:
                     QMessageBox.warning(self, "检查更新失败", f"无法获取更新信息：\n{res.error}")
                 elif res.has_update and res.manifest:
@@ -8522,12 +8543,21 @@ class MainWindow(QMainWindow):
                         "检查更新",
                         f"当前已是最新版本 (v{APP_VERSION})。",
                     )
-            QTimer.singleShot(0, self, _update_ui)
+            try:
+                QTimer.singleShot(0, self, _update_ui)
+            except RuntimeError:
+                self._update_check_in_progress = False
 
         run_update_check_async(_on_result, force=True)
 
     def _perform_upgrade(self, manifest) -> bool:
-        """执行升级前置门禁检查与自升级拉起。"""
+        """执行升级前置门禁检查与后台非阻塞下载安装。"""
+        # 0. 防并发重复触发（使用 `is True` 兼容单元测试 MagicMock）
+        if getattr(self, "_upgrade_in_progress", False) is True:
+            if hasattr(self, "statusBar"):
+                self.statusBar().showMessage("正在准备升级包，请稍候…", 3000)
+            return False
+
         # 1. 检查未保存章节（与窗口安全关闭共用同一套保护逻辑）
         if hasattr(self, "_confirm_close_with_unsaved"):
             if not self._confirm_close_with_unsaved():
@@ -8565,20 +8595,114 @@ class MainWindow(QMainWindow):
             )
             return False
 
+        import threading
+        import time
         from doc_tool.application.updater import (
-            download_and_verify,
+            UpdateCancelledError,
             apply_installer_update,
             apply_portable_update,
+            download_and_verify,
         )
-        try:
-            staging_or_exe, target_dir = download_and_verify(manifest, install_mode=mode)
-            if mode == "installer":
-                apply_installer_update(staging_or_exe, silent=True)
+
+        cancel_event = threading.Event()
+        self._upgrade_in_progress = True
+        self._upgrade_cancel_event = cancel_event
+        worker_holder = []
+        last_emit = [0.0, -2]
+
+        def _emit_progress(pct: int, text: str) -> None:
+            worker = worker_holder[0] if worker_holder else None
+            if worker is not None:
+                worker.emit_progress(pct, text)
+
+        def _on_progress(downloaded: int, total: int) -> None:
+            now = time.monotonic()
+            mb_done = downloaded / (1024 * 1024)
+            if total > 0:
+                pct = min(98, int(downloaded * 98 / total))
+                if pct == last_emit[1] and (now - last_emit[0]) < 0.1 and downloaded < total:
+                    return
+                last_emit[0], last_emit[1] = now, pct
+                mb_total = total / (1024 * 1024)
+                _emit_progress(pct, f"正在下载 v{manifest.version}（{mb_done:.1f} / {mb_total:.1f} MB）…")
             else:
-                apply_portable_update(staging_or_exe, target_dir)
+                if (now - last_emit[0]) < 0.15:
+                    return
+                last_emit[0], last_emit[1] = now, -1
+                _emit_progress(-1, f"正在下载 v{manifest.version}（已下载 {mb_done:.1f} MB）…")
+
+        def _on_stage(stage_text: str) -> None:
+            _emit_progress(99, stage_text)
+
+        def _download_work():
+            return download_and_verify(
+                manifest,
+                install_mode=mode,
+                on_progress=_on_progress,
+                on_stage=_on_stage,
+                cancel_event=cancel_event,
+            )
+
+        def _on_cancel() -> None:
+            cancel_event.set()
+            if hasattr(self, "statusBar"):
+                self.statusBar().showMessage("正在取消版本更新…", 3000)
+
+        def _finish_worker() -> None:
+            self._upgrade_in_progress = False
+            self._upgrade_cancel_event = None
+            worker = worker_holder[0] if worker_holder else None
+            if worker is not None:
+                try:
+                    if worker.isRunning():
+                        worker.wait(1500)
+                except RuntimeError:
+                    pass
+
+        def _on_success(result) -> None:
+            _finish_worker()
+            if getattr(self, "_closed", False) or cancel_event.is_set():
+                if not getattr(self, "_closed", False) and hasattr(self, "statusBar"):
+                    self.statusBar().showMessage("已取消版本更新", 3000)
+                return
+            staging_or_exe, target_dir = result
+            try:
+                if mode == "installer":
+                    apply_installer_update(staging_or_exe, silent=True)
+                else:
+                    apply_portable_update(staging_or_exe, target_dir)
+            except Exception as exc:
+                QMessageBox.critical(self, "升级失败", f"启动安装程序失败:\n{exc}")
+                return
+            self._close_confirmed = True
             self.close()
-            QApplication.instance().quit()
-            return True
-        except Exception as exc:
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+
+        def _on_error(exc: Exception) -> None:
+            _finish_worker()
+            if getattr(self, "_closed", False):
+                return
+            if isinstance(exc, UpdateCancelledError) or cancel_event.is_set():
+                if hasattr(self, "statusBar"):
+                    self.statusBar().showMessage("已取消版本更新", 3000)
+                return
             QMessageBox.critical(self, "升级失败", f"下载或校验失败:\n{exc}")
-            return False
+
+        if hasattr(self, "statusBar"):
+            self.statusBar().showMessage(f"正在下载新版本 v{manifest.version}…", 5000)
+        run_async_operation(
+            self,
+            _download_work,
+            title=f"正在下载新版本 v{manifest.version}",
+            description="正在连接下载服务器，请稍候…",
+            dark=getattr(self, "_dark", False),
+            on_success=_on_success,
+            on_error=_on_error,
+            cancellable=True,
+            on_cancel=_on_cancel,
+            min_display_ms=300,
+            on_worker_created=worker_holder.append,
+        )
+        return True

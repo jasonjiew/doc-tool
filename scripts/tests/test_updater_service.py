@@ -26,6 +26,7 @@ if str(DOC_TOOL_ROOT) not in sys.path:
     sys.path.insert(0, str(DOC_TOOL_ROOT))
 
 from doc_tool.application.updater import (
+    UpdateCancelledError,
     UpdateCheckResult,
     UpdateVerificationError,
     check_for_updates,
@@ -273,6 +274,69 @@ class TestUpdaterService(unittest.TestCase):
         self.assertEqual((target_dir / "DocTool" / "version.txt").read_text(encoding="utf-8"), "3.1.0")
         self.assertTrue((target_dir / "DocTool.prev" / "version.txt").is_file())
         self.assertEqual((target_dir / "DocTool.prev" / "version.txt").read_text(encoding="utf-8"), "3.0.1")
+
+    def test_download_and_verify_cancel_cleans_temp_file(self):
+        """测试下载途中触发 cancel_event 时抛出 UpdateCancelledError 并清理临时文件。"""
+        payload = b"MZ" + b"A" * (128 * 1024)
+        MockUpdateHandler.download_content = payload
+        manifest = ReleaseManifest(
+            version="3.1.0",
+            installer_url=f"{self.base_url}/download/DocTool-Setup-3.1.0.exe",
+            installer_sha256=hashlib.sha256(payload).hexdigest(),
+        )
+        target_dir = Path(self.temp_dir) / "cancel_download"
+        target_dir.mkdir()
+        cancel_event = threading.Event()
+
+        def _cancel_midway(downloaded, _total):
+            if downloaded > 0:
+                cancel_event.set()
+
+        with self.assertRaises(UpdateCancelledError):
+            download_and_verify(
+                manifest=manifest,
+                install_mode="installer",
+                on_progress=_cancel_midway,
+                custom_target_dir=target_dir,
+                cancel_event=cancel_event,
+            )
+        self.assertEqual(list(target_dir.glob("*.tmp")), [])
+        self.assertFalse((target_dir / "DocTool-Setup-3.1.0.exe").exists())
+
+    def test_download_and_verify_portable_stages_and_cancels_cleanly(self):
+        """测试便携版解压期间阶段回调与取消后清理 .upgrade_staging。"""
+        zip_path = Path(self.temp_dir) / "valid.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("DocTool/DocTool.exe", b"MZ valid exe")
+            zf.writestr("DocTool/_internal/base_library.zip", b"PK valid lib")
+            zf.writestr("DocTool/_internal/python313.dll", b"MZ valid dll")
+        zip_bytes = zip_path.read_bytes()
+        MockUpdateHandler.download_content = zip_bytes
+        manifest = ReleaseManifest(
+            version="3.1.0",
+            portable_url=f"{self.base_url}/download/DocTool-3.1.0-portable.zip",
+            portable_sha256=hashlib.sha256(zip_bytes).hexdigest(),
+        )
+        target_dir = Path(self.temp_dir) / "portable_stage_test"
+        target_dir.mkdir()
+        stages = []
+        cancel_event = threading.Event()
+
+        def _stage(msg):
+            stages.append(msg)
+            if "解压便携版" in msg:
+                cancel_event.set()
+
+        with self.assertRaises(UpdateCancelledError):
+            download_and_verify(
+                manifest=manifest,
+                install_mode="portable",
+                custom_target_dir=target_dir,
+                on_stage=_stage,
+                cancel_event=cancel_event,
+            )
+        self.assertTrue(any("SHA-256" in s for s in stages))
+        self.assertFalse((target_dir / ".upgrade_staging").exists())
 
 
 if __name__ == "__main__":

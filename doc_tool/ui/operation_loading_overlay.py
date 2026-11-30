@@ -48,6 +48,8 @@ from doc_tool.ui.project_loading_overlay import LoadingSpinnerWidget
 
 T = TypeVar("T")
 
+_ACTIVE_WORKERS: set["AsyncOperationWorker"] = set()
+
 
 class AsyncOperationWorker(QThread):
     """通用后台异步操作工作线程。
@@ -277,9 +279,13 @@ class OperationLoadingOverlay(QWidget):
             self._desc_label.setText(description)
 
     def update_progress(self, percent: int, description: Optional[str] = None) -> None:
-        if self._progress_bar.maximum() == 0:
-            self._progress_bar.setRange(0, 100)
-        self._progress_bar.setValue(min(100, max(0, percent)))
+        if percent < 0:
+            if self._progress_bar.maximum() != 0:
+                self._progress_bar.setRange(0, 0)
+        else:
+            if self._progress_bar.maximum() == 0:
+                self._progress_bar.setRange(0, 100)
+            self._progress_bar.setValue(min(100, max(0, percent)))
         if description:
             self._desc_label.setText(description)
 
@@ -391,6 +397,7 @@ def run_async_operation(
     cancellable: bool = False,
     on_cancel: Optional[Callable[[], None]] = None,
     min_display_ms: int = 450,
+    on_worker_created: Optional[Callable[[AsyncOperationWorker], None]] = None,
     **kwargs: Any,
 ) -> tuple[OperationLoadingOverlay, AsyncOperationWorker]:
     """统一高阶异步操作执行器。
@@ -410,14 +417,35 @@ def run_async_operation(
     )
     overlay.start(title, description, cancellable=cancellable, on_cancel=on_cancel)
 
-    worker = AsyncOperationWorker(task_fn, *args, parent=top_container, **kwargs)
+    # 不把 QThread 直接挂为 top_container 子对象，避免窗口先销毁时触发
+    # Qt "QThread: Destroyed while thread is still running" 崩溃。
+    worker = AsyncOperationWorker(task_fn, *args, parent=None, **kwargs)
+    _ACTIVE_WORKERS.add(worker)
 
     # 保持对 worker 和 overlay 的引用防 GC
     if not hasattr(top_container, "_active_async_overlays"):
         top_container._active_async_overlays = []
     top_container._active_async_overlays.append((overlay, worker))
 
+    def _release_worker() -> None:
+        _ACTIVE_WORKERS.discard(worker)
+        try:
+            worker.deleteLater()
+        except RuntimeError:
+            pass
+
     def _cleanup() -> None:
+        try:
+            if worker.isRunning():
+                worker.wait(500)
+        except RuntimeError:
+            pass
+        try:
+            if worker.isRunning():
+                return
+        except RuntimeError:
+            pass
+        _release_worker()
         try:
             if hasattr(top_container, "_active_async_overlays"):
                 if (overlay, worker) in top_container._active_async_overlays:
@@ -445,8 +473,12 @@ def run_async_operation(
 
         overlay.finish(_after_finish)
 
+    worker.sig_progress.connect(overlay.update_progress)
     worker.sig_finished.connect(_handle_finished)
     worker.sig_error.connect(_handle_error)
+    worker.finished.connect(_cleanup)
+    if on_worker_created:
+        on_worker_created(worker)
 
     worker.start()
     return overlay, worker

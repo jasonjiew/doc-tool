@@ -202,10 +202,19 @@ def show_about_dialog(parent) -> None:
                         update_status_label.setText(f"\u68c0\u67e5\u5931\u8d25: {res.error}")
                     elif res.has_update and res.manifest:
                         update_status_label.setText(f"\u53d1\u73b0\u65b0\u7248\u672c v{res.manifest.version}\uff01")
+                        def _confirm_from_about(manifest) -> bool:
+                            handler = getattr(parent, "_perform_upgrade", None)
+                            if not handler:
+                                return False
+                            started = bool(handler(manifest))
+                            if started:
+                                dialog.accept()
+                            return started
+
                         show_update_dialog(
                             dialog,
                             res.manifest,
-                            on_upgrade_confirmed=getattr(parent, "_perform_upgrade", None),
+                            on_upgrade_confirmed=_confirm_from_about,
                         )
                     else:
                         update_status_label.setText("\u5f53\u524d\u5df2\u662f\u6700\u65b0\u7248\u672c")

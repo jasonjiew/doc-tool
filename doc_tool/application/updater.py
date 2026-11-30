@@ -50,6 +50,15 @@ class UpdateVerificationError(Exception):
     """升级包校验失败（SHA-256 不匹配或二进制头损坏）。"""
 
 
+class UpdateCancelledError(Exception):
+    """用户取消了升级下载或解包。"""
+
+
+def _raise_if_cancelled(cancel_event: Optional[threading.Event], message: str) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise UpdateCancelledError(message)
+
+
 @dataclass
 class UpdateCheckResult:
     """更新检查结果。"""
@@ -328,6 +337,8 @@ def download_and_verify(
     on_progress: Optional[Callable[[int, int], None]] = None,
     custom_target_dir: Optional[Path] = None,
     timeout: float = DEFAULT_DOWNLOAD_TIMEOUT,
+    on_stage: Optional[Callable[[str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Tuple[Path, Optional[Path]]:
     """下载对应分发形态的升级资产并严格校验 SHA-256 与文件头。
 
@@ -381,24 +392,34 @@ def download_and_verify(
     )
 
     try:
+        _raise_if_cancelled(cancel_event, "已取消更新下载")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             total_size = int(resp.headers.get("Content-Length", 0))
             downloaded = 0
             with open(download_file, "wb") as out_f:
                 while True:
+                    _raise_if_cancelled(cancel_event, "已取消更新下载")
                     chunk = resp.read(64 * 1024)
                     if not chunk:
                         break
+                    _raise_if_cancelled(cancel_event, "已取消更新下载")
                     out_f.write(chunk)
                     sha256_calc.update(chunk)
                     downloaded += len(chunk)
                     if on_progress:
                         on_progress(downloaded, total_size)
+    except UpdateCancelledError:
+        if download_file.exists():
+            download_file.unlink()
+        raise
     except Exception as exc:
         if download_file.exists():
             download_file.unlink()
         raise OSError(f"升级资产下载失败: {exc}") from exc
 
+    _raise_if_cancelled(cancel_event, "已取消更新校验")
+    if on_stage:
+        on_stage("正在校验更新包 SHA-256…")
     actual_sha = sha256_calc.hexdigest().lower()
 
     # 校验 SHA-256
@@ -424,8 +445,19 @@ def download_and_verify(
     staging_dir.mkdir(parents=True, exist_ok=True)
 
     try:
+        if on_stage:
+            on_stage("正在解压便携版更新包…")
         with zipfile.ZipFile(download_file, "r") as zf:
-            zf.extractall(staging_dir)
+            members = zf.infolist()
+            total_members = len(members)
+            for idx, member in enumerate(members, 1):
+                _raise_if_cancelled(cancel_event, "已取消更新解压")
+                zf.extract(member, staging_dir)
+                if on_stage and (idx == 1 or idx == total_members or idx % 50 == 0):
+                    on_stage(f"正在解压便携版更新包 ({idx}/{total_members})…")
+    except UpdateCancelledError:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
     except Exception as exc:
         if download_file.exists():
             download_file.unlink()
@@ -435,6 +467,9 @@ def download_and_verify(
         if download_file.exists():
             download_file.unlink()
 
+    _raise_if_cancelled(cancel_event, "已取消更新校验")
+    if on_stage:
+        on_stage("正在校验程序文件头…")
     # 校验解压后二进制文件头（MZ / PK）
     doc_dir = staging_dir / "DocTool" if (staging_dir / "DocTool").is_dir() else staging_dir
     check_targets = [

@@ -146,6 +146,35 @@ class OperationLoadingOverlayTests(unittest.TestCase):
         self.assertEqual(success_results, [42])
         self.assertFalse(overlay.isVisible())
 
+    def test_run_async_operation_forwards_progress_and_indeterminate(self):
+        worker_box = []
+
+        def _task():
+            worker_box[0].emit_progress(-1, "连接中…")
+            time.sleep(0.03)
+            worker_box[0].emit_progress(45, "下载中 45%")
+            time.sleep(0.03)
+            return "ok"
+
+        results = []
+        overlay, worker = run_async_operation(
+            self.top_widget,
+            _task,
+            title="进度转发",
+            min_display_ms=50,
+            on_worker_created=worker_box.append,
+            on_success=lambda r: results.append(r),
+        )
+        worker.wait(2000)
+        app.processEvents()
+        self.assertIn(overlay._progress_bar.maximum(), (0, 100))
+        loop = QEventLoop()
+        QTimer.singleShot(350, loop.quit)
+        loop.exec()
+        app.processEvents()
+        self.assertEqual(results, ["ok"])
+        self.assertEqual(overlay._progress_bar.maximum(), 100)
+
 
 
 
