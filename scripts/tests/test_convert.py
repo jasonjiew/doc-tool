@@ -756,9 +756,10 @@ class AdapterGuardTests(unittest.TestCase):
             word_convert._classify_failure(Exception("no module named win32com")),
             word_convert.REASON_WORD_UNAVAILABLE,
         )
+        # 权限/占用错误不是「没装 Word」：应保留为转换失败，避免误导用户去装 Word。
         self.assertEqual(
             word_convert._classify_failure(Exception("Word 拒绝访问")),
-            word_convert.REASON_WORD_UNAVAILABLE,
+            word_convert.REASON_CONVERT_FAILED,
         )
         self.assertEqual(
             word_convert._classify_failure(Exception("转换炸了")),

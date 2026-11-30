@@ -590,7 +590,11 @@ def _run_session(
                     return _outcome(mode, source, target, False, REASON_OUTPUT_MISSING, missing)
                 detail = "源文档 {0} 页，PDF 已生成".format(pages) if pages else "PDF 已生成"
                 if page_range is not None:
-                    detail += "（第 {0}-{1} 页）".format(page_range[0], page_range[1])
+                    # 上界超出文档页数时 _export_pdf 会按页数收口，说明也要用实际范围。
+                    effective_to = page_range[1]
+                    if pages and effective_to > pages:
+                        effective_to = pages
+                    detail += "（第 {0}-{1} 页）".format(page_range[0], effective_to)
                 if notes:
                     detail += "；{0}".format(notes)
                 return _outcome(
@@ -681,9 +685,10 @@ def _classify_failure(exc: BaseException) -> str:
         or "win32com" in lower
         or "word.application" in lower
         or "没有注册类" in text
-        or "拒绝访问" in text
     ):
         return REASON_WORD_UNAVAILABLE
+    # 权限/占用错误（拒绝访问、文件被锁定）不是「没装 Word」，保留为转换失败，
+    # 让用户按输出文件/源文件权限处理，而不是去装 Word。
     return REASON_CONVERT_FAILED
 
 
