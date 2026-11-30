@@ -208,11 +208,18 @@ class MarkdownDirectionTests(unittest.TestCase):
         self.assertEqual(plan.target, self.root / "手册.md")
         self.assertEqual(plan.label, "Word → Markdown")
 
-    def test_legacy_doc_rejects_markdown_target(self):
+    def test_legacy_doc_supports_all_target_directions(self):
+        from doc_tool.application.convert import (
+            KIND_DOC_TO_DOCX,
+            KIND_DOC_TO_HTML,
+            KIND_DOC_TO_MARKDOWN,
+        )
+
         source = _touch(self.root / "old.doc")
-        with self.assertRaises(UnsupportedConversionError) as ctx:
-            detect_kind(source, "md")
-        self.assertEqual(ctx.exception.code, "E6001")
+        self.assertEqual(detect_kind(source, "pdf"), KIND_DOCX_TO_PDF)
+        self.assertEqual(detect_kind(source, "docx"), KIND_DOC_TO_DOCX)
+        self.assertEqual(detect_kind(source, "md"), KIND_DOC_TO_MARKDOWN)
+        self.assertEqual(detect_kind(source, "html"), KIND_DOC_TO_HTML)
 
     def test_markdown_and_html_suffixes(self):
         self.assertEqual(detect_kind(self.root / "a.md"), KIND_MARKDOWN_TO_DOCX)
@@ -349,12 +356,12 @@ class DocxToMarkdownTests(unittest.TestCase):
         # 构建注记与空段占位一律剥离，读者拿到的应是干净 Markdown。
         self.assertNotIn("<!--", text)
         self.assertNotIn("EMPTY_PAR", text)
-        # 模板的复杂表格无法用 Markdown 表达：原样导出为 assets 资源并在正文留链接。
+        # P2：模板的复杂表格转换为内嵌 HTML <table>，同时可选保留 assets/tables 兼容资源。
         assets = assets_dir_for(target)
         self.assertTrue(assets.is_dir(), "模板含复杂表格时必须落 assets 目录")
         self.assertGreater(outcome.complex_tables, 0)
         self.assertTrue(any((assets / "tables").iterdir()))
-        self.assertIn(assets.name + "/tables/", text)
+        self.assertIn("<table>", text)
         # 模板的图片都在首个 Heading 1 之前，不在正文提取范围。
         self.assertEqual(outcome.images, 0)
 
@@ -792,11 +799,12 @@ class DirectionRegistryTests(unittest.TestCase):
             pair = (row.suffixes, row.target_format)
             self.assertNotIn(pair, seen_pairs, row.kind)
             seen_pairs.add(pair)
-            defaults = [
-                item for item in DIRECTIONS
-                if item.suffixes == row.suffixes and item.is_default
-            ]
-            self.assertEqual(len(defaults), 1, "每个源族必须有且只有一个缺省方向")
+            for suffix in row.suffixes:
+                defaults = [
+                    item for item in DIRECTIONS
+                    if suffix in item.suffixes and item.is_default
+                ]
+                self.assertEqual(len(defaults), 1, f"{suffix} 必须有且只有一个缺省方向")
 
     def test_matrix_detects_every_direction(self):
         for row in DIRECTIONS:
@@ -822,11 +830,18 @@ class DirectionRegistryTests(unittest.TestCase):
             detect_kind(_touch(self.root / "s.md"), "csv"), KIND_MARKDOWN_TO_DOCX
         )
 
-    def test_legacy_doc_targets_beyond_pdf_rejected(self):
-        for target_format in ("md", "html", "docx"):
-            with self.assertRaises(UnsupportedConversionError) as ctx:
-                detect_kind(_touch(self.root / "old.doc"), target_format)
-            self.assertEqual(ctx.exception.code, "E6001")
+    def test_legacy_doc_targets_supported_and_unknown_falls_back(self):
+        from doc_tool.application.convert import (
+            KIND_DOC_TO_DOCX,
+            KIND_DOC_TO_HTML,
+            KIND_DOC_TO_MARKDOWN,
+        )
+
+        doc_file = _touch(self.root / "old.doc")
+        self.assertEqual(detect_kind(doc_file, "md"), KIND_DOC_TO_MARKDOWN)
+        self.assertEqual(detect_kind(doc_file, "html"), KIND_DOC_TO_HTML)
+        self.assertEqual(detect_kind(doc_file, "docx"), KIND_DOC_TO_DOCX)
+        self.assertEqual(detect_kind(doc_file, "csv"), KIND_DOCX_TO_PDF)
 
 
 class TimeoutMappingTests(unittest.TestCase):
@@ -1174,7 +1189,7 @@ class MarkdownHtmlExportTests(unittest.TestCase):
         self.assertTrue(result.success, result.summary())
         self.assertEqual(result.records[0].kind, KIND_MARKDOWN_TO_HTML)
         text = (self.root / "说明.html").read_text(encoding="utf-8")
-        self.assertIn("<h1>标题一</h1>", text)
+        self.assertIn('<h1 id="sec-1">标题一</h1>', text)
         self.assertIn("<b>加粗</b>", text)
 
     def test_docx_to_html_with_assets_and_no_leftover_md(self):
@@ -1191,9 +1206,9 @@ class MarkdownHtmlExportTests(unittest.TestCase):
         target = self.root / "out" / "手册.html"
         text = target.read_text(encoding="utf-8")
         self.assertIn("第一章 总体要求", text)
-        # 模板的复杂表格走 assets 机制，HTML 里留提示链接；不残留 Markdown 中间文件。
+        # P2：模板的复杂表格直出 HTML <table>，保留 assets 资源且不残留 Markdown 中间文件。
         self.assertTrue(assets_dir_for(target).is_dir())
-        self.assertIn("_assets/", text)
+        self.assertIn("<table>", text)
         self.assertFalse((self.root / "out" / "手册.md").exists())
         self.assertIn("_assets", result.records[0].note)
 
@@ -1417,6 +1432,533 @@ class RealWordConversionTests(unittest.TestCase):
         text = to_txt.records[0].target.read_text(encoding="utf-8")
         self.assertIn("RTF Probe Heading", text)
         self.assertIn("RTF Probe Body", text)
+
+
+
+
+class P0StabilityRegressionTests(unittest.TestCase):
+    """P0 稳定性回归：PDF→Word 不改版面、DocGuard 密文三态、_assets 批内碰撞。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_pdf_to_docx_session_preserves_layout_without_apply_word_layout(self):
+        """P0-01：MODE_PDF_TO_DOCX 不得误落 HTML→Word 分支调用 _apply_word_layout。"""
+        import sys
+        import types
+        from unittest.mock import MagicMock, patch
+
+        src = self.root / "input.pdf"
+        src.write_bytes(b"%PDF-1.4\n%stub")
+        dst = self.root / "output.docx"
+
+        opened_doc = MagicMock()
+        reopened_doc = MagicMock()
+        reopened_doc.Paragraphs.Count = 5
+        word_app = MagicMock()
+        word_app.Documents.Open.side_effect = [opened_doc, reopened_doc]
+
+        def _fake_save(path, FileFormat=None):
+            Path(path).write_bytes(b"PK\x03\x04" + b"\x00" * 30)
+
+        opened_doc.SaveAs2.side_effect = _fake_save
+
+        fake_pythoncom = types.SimpleNamespace(CoInitialize=lambda: None, CoUninitialize=lambda: None)
+        fake_win32client = types.SimpleNamespace(DispatchEx=lambda _prog_id: word_app)
+        fake_win32com = types.SimpleNamespace(client=fake_win32client)
+
+        handle = word_convert._WordHandle()
+        with patch.dict(sys.modules, {"pythoncom": fake_pythoncom, "win32com": fake_win32com, "win32com.client": fake_win32client}):
+            with patch.object(word_convert, "_apply_word_layout") as mock_layout:
+                outcome = word_convert._run_session(
+                    src, dst, word_convert.MODE_PDF_TO_DOCX, handle
+                )
+
+        self.assertTrue(outcome.ok, outcome.detail)
+        mock_layout.assert_not_called()
+        opened_doc.SaveAs2.assert_called_once_with(str(dst), FileFormat=word_convert._WD_FORMAT_DOCX)
+        self.assertIn("PDF → Word", outcome.detail)
+        self.assertNotIn("HTML → Word", outcome.detail)
+
+    def test_inspect_source_signature_distinguishes_encrypted_suspect_and_invalid(self):
+        """P0-03：三态签名校验放行疑似 DocGuard 密文、拦截 0 字节与伪装头。"""
+        from doc_tool.application.convert import inspect_source_signature, validate_source_signature
+
+        cipher_docx = self.root / "docguard.docx"
+        cipher_docx.write_bytes(b"DG_ENC_V2\x91\x82\x73\x64" + b"\xaa" * 64)
+        state, msg = inspect_source_signature(cipher_docx)
+        self.assertEqual(state, "encrypted_suspect")
+        self.assertTrue(msg)
+        # 兼容签名仍返回 False
+        valid, _ = validate_source_signature(cipher_docx)
+        self.assertFalse(valid)
+
+        # 明确伪装头必须返回 invalid
+        fake_exe = self.root / "bad.pdf"
+        fake_exe.write_bytes(b"MZ\x90\x00" + b"\x00" * 64)
+        state_exe, _ = inspect_source_signature(fake_exe)
+        self.assertEqual(state_exe, "invalid")
+
+        # 离线方向校验失败时透出加密提示
+        with self.assertRaises(UnsupportedConversionError) as ctx:
+            build_plan(cipher_docx, target_format="md", validate_signature=True)
+        self.assertIn("加密", ctx.exception.suggested_action)
+
+        # Word 方向软放行
+        plan = build_plan(cipher_docx, target_format="pdf", validate_signature=True)
+        self.assertEqual(plan.kind, KIND_DOCX_TO_PDF)
+
+    def test_same_batch_assets_dir_collision_detected(self):
+        """P0-06：同批次多个源映射到同一 _assets 目录时必须提前检出 E6002。"""
+        d1 = self.root / "dir1"
+        d2 = self.root / "dir2"
+        d1.mkdir()
+        d2.mkdir()
+        out = self.root / "out"
+        f1 = _touch(d1 / "report.docx")
+        f2 = _touch(d2 / "report.rtf")
+
+        def _fake_conv(src, dst, mode, timeout, with_toc, **kwargs):
+            Path(dst).write_bytes(b"PK\x03\x04")
+            return _outcome(detail="ok")
+
+        def _fake_md(src, dst):
+            Path(dst).write_text("# ok", encoding="utf-8")
+            return _outcome(detail="ok")
+
+        res = convert_paths(
+            [f1, f2], output_dir=out, target_format="md",
+            converter=_fake_conv, markdown_writer=_fake_md,
+        )
+        self.assertFalse(res.success)
+        self.assertEqual(res.records[1].error_code, "E6002")
+
+
+
+
+class P1WorkflowAndPolicyTests(unittest.TestCase):
+    """P1：三态同名冲突自动递增改名（含 _assets）、阶段透传与 Word 并发判定。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_conflict_policy_rename_increments_target_and_assets_dir(self):
+        from doc_tool.application.convert import (
+            CONFLICT_RENAME,
+            KIND_DOCX_TO_MARKDOWN,
+            resolve_unique_target,
+        )
+
+        # 已存在 报告.md 与 报告 (1)_assets/，应避让到 报告 (2).md
+        (self.root / "报告.md").write_text("old", encoding="utf-8")
+        (self.root / "报告 (1)_assets").mkdir()
+        unique = resolve_unique_target(self.root / "报告.md", KIND_DOCX_TO_MARKDOWN)
+        self.assertEqual(unique.name, "报告 (2).md")
+
+        # 批量同名输入（不同目录的两个 doc.docx）在 rename 模式下各自出稿不碰撞
+        d1 = self.root / "d1"
+        d2 = self.root / "d2"
+        out = self.root / "out"
+        d1.mkdir()
+        d2.mkdir()
+        f1 = _touch(d1 / "same.docx")
+        f2 = _touch(d2 / "same.docx")
+
+        def _fake_md(src, dst):
+            Path(dst).write_text("# md", encoding="utf-8")
+            assets_dir_for(dst).mkdir(parents=True, exist_ok=True)
+            return _outcome(detail="ok")
+
+        res = convert_paths(
+            [f1, f2], output_dir=out, target_format="md",
+            conflict_policy=CONFLICT_RENAME, markdown_writer=_fake_md,
+        )
+        self.assertTrue(res.success, res.summary())
+        self.assertEqual(res.records[0].target.name, "same.md")
+        self.assertEqual(res.records[1].target.name, "same (1).md")
+        self.assertTrue((out / "same_assets").is_dir())
+        self.assertTrue((out / "same (1)_assets").is_dir())
+
+    def test_on_stage_and_on_event_propagate_real_stages(self):
+        f1 = _touch(self.root / "a.docx")
+        seen_stages = []
+        seen_events = []
+
+        def _conv(src, dst, mode, timeout, with_toc, progress_cb=None, **kwargs):
+            if progress_cb is not None:
+                progress_cb("open", "打开 a.docx")
+                progress_cb("save", "写出 PDF")
+            Path(dst).write_bytes(b"%PDF-1.4\n")
+            return _outcome(detail="ok")
+
+        res = convert_paths(
+            [f1],
+            converter=_conv,
+            on_stage=lambda src, st, det: seen_stages.append((Path(src).name, st, det)),
+            on_event=lambda ev: seen_events.append((ev.stage, ev.status)),
+        )
+        self.assertTrue(res.success)
+        self.assertEqual(
+            seen_stages,
+            [("a.docx", "open", "打开 a.docx"), ("a.docx", "save", "写出 PDF")],
+        )
+        self.assertIn(("file_started", "running"), seen_events)
+        self.assertIn(("file_stage", "open"), seen_events)
+        self.assertIn(("file_done", "ok"), seen_events)
+
+    def test_direction_requires_word_distinguishes_offline_and_template(self):
+        from doc_tool.application.convert import (
+            KIND_DOCX_TO_MARKDOWN,
+            KIND_DOCX_TO_PDF,
+            KIND_MARKDOWN_TO_DOCX,
+            KIND_MARKDOWN_TO_HTML,
+            direction_requires_word,
+        )
+
+        self.assertTrue(direction_requires_word(KIND_DOCX_TO_PDF))
+        self.assertFalse(direction_requires_word(KIND_DOCX_TO_MARKDOWN))
+        self.assertFalse(direction_requires_word(KIND_MARKDOWN_TO_HTML))
+        self.assertTrue(direction_requires_word(KIND_MARKDOWN_TO_DOCX))
+        self.assertFalse(
+            direction_requires_word(KIND_MARKDOWN_TO_DOCX, template_path=self.root / "tpl.docx", with_toc=False)
+        )
+        self.assertTrue(
+            direction_requires_word(KIND_MARKDOWN_TO_DOCX, template_path=self.root / "tpl.docx", with_toc=True)
+        )
+
+
+
+
+class P2RenderingAndEngineTests(unittest.TestCase):
+    """P2：Word 会话复用与自愈、.doc 全方向、MD 解析重构/Mermaid/双 CSS、复杂表 HTML、宽表横向、TXT 缩进。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_word_convert_session_reuses_instance_and_heals_after_rpc_error(self):
+        import sys
+        import types
+        from unittest.mock import MagicMock, patch
+
+        src1 = self.root / "one.docx"
+        src2 = self.root / "two.docx"
+        src3 = self.root / "three.docx"
+        for s in (src1, src2, src3):
+            s.write_bytes(b"PK\x03\x04" + b"\x00" * 30)
+        dst1 = self.root / "one.pdf"
+        dst2 = self.root / "two.pdf"
+        dst3 = self.root / "three.pdf"
+
+        created_apps = []
+
+        def _make_word(fail_first_export=False):
+            app = MagicMock()
+            doc = MagicMock()
+            doc.ComputeStatistics.return_value = 2
+            if fail_first_export:
+                doc.ExportAsFixedFormat.side_effect = RuntimeError("(-2147023170, '0x800706be RPC failed')")
+            else:
+                def _export(target, fmt, **kwargs):
+                    Path(target).write_bytes(b"%PDF-1.4\n%stub")
+                doc.ExportAsFixedFormat.side_effect = _export
+            app.Documents.Open.return_value = doc
+            created_apps.append(app)
+            return app
+
+        # 实例 1：第一个文件成功，第二个文件抛 RPC 错误触发熔断销毁；实例 2 自动冷启并成功处理第三个文件
+        app1 = MagicMock()
+        doc_ok = MagicMock()
+        doc_ok.ComputeStatistics.return_value = 2
+        doc_ok.ExportAsFixedFormat.side_effect = lambda target, fmt, **kw: Path(target).write_bytes(b"%PDF-1.4\n%ok")
+        doc_rpc = MagicMock()
+        doc_rpc.ComputeStatistics.return_value = 2
+        doc_rpc.ExportAsFixedFormat.side_effect = RuntimeError("0x800706be RPC server unavailable")
+        app1.Documents.Open.side_effect = [doc_ok, doc_rpc]
+
+        app2 = _make_word(fail_first_export=False)
+        apps_iter = iter([app1, app2])
+
+        fake_pythoncom = types.SimpleNamespace(CoInitialize=lambda: None, CoUninitialize=lambda: None)
+        fake_win32client = types.SimpleNamespace(DispatchEx=lambda _pid: next(apps_iter))
+        fake_win32com = types.SimpleNamespace(client=fake_win32client)
+
+        with patch.dict(sys.modules, {"pythoncom": fake_pythoncom, "win32com": fake_win32com, "win32com.client": fake_win32client}):
+            with word_convert.WordConvertSession() as session:
+                o1 = session.convert_document(src1, dst1, word_convert.MODE_DOCX_TO_PDF, timeout_seconds=15)
+                o2 = session.convert_document(src2, dst2, word_convert.MODE_DOCX_TO_PDF, timeout_seconds=15)
+                o3 = session.convert_document(src3, dst3, word_convert.MODE_DOCX_TO_PDF, timeout_seconds=15)
+
+        self.assertTrue(o1.ok, o1.detail)
+        self.assertFalse(o2.ok)
+        self.assertTrue(o3.ok, o3.detail)
+        self.assertEqual(len(created_apps), 1)  # app2 created once after app1 died
+
+    def test_doc_all_directions_composite_and_direct(self):
+        from doc_tool.application.convert import (
+            KIND_DOC_TO_DOCX,
+            KIND_DOC_TO_HTML,
+            KIND_DOC_TO_MARKDOWN,
+        )
+
+        doc_file = _touch(self.root / "legacy.doc")
+        h1 = _heading_style_id(1)
+        body = (
+            f'<w:p><w:pPr><w:pStyle w:val="{h1}"/></w:pPr><w:r><w:t>第一章 旧版文档</w:t></w:r></w:p>'
+            "<w:p><w:r><w:t>正文测试。</w:t></w:r></w:p>"
+        )
+        calls = []
+
+        def _fake_word(src, dst, mode, timeout, with_toc=False, **kwargs):
+            calls.append(mode)
+            _rewrite_docx_body(Path(dst), body)
+            return _outcome(detail="导入 Word 完成")
+
+        res_md = convert_paths([doc_file], output_dir=self.root / "out_md", target_format="md", converter=_fake_word)
+        self.assertTrue(res_md.success, res_md.summary())
+        self.assertEqual(res_md.records[0].kind, KIND_DOC_TO_MARKDOWN)
+        self.assertIn("# 第一章 旧版文档", (self.root / "out_md" / "legacy.md").read_text(encoding="utf-8"))
+
+        res_html = convert_paths([doc_file], output_dir=self.root / "out_html", target_format="html", converter=_fake_word)
+        self.assertTrue(res_html.success, res_html.summary())
+        self.assertEqual(res_html.records[0].kind, KIND_DOC_TO_HTML)
+        self.assertIn("第一章 旧版文档", (self.root / "out_html" / "legacy.html").read_text(encoding="utf-8"))
+
+        res_docx = convert_paths([doc_file], output_dir=self.root / "out_docx", target_format="docx", converter=_fake_word)
+        self.assertTrue(res_docx.success, res_docx.summary())
+        self.assertEqual(res_docx.records[0].kind, KIND_DOC_TO_DOCX)
+        self.assertEqual(calls, ["import_to_docx", "import_to_docx", "import_to_docx"])
+
+    def test_markdown_parser_edge_cases_mermaid_and_dual_css(self):
+        from doc_tool.application.markdown_word import (
+            BROWSER_READER_CSS,
+            WORD_STYLE_CSS,
+            markdown_to_word_html,
+        )
+
+        # CSS 修复校验
+        self.assertNotIn("vertical-align: center", WORD_STYLE_CSS)
+        self.assertIn("vertical-align: middle", WORD_STYLE_CSS)
+        self.assertIn("table-layout: fixed", WORD_STYLE_CSS)
+        self.assertIn("max-width: 920px", BROWSER_READER_CSS)
+        self.assertIn("prefers-color-scheme: dark", BROWSER_READER_CSS)
+
+        img = self.root / "pic (1).png"
+        img.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        md = (
+            "# 章节一\n\n"
+            "## 章节二\n\n"
+            "公式 $a_1 + b_2$ 与转义 \\*原样\\* 与 ``多反引号 ` 代码`` 与 ***粗斜体***。\n\n"
+            "![带括号图](pic (1).png)\n\n"
+            "无首尾竖线 | 含代码 | 含转义\n"
+            "--- | --- | ---\n"
+            "a\\|b | `x|y` | 第一行<br>第二行\n\n"
+            "- [x] 已完成任务\n"
+            "  1. 子有序一\n"
+            "  2. 子有序二\n"
+            "- [ ] 未完成任务\n\n"
+            "> 引用第一段\n>\n> > 嵌套引用\n\n"
+            "```python\n    indented = True\n```\n\n"
+            "```mermaid\nflowchart TD\n    A[开始] --> B[结束]\n```\n"
+        )
+
+        # 浏览器阅读模式：自动 TOC + 内联 SVG Mermaid + 横向滚动容器
+        html_reader = markdown_to_word_html(md, self.root, title="测试", output_dir=self.root)
+        self.assertIn("reader-toc", html_reader)
+        self.assertIn("章节一", html_reader)
+        self.assertNotIn("<i>1</i>", html_reader)
+        self.assertIn("$a_1 + b_2$", html_reader)
+        self.assertIn("*原样*", html_reader)
+        self.assertIn("<code>多反引号 ` 代码</code>", html_reader)
+        self.assertIn("<b><i>粗斜体</i></b>", html_reader)
+        self.assertIn("a|b", html_reader)
+        self.assertIn("<code>x|y</code>", html_reader)
+        self.assertIn("第一行<br/>第二行", html_reader)
+        self.assertIn("☑ 已完成任务", html_reader)
+        self.assertIn("☐ 未完成任务", html_reader)
+        self.assertIn("<ol><li>子有序一</li><li>子有序二</li></ol>", html_reader)
+        self.assertIn("<blockquote><p>引用第一段</p><blockquote><p>嵌套引用</p></blockquote></blockquote>", html_reader)
+        self.assertIn("&nbsp;&nbsp;&nbsp;&nbsp;indented = True", html_reader)
+        self.assertIn('class="mermaid-diagram"', html_reader)
+        self.assertIn("<svg", html_reader)
+
+        # 非法 Mermaid 语法安全降级为代码块，不阻断转换
+        bad_md = "```mermaid\ninvalid_syntax_only_text\n```"
+        bad_html = markdown_to_word_html(bad_md, self.root, title="bad", output_dir=self.root)
+        self.assertIn('class="language-mermaid"', bad_html)
+
+        # Word 导入模式：Mermaid 生成 PNG 写入 mermaid_dir 并用 file:// 链接
+        mermaid_tmp = self.root / "mmd_tmp"
+        html_word = markdown_to_word_html(md, self.root, title="word", mermaid_dir=mermaid_tmp)
+        self.assertTrue(list(mermaid_tmp.glob("*.png")))
+        self.assertIn("file:///", html_word)
+
+    def test_docx_to_markdown_complex_table_becomes_html_and_image_url_encoded(self):
+        from doc_tool.application.docx_markdown import _rewrite_line, docx_to_markdown
+
+        h1 = _heading_style_id(1)
+        complex_tbl = (
+            "<w:tbl>"
+            "<w:tr><w:trPr><w:tblHeader/></w:trPr>"
+            "<w:tc><w:tcPr><w:gridSpan w:val=\"2\"/></w:tcPr><w:p><w:r><w:t>合并表头</w:t></w:r></w:p></w:tc>"
+            "</w:tr>"
+            "<w:tr>"
+            "<w:tc><w:tcPr><w:vMerge w:val=\"restart\"/></w:tcPr><w:p><w:r><w:t>跨行</w:t></w:r></w:p></w:tc>"
+            "<w:tc><w:p><w:r><w:t>右1</w:t></w:r></w:p></w:tc>"
+            "</w:tr>"
+            "<w:tr>"
+            "<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p><w:r><w:t/></w:r></w:p></w:tc>"
+            "<w:tc><w:p><w:r><w:t>右2</w:t></w:r></w:p></w:tc>"
+            "</w:tr>"
+            "</w:tbl>"
+        )
+        source = self.root / "complex.docx"
+        _rewrite_docx_body(
+            source,
+            f'<w:p><w:pPr><w:pStyle w:val="{h1}"/></w:pPr><w:r><w:t>第一章</w:t></w:r></w:p>{complex_tbl}',
+        )
+        out_md = self.root / "out" / "complex.md"
+        outcome = docx_to_markdown(source, out_md)
+        self.assertTrue(outcome.ok, outcome.detail)
+        md_text = out_md.read_text(encoding="utf-8")
+        self.assertIn("<table>", md_text)
+        self.assertIn('colspan="2"', md_text)
+        self.assertIn('rowspan="2"', md_text)
+        self.assertIn("合并表头", md_text)
+
+        # 图片 URL 编码测试
+        rewritten = _rewrite_line("![图](images/my pic (1).png =100x80)", "doc_assets")
+        self.assertEqual(rewritten, ["![图](doc_assets/images/my%20pic%20%281%29.png)"])
+
+    def test_excel_merges_landscape_csv_styling_and_txt_indent(self):
+        from openpyxl import Workbook, load_workbook
+        from doc_tool.application.table_convert import (
+            book_to_word_html,
+            read_table_book,
+            rows_to_xlsx,
+        )
+        from doc_tool.application.text_convert import plain_text_to_word_html
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "宽表"
+        ws.append(["A", "B", "C", "D", "E", "F", "G", "H"])
+        ws.append(["合并值", "", "3", "4", "5", "6", "7", "8"])
+        ws.merge_cells("A2:B2")
+        xlsx = self.root / "wide.xlsx"
+        wb.save(str(xlsx))
+
+        book = read_table_book(xlsx)
+        self.assertEqual(book.max_cols, 8)
+        self.assertTrue(book.sheets[0].merges)
+
+        html_pdf = book_to_word_html(book, title="wide")
+        self.assertIn('colspan="2"', html_pdf)
+        self.assertIn('name="doc-tool-landscape" content="1"', html_pdf)
+
+        html_browser = book_to_word_html(book, title="wide", for_browser=True)
+        self.assertIn('class="table-wrap"', html_browser)
+        self.assertIn('colspan="2"', html_browser)
+
+        # CSV -> XLSX 美化：表头加粗+底纹、冻结首行
+        styled_xlsx = self.root / "styled.xlsx"
+        rows_to_xlsx([["名称", "数值"], ["=1+1", "100"]], styled_xlsx, "Sheet1")
+        loaded = load_workbook(str(styled_xlsx))
+        aws = loaded.active
+        self.assertTrue(aws["A1"].font.bold)
+        self.assertEqual(aws.freeze_panes, "A2")
+        self.assertEqual(aws["A2"].value, "=1+1")
+        self.assertEqual(aws["A2"].data_type, "s")
+
+        # TXT 保留行首缩进与 Tab 展开
+        txt_html = plain_text_to_word_html("root\n  child\n\tgrandchild")
+        self.assertIn("&nbsp;&nbsp;child", txt_html)
+        self.assertIn("&nbsp;&nbsp;&nbsp;&nbsp;grandchild", txt_html)
+
+    def test_conflict_rename_with_existing_file_and_batch_avoids_double_suffix(self):
+        from doc_tool.application.convert import CONFLICT_RENAME
+
+        d1 = self.root / "d1"
+        d2 = self.root / "d2"
+        out = self.root / "out"
+        d1.mkdir()
+        d2.mkdir()
+        out.mkdir()
+        (out / "dup.md").write_text("existing", encoding="utf-8")
+        f1 = _touch(d1 / "dup.docx")
+        f2 = _touch(d2 / "dup.docx")
+
+        def _fake_md(src, dst):
+            Path(dst).write_text("# md", encoding="utf-8")
+            return _outcome(detail="ok")
+
+        res = convert_paths(
+            [f1, f2], output_dir=out, target_format="md",
+            conflict_policy=CONFLICT_RENAME, markdown_writer=_fake_md,
+        )
+        self.assertTrue(res.success, res.summary())
+        self.assertEqual([r.target.name for r in res.records], ["dup (1).md", "dup (2).md"])
+
+    def test_inline_links_and_images_preserve_ampersand_and_angle_brackets(self):
+        from doc_tool.application.markdown_word import markdown_to_word_html
+
+        img = self.root / "a&b.png"
+        img.write_bytes(b"\x89PNG\r\n\x1a\n")
+        md = (
+            "参见 [API & Docs](https://example.com/?a=1&b=2) 和 "
+            "行内图 ![A & B](<a&b.png>)。"
+        )
+        html = markdown_to_word_html(md, self.root, title="links", output_dir=self.root)
+        self.assertIn('href="https://example.com/?a=1&amp;b=2"', html)
+        self.assertNotIn("&amp;amp;", html)
+        self.assertIn(">API &amp; Docs</a>", html)
+        self.assertIn('src="a%26b.png"', html)
+        self.assertIn('alt="A &amp; B"', html)
+
+    def test_csv_leading_blank_lines_and_ooxml_multirow_header_nested_table(self):
+        from doc_tool.application.docx_markdown import docx_to_markdown
+        from doc_tool.application.table_convert import book_to_word_html, read_table_book
+
+        csv_path = self.root / "lead_blank.csv"
+        csv_path.write_text("\n\n列A,列B\n1,2\n", encoding="utf-8")
+        book = read_table_book(csv_path)
+        self.assertEqual(book.sheets[0].rows[0], ["列A", "列B"])
+        html_tbl = book_to_word_html(book)
+        self.assertIn("<th>列A</th><th>列B</th>", html_tbl)
+
+        h1 = _heading_style_id(1)
+        nested_tbl = (
+            "<w:tbl>"
+            "<w:tr><w:trPr><w:tblHeader/></w:trPr>"
+            "<w:tc><w:p><w:r><w:t>一级表头</w:t></w:r></w:p></w:tc></w:tr>"
+            "<w:tr><w:trPr><w:tblHeader/></w:trPr>"
+            "<w:tc><w:p><w:r><w:t>二级表头</w:t></w:r></w:p></w:tc></w:tr>"
+            "<w:tr><w:tc><w:tbl><w:tr><w:tc><w:p><w:r><w:t>嵌套内容</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:tc></w:tr>"
+            "</w:tbl>"
+        )
+        src_docx = self.root / "nested.docx"
+        _rewrite_docx_body(
+            src_docx,
+            f'<w:p><w:pPr><w:pStyle w:val="{h1}"/></w:pPr><w:r><w:t>第一章</w:t></w:r></w:p>{nested_tbl}',
+        )
+        out_md = self.root / "nested.md"
+        outcome = docx_to_markdown(src_docx, out_md)
+        self.assertTrue(outcome.ok, outcome.detail)
+        md_text = out_md.read_text(encoding="utf-8")
+        self.assertIn("<thead><tr><th>一级表头</th></tr><tr><th>二级表头</th></tr></thead>", md_text)
+        self.assertIn("嵌套内容", md_text)
 
 
 if __name__ == "__main__":

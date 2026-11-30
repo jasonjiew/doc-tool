@@ -99,8 +99,18 @@ class TaskRunner:
         return self._is_running
 
     @property
+    def active_run_id(self) -> int:
+        return self._active_run_id
+
+    @property
     def is_cancelled(self) -> bool:
         return self._token is not None and self._token.is_cancelled
+
+    def clear_callbacks(self) -> None:
+        """解除 UI 回调绑定并停止看门狗跟踪（窗口关闭或销毁前调用）。"""
+        self._on_done = None
+        self._on_event = None
+        self._watchdog_deadline = None
 
     def start(
         self,
@@ -145,6 +155,13 @@ class TaskRunner:
         """请求取消当前任务（安全：在阶段边界生效）。"""
         if self._token is not None:
             self._token.request_cancel()
+
+    def force_abort(self) -> int:
+        """在取消后长时间卡住时，主动中止由当前令牌归属登记的后台子进程（如卡死 Word）。"""
+        if self._token is None:
+            return 0
+        self._token.request_cancel()
+        return self._token.trigger_abort_hooks()
 
     def poll(self) -> None:
         """UI 线程调用：处理队列中的所有待处理事件。"""

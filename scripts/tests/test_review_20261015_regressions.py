@@ -578,7 +578,7 @@ class PublicMarkdownExportSafetyTests(unittest.TestCase):
             self.assertIn("Visible body.", text)
             self.assertNotIn("<!--", text)
             self.assertNotIn("TABLE_PROXY_", text)
-            self.assertIn("manual_assets/tables/tbl_0001.xml", text)
+            self.assertIn("<table>", text)
             self.assertTrue((root / "manual_assets/tables/tbl_0001.xml").is_file())
 
 

@@ -50,9 +50,9 @@ class ConvertApplicationHelpersTests(unittest.TestCase):
         self.assertIn(TARGET_MARKDOWN, docx_targets)
         self.assertIn(TARGET_HTML, docx_targets)
 
-        # old .doc: only pdf
+        # old .doc: supports pdf, md, html, docx
         doc_targets = [t[0] for t in available_targets_for("sample.doc")]
-        self.assertEqual(doc_targets, [TARGET_PDF])
+        self.assertEqual(doc_targets, [TARGET_PDF, TARGET_MARKDOWN, TARGET_HTML, TARGET_DOCX])
 
         # pdf: docx
         pdf_targets = [t[0] for t in available_targets_for("sample.pdf")]
@@ -236,8 +236,11 @@ class ConvertDialogUXTests(unittest.TestCase):
         _ensure_qapp()
 
     def setUp(self):
+        import os
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
+        self._prev_prefs = os.environ.get("DOC_TOOL_CONVERT_PREFS_PATH")
+        os.environ["DOC_TOOL_CONVERT_PREFS_PATH"] = str(self.root / "convert_prefs.json")
         (self.root / "doc1.docx").write_bytes(b"PK\x03\x04" + b"\x00" * 30)
         (self.root / "sheet.xlsx").write_bytes(b"PK\x03\x04" + b"\x00" * 30)
         (self.root / "readme.md").write_text("# 标题\n\n正文", encoding="utf-8")
@@ -253,13 +256,18 @@ class ConvertDialogUXTests(unittest.TestCase):
         app = QApplication.instance()
         if app:
             app.processEvents()
+        import os
+        if self._prev_prefs is None:
+            os.environ.pop("DOC_TOOL_CONVERT_PREFS_PATH", None)
+        else:
+            os.environ["DOC_TOOL_CONVERT_PREFS_PATH"] = self._prev_prefs
         self._tmp.cleanup()
 
     def _dialog(self):
         dlg = ConvertDialog()
         if not hasattr(self, "_dialogs"):
             self._dialogs = []
-        self._dialogs.append(dlg)
+        self.addCleanup(dlg.close)
         dlg.show()
         return dlg
 
@@ -752,17 +760,16 @@ class ConvertDialogUXTests(unittest.TestCase):
         dlg.close()
 
     def test_global_format_change_unsupported_row_keeps_format_and_sets_tooltip(self):
-        """验证当某源不支持全局目标格式时（如 .doc 不支持 md），保留原有效方向并不遮挡控件。"""
+        """验证当某源不支持全局目标格式时（如 .doc 不支持 csv），保留原有效方向并不遮挡控件。"""
         dlg = self._dialog()
-        # 伪造一个合法的 OLE2 复合头 .doc 文件
         doc_file = self.root / "old.doc"
         doc_file.write_bytes(b"\xd0\xcf\x11\xe0" + b"\x00" * 600)
         dlg._append([str(doc_file)])
 
-        # 切换全局为 md
-        idx_md = dlg._format_combo.findData("md")
-        self.assertGreaterEqual(idx_md, 0)
-        dlg._format_combo.setCurrentIndex(idx_md)
+        # 切换全局为 csv（.doc 不支持 csv，应保持 pdf 并显示提示）
+        idx_csv = dlg._format_combo.findData("csv")
+        self.assertGreaterEqual(idx_csv, 0)
+        dlg._format_combo.setCurrentIndex(idx_csv)
 
         combo = dlg._row_combos[str(doc_file)]
         self.assertEqual(combo.currentData(), "pdf")
@@ -814,13 +821,29 @@ class ConvertDialogUXTests(unittest.TestCase):
         captured_convert = []
         captured_pdf = []
 
+        created_dialogs = []
+
         class _MockConvertDialog:
             def __init__(self, parent=None, busy_check=None):
+                self._closing = False
+                self._visible = False
+                created_dialogs.append(self)
+            def set_cross_module_callbacks(self, **kwargs):
                 pass
             def _ingest_paths(self, paths):
                 captured_convert.extend(paths)
-            def exec(self):
+            def isVisible(self):
+                return self._visible and not self._closing
+            def show(self):
+                self._visible = True
+            def raise_(self):
                 pass
+            def activateWindow(self):
+                pass
+            def close(self):
+                self._closing = True
+                self._visible = False
+                return True
             def deleteLater(self):
                 pass
 
@@ -848,9 +871,10 @@ class ConvertDialogUXTests(unittest.TestCase):
             self.assertEqual(captured_convert, [f1])
             captured_convert.clear()
 
-            # tuple of Paths
+            # tuple of Paths（复用同一非模态工具窗单例并追加）
             win._on_convert_documents((f1, f2))
             self.assertEqual(captured_convert, [f1, f2])
+            self.assertEqual(len(created_dialogs), 1)
 
         with patch("doc_tool.ui.pdf_toolbox_dialog.PdfToolboxDialog", _MockPdfDialog):
             # 单个 Path
@@ -861,6 +885,309 @@ class ConvertDialogUXTests(unittest.TestCase):
             # tuple of Paths
             win._on_pdf_toolbox((f1, f2))
             self.assertEqual(captured_pdf, [f1, f2])
+
+    def test_run_button_click_starts_conversion_without_bool_iterable_error(self):
+        """验证点击「开始转换」按钮（Qt clicked(bool) 信号）不会把 bool 误传给 targets_to_run。"""
+        dlg = self._dialog()
+        f1 = self.root / "doc1.docx"
+        dlg._append([str(f1)])
+        dlg._details.setPlainText("旧日志")
+
+        with patch.object(dlg._runner, "start", return_value=True) as mock_start:
+            dlg._run_button.click()
+            mock_start.assert_called_once()
+            spec = mock_start.call_args.args[0]
+            self.assertEqual(spec.args[0], [f1])
+            self.assertEqual(dlg._details.toPlainText(), "")
+
+    def test_on_run_ignores_bool_argument_from_qt_signal(self):
+        """验证直接向 _on_run 传入 Qt clicked(bool) 信号值时仍按全量源文件执行。"""
+        dlg = self._dialog()
+        f1 = self.root / "doc1.docx"
+        dlg._append([str(f1)])
+
+        with patch.object(dlg._runner, "start", return_value=True) as mock_start:
+            dlg._on_run(False)
+            mock_start.assert_called_once()
+            spec = mock_start.call_args.args[0]
+            self.assertEqual(spec.args[0], [f1])
+
+
+    def test_timeout_done_populates_last_records_and_enables_retry(self):
+        """P0-04：看门狗超时（result=None）后，未完成项进入 _last_records 且点击重试生效。"""
+        dlg = self._dialog()
+        f1 = self.root / "doc1.docx"
+        dlg._append([str(f1)])
+        dlg._current_run_sources = [f1]
+        dlg._set_item(0, 3, "排队中")
+
+        dlg._on_done(None)
+        self.assertEqual(len(dlg._last_records), 1)
+        self.assertFalse(dlg._last_records[0].ok)
+        self.assertEqual(dlg._last_records[0].error_code, "E6004")
+        self.assertTrue(dlg._retry_failed_button.isVisibleTo(dlg))
+
+        with patch.object(dlg._runner, "start", return_value=True) as mock_start:
+            dlg._retry_failed_button.click()
+            mock_start.assert_called_once()
+            self.assertEqual(mock_start.call_args.args[0].args[0], [f1])
+        dlg.close()
+
+    def test_stale_run_id_and_closing_callbacks_are_safely_ignored(self):
+        """P0-02：过期 run_id 事件与关窗/销毁后到达的后台回调不会污染状态或抛异常。"""
+        from types import SimpleNamespace
+        from doc_tool.ui.task_bridge import TaskEvent
+
+        dlg = self._dialog()
+        f1 = self.root / "doc1.docx"
+        dlg._append([str(f1)])
+        dlg._runner._active_run_id = 5
+        dlg._run_state = "running"
+
+        stale_rec = SimpleNamespace(
+            source=f1, target=self.root / "doc1.pdf", ok=True,
+            status="成功", elapsed_seconds=0.1, detail="", error_code=None, note="",
+        )
+        dlg._on_task_event(TaskEvent(
+            kind="stage", stage="file_done", run_id=4,
+            metrics={"done": 1, "total": 1, "record": stale_rec},
+        ))
+        self.assertEqual(dlg._table.item(0, 3).text(), "待转换")
+
+        # 终结态后迟到的 _on_progress 不得覆盖状态栏
+        dlg._run_state = "done"
+        dlg._set_status("成功 1 个，失败 0 个。", "success")
+        dlg._on_progress(1, 1, stale_rec)
+        self.assertNotIn("转换中", dlg._status.text())
+
+        # 关窗后停止定时器并解绑回调，再投递事件/deleteLater 不抛 RuntimeError
+        dlg.close()
+        self.assertTrue(dlg._closing)
+        self.assertFalse(dlg._timer.isActive())
+        dlg._on_task_event(TaskEvent(kind="stage", stage="file_started", run_id=5, metrics={"source": f1}))
+        dlg._on_done(None)
+
+    def test_encrypted_suspect_soft_allowed_in_dialog(self):
+        """P0-03：疑似 DocGuard 密文的文件在 GUI 中软放行并展示受管密文标记。"""
+        dlg = self._dialog()
+        cipher = self.root / "secret.docx"
+        cipher.write_bytes(b"DG_CIPHER_" + b"\x88" * 120)
+        dlg._append([str(cipher)])
+        self.assertEqual(dlg._table.rowCount(), 1)
+        self.assertIn("受管密文", dlg._table.item(0, 3).text())
+        self.assertIn("软放行", dlg._details.toPlainText())
+        dlg.close()
+
+    def test_running_freezes_drop_zone_browse_and_all_row_actions(self):
+        """P0-05：运行期冻结 _drop_zone、输出浏览按钮及全部行操作条。"""
+        dlg = self._dialog()
+        f1 = self.root / "doc1.docx"
+        f2 = self.root / "sheet.xlsx"
+        dlg._append([str(f1), str(f2)])
+
+        dlg._set_controls_enabled(False)
+        self.assertFalse(dlg._drop_zone.isEnabled())
+        self.assertFalse(dlg._drop_zone.acceptDrops())
+        self.assertFalse(dlg._output_browse_btn.isEnabled())
+        self.assertFalse(dlg._row_actions[str(f1)].isEnabled())
+        self.assertFalse(dlg._row_actions[str(f2)].isEnabled())
+
+        dlg._set_controls_enabled(True)
+        self.assertTrue(dlg._drop_zone.isEnabled())
+        self.assertTrue(dlg._output_browse_btn.isEnabled())
+        self.assertTrue(dlg._row_actions[str(f1)].isEnabled())
+        dlg.close()
+
+    def test_normalized_path_dict_case_and_separator_insensitive(self):
+        """P0-06：路径映射在 Windows 大小写和斜杠差异下保持一致。"""
+        from doc_tool.ui.convert_dialog import _NormalizedPathDict
+
+        d = _NormalizedPathDict()
+        d[r"C:\Temp\Report.DOCX"] = 7
+        self.assertEqual(d["c:/temp/report.docx"], 7)
+        self.assertIn(Path("c:/TEMP/REPORT.docx"), d)
+
+    def test_key_press_scope_and_dark_theme_refresh(self):
+        """P0-08/P0-09：Backspace 不删行、输入焦点 Delete 不删行、Ctrl+Enter 触发、深色主题刷新语义色。"""
+        from doc_tool.ui.styles import SEMANTIC_COLORS_DARK, apply_theme, theme_tokens
+
+        dlg = self._dialog()
+        f1 = self.root / "doc1.docx"
+        dlg._append([str(f1)])
+        dlg._table.selectRow(0)
+
+        # Backspace 不应删除
+        dlg.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Backspace, Qt.KeyboardModifier.NoModifier))
+        self.assertEqual(dlg._table.rowCount(), 1)
+
+        # 焦点在输出框时 Delete 不删除行
+        dlg._output_edit.setFocus()
+        QApplication.processEvents()
+        dlg.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier))
+        self.assertEqual(dlg._table.rowCount(), 1)
+
+        # 普通 Enter 不触发 _on_run，Ctrl+Enter 触发
+        with patch.object(dlg, "_on_run") as mock_run:
+            dlg.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier))
+            mock_run.assert_not_called()
+            dlg.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier))
+            mock_run.assert_called_once()
+
+        # 深色主题切换：状态色实时切换为深色语义色，dragOver 不含硬编码浅底色
+        app = QApplication.instance()
+        try:
+            apply_theme(app, dark=True)
+            dlg._set_item(0, 3, "成功", tone="success")
+            self.assertEqual(
+                dlg._table.item(0, 3).foreground().color().name(),
+                theme_tokens(app) and __import__("PySide6.QtGui", fromlist=["QColor"]).QColor(SEMANTIC_COLORS_DARK["success"]).name(),
+            )
+            dlg._drop_zone.set_drag_over(True)
+            self.assertNotIn("#f0f7ff", dlg._drop_zone.styleSheet().lower())
+            dlg._drop_zone.set_drag_over(False)
+        finally:
+            apply_theme(app, dark=False)
+        dlg.close()
+
+    def test_debounce_not_consumed_on_validation_failure(self):
+        """P0-10：校验失败（如页范围无效）不应消费 0.5s 防抖冷却。"""
+        dlg = self._dialog()
+        f1 = self.root / "doc1.docx"
+        dlg._append([str(f1)])
+        dlg._pages_edit.setText("bad-range")
+
+        with patch("PySide6.QtWidgets.QMessageBox.warning"):
+            dlg._on_run()
+        self.assertEqual(dlg._last_run_time, 0.0)
+
+        dlg._pages_edit.setText("")
+        with patch.object(dlg._runner, "start", return_value=True) as mock_start:
+            dlg._on_run()
+            mock_start.assert_called_once()
+        dlg.close()
+
+
+
+    def test_convert_prefs_save_load_and_corrupt_recovery(self):
+        """P1：用户偏好读写、损坏恢复与环境变量路径隔离。"""
+        from doc_tool.application.convert_prefs import (
+            ConvertPrefs,
+            load_convert_prefs,
+            save_convert_prefs,
+        )
+
+        prefs_file = self.root / "isolated_prefs.json"
+        prefs_file.write_text("{not valid json", encoding="utf-8")
+        recovered = load_convert_prefs(prefs_file)
+        self.assertEqual(recovered.conflict_policy, "rename")
+        self.assertEqual(recovered.window_width, 960)
+
+        custom = ConvertPrefs(
+            output_dir=str(self.root / "out"),
+            conflict_policy="overwrite",
+            target_format="md",
+            advanced_expanded=True,
+            log_expanded=True,
+            window_width=1024,
+            window_height=720,
+        )
+        self.assertTrue(save_convert_prefs(custom, prefs_file))
+        loaded = load_convert_prefs(prefs_file)
+        self.assertEqual(loaded, custom)
+
+    def test_non_modal_window_and_busy_check_allows_offline_directions(self):
+        """P1：窗口非模态、默认 自动改名、且离线转换不被主窗口 busy_check 阻塞。"""
+        dlg = ConvertDialog(busy_check=lambda: True, prefs_path=self.root / "p.json")
+        self.addCleanup(dlg.close)
+        self.assertFalse(dlg.isModal())
+        self.assertTrue(bool(dlg.windowFlags() & Qt.WindowType.Window))
+        self.assertEqual(dlg._conflict_policy(), "rename")
+
+        # 纯离线方向（MD -> HTML）即使 busy_check=True 也允许启动
+        md = self.root / "readme.md"
+        dlg._append([str(md)])
+        combo = dlg._row_combos[str(md)]
+        combo.setCurrentIndex(combo.findData("html"))
+        with patch.object(dlg._runner, "start", return_value=True) as mock_start:
+            dlg._on_run()
+            mock_start.assert_called_once()
+            self.assertEqual(mock_start.call_args.args[0].kwargs["conflict_policy"], "rename")
+
+        # 需 Word 方向（DOCX -> PDF）在 busy_check=True 时应提示等待
+        dlg2 = ConvertDialog(busy_check=lambda: True, prefs_path=self.root / "p2.json")
+        self.addCleanup(dlg2.close)
+        dlg2._append([str(self.root / "doc1.docx")])
+        with patch("PySide6.QtWidgets.QMessageBox.warning") as mock_warn:
+            with patch.object(dlg2._runner, "start", return_value=True) as mock_start2:
+                dlg2._on_run()
+                mock_warn.assert_called_once()
+                mock_start2.assert_not_called()
+
+    def test_stage_events_filter_failed_delegate_and_force_abort_word(self):
+        """P1：file_stage 实时阶段刷新、仅看失败筛选、Delegate 绘制与 3s 强制中止 Word。"""
+        from types import SimpleNamespace
+        from PySide6.QtCore import QRect
+        from PySide6.QtGui import QImage, QPainter
+        from PySide6.QtWidgets import QStyleOptionViewItem
+        from doc_tool.ui.styles import apply_theme
+        from doc_tool.ui.task_bridge import TaskEvent
+
+        dlg = self._dialog()
+        f1 = self.root / "doc1.docx"
+        f2 = self.root / "sheet.xlsx"
+        dlg._append([str(f1), str(f2)])
+
+        # file_stage 实时刷新当前行阶段
+        dlg._runner._active_run_id = 9
+        dlg._run_state = "running"
+        dlg._on_task_event(TaskEvent(
+            kind="stage", stage="file_stage", run_id=9,
+            metrics={"source": f1, "stage": "open", "detail": "打开 doc1.docx"},
+        ))
+        self.assertIn("打开", dlg._table.item(0, 3).text())
+
+        # f1 成功, f2 失败 -> 仅看失败筛选隐藏 f1、保留 f2
+        r1 = SimpleNamespace(source=f1, target=self.root / "doc1.pdf", ok=True, error_code=None, status="成功", elapsed_seconds=0.2, detail="", note="")
+        r2 = SimpleNamespace(source=f2, target=Path(""), ok=False, error_code="E6006", status="失败", elapsed_seconds=0.1, detail="损坏", note="")
+        dlg._on_progress(1, 2, r1)
+        dlg._on_progress(2, 2, r2)
+        dlg._on_done(SimpleNamespace(records=[r1, r2], cancelled=False, success=False, failed=1, summary=lambda: "成功 1"))
+
+        dlg._set_filter_mode("failed")
+        self.assertTrue(dlg._table.isRowHidden(0))
+        self.assertFalse(dlg._table.isRowHidden(1))
+        dlg._set_filter_mode("all")
+        self.assertFalse(dlg._table.isRowHidden(0))
+
+        # Delegate 在浅/深色主题下正常绘制 0/2/3 列
+        app = QApplication.instance()
+        img = QImage(320, 64, QImage.Format.Format_ARGB32)
+        for dark in (False, True):
+            apply_theme(app, dark=dark)
+            painter = QPainter(img)
+            opt = QStyleOptionViewItem()
+            opt.rect = QRect(0, 0, 220, 52)
+            for col in (0, 2, 3):
+                idx = dlg._table.model().index(0, col)
+                dlg._delegate.paint(painter, opt, idx)
+            painter.end()
+        apply_theme(app, dark=False)
+
+        # 取消超过 3s 后切换为「强制中止 Word」并调用 abort hook
+        aborted = []
+        dlg._runner._is_running = True
+        dlg._runner._token = __import__("doc_tool.domain.cancellation", fromlist=["CancellationToken"]).CancellationToken()
+        dlg._runner._token.register_abort_hook(lambda: aborted.append(True))
+        dlg._current_run_uses_word = True
+        dlg._on_cancel()
+        dlg._on_cancel_grace_elapsed()
+        self.assertEqual(dlg._cancel_button.text(), "强制中止 Word")
+        self.assertTrue(dlg._cancel_button.isEnabled())
+        dlg._cancel_button.click()
+        self.assertEqual(aborted, [True])
+        dlg._runner._is_running = False
+        dlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

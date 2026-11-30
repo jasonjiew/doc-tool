@@ -200,9 +200,10 @@ QToolButton:pressed, QToolButton:checked {{ background: {accent_press}; color: {
 QToolButton:disabled {{ color: {disabled_text}; background: {panel_alt}; border-color: {border}; }}
 
 /* --- 输入控件 --- */
-QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox {{ {font_body} background: {input_bg}; border: 1px solid {border}; border-radius: 4px; padding: 3px 6px; selection-background-color: {accent}; selection-color: {text_on_accent}; }}
+QLineEdit, QPlainTextEdit, QTextEdit {{ {font_body} background: {input_bg}; border: 1px solid {border}; border-radius: 4px; padding: 3px 6px; selection-background-color: {accent}; selection-color: {text_on_accent}; }}
+QSpinBox {{ {font_body} background: {input_bg}; color: {text}; border: 1px solid {border}; border-radius: 4px; padding: 2px 4px; min-height: 20px; selection-background-color: {accent}; selection-color: {text_on_accent}; }}
 QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QSpinBox:focus {{ border-color: {accent}; }}
-QLineEdit:disabled, QPlainTextEdit:disabled, QTextEdit:disabled {{ color: {disabled_text}; background: {panel_alt}; }}
+QLineEdit:disabled, QPlainTextEdit:disabled, QTextEdit:disabled, QSpinBox:disabled {{ color: {disabled_text}; background: {panel_alt}; }}
 QLineEdit[hasError="true"], QPlainTextEdit[hasError="true"], QTextEdit[hasError="true"], QComboBox[hasError="true"], QSpinBox[hasError="true"] {{ border: 1px solid {failure}; }}
 QComboBox {{ {font_body} background: {input_bg}; border: 1px solid {border}; border-radius: 4px; padding: 3px 8px; }}
 QComboBox:focus {{ border-color: {accent}; }}
@@ -429,6 +430,23 @@ QLabel#recentFileIcon {{ font-size: 13pt; background: {panel_alt}; border-radius
 QFrame#convertCard {{ border: 1px solid {border}; background: {panel}; border-radius: 8px; }}
 QFrame#convertCard:hover {{ border-color: {accent}; }}
 QFrame#convertCard[dragOver="true"] {{ border: 2px dashed {accent}; background: {accent_soft}; }}
+/* 文档互转工作区与渐进式披露控件（兼容浅色/深色双主题） */
+QFrame#dropZone {{ background: {panel}; border: 1.5px dashed {border}; border-radius: 10px; }}
+QFrame#dropZone:hover {{ border-color: {accent}; background: {panel_alt}; }}
+QFrame#dropZone[dragOver="true"] {{ border: 2px dashed {accent}; background: {accent_soft}; }}
+QFrame#dropZone QLabel {{ background: transparent; }}
+QLabel#dropSecurityBadge {{ color: {success}; margin-top: 2px; }}
+QFrame#convertSummaryBar {{ background: {panel_alt}; border: 1px solid {border}; border-radius: 6px; padding: 3px 8px; }}
+QFrame#convertFeedbackBanner {{ background: {accent_soft}; border: 1px solid {accent}; border-radius: 6px; padding: 3px 8px; }}
+QFrame#convertCollapsiblePanel {{ background: {panel}; border: 1px solid {border}; border-radius: 6px; }}
+QTableWidget#convertFileTable {{ background: {panel}; alternate-background-color: {panel_alt}; gridline-color: {border}; border: 1px solid {border}; border-radius: 6px; outline: none; }}
+QToolButton#convertSectionToggle {{ background: {panel_alt}; color: {text}; border: 1px solid {border}; border-radius: 5px; padding: 4px 10px; font-weight: 600; text-align: left; }}
+QToolButton#convertSectionToggle:hover {{ background: {panel}; border-color: {accent}; color: {text}; }}
+QToolButton#convertSectionToggle:checked {{ background: {accent_soft}; border-color: {accent}; color: {accent}; }}
+QToolButton#convertSectionToggle:checked:hover {{ background: {accent_soft}; border-color: {accent_hover}; color: {accent_hover}; }}
+QPushButton[filterPill="true"] {{ padding: 2px 10px; border-radius: 10px; font-size: {font_small_pt}pt; border: 1px solid {border}; background: {panel}; color: {text_muted}; }}
+QPushButton[filterPill="true"]:checked {{ background: {accent_soft}; border-color: {accent}; color: {accent}; font-weight: 600; }}
+QLabel[formatChip="true"] {{ background: {panel_alt}; border: 1px solid {border}; border-radius: 4px; padding: 2px 7px; font-size: {font_small_pt}pt; color: {text_muted}; }}
 /* 首页左侧「项目出稿」拖放区：拖入即走导入建项路由，与互转卡视觉区分 */
 QFrame#intakeDropCard {{ border: 1px dashed {border}; background: {panel}; border-radius: 8px; }}
 QFrame#intakeDropCard:hover {{ border-color: {accent}; }}
@@ -513,7 +531,29 @@ def apply_theme(app, dark: bool = False) -> None:
 
 def is_dark_theme(app) -> bool:
     """Return the application's active workbench theme."""
-    return bool(app.property("docToolDarkTheme"))
+    return bool(app.property("docToolDarkTheme")) if app is not None else False
+
+
+def semantic_colors(app=None) -> dict:
+    """返回当前活动主题对应的语义色板。"""
+    if app is None:
+        try:
+            from PySide6.QtWidgets import QApplication
+            app = QApplication.instance()
+        except Exception:
+            app = None
+    return SEMANTIC_COLORS_DARK if is_dark_theme(app) else SEMANTIC_COLORS
+
+
+def theme_tokens(app=None) -> dict:
+    """返回当前活动主题的界面色板。"""
+    if app is None:
+        try:
+            from PySide6.QtWidgets import QApplication
+            app = QApplication.instance()
+        except Exception:
+            app = None
+    return _DARK if is_dark_theme(app) else _LIGHT
 
 
 def toggle_theme(app) -> bool:

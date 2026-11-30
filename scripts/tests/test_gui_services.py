@@ -2766,9 +2766,12 @@ class ConvertDialogTests(unittest.TestCase):
         _ensure_qapp()
 
     def setUp(self):
+        import os
         self._dialogs = []
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
+        self._prev_prefs = os.environ.get("DOC_TOOL_CONVERT_PREFS_PATH")
+        os.environ["DOC_TOOL_CONVERT_PREFS_PATH"] = str(self.root / "convert_prefs.json")
         (self.root / "a.docx").write_bytes(b"PK\x03\x04" + b"\x00" * 30)
         (self.root / "b.pdf").write_bytes(b"%PDF-1.4\n" + b"\x00" * 30)
         (self.root / "c.md").write_text("# 标题\n\n| 一 | 二 |\n| --- | --- |\n", encoding="utf-8")
@@ -2785,6 +2788,11 @@ class ConvertDialogTests(unittest.TestCase):
         app = QApplication.instance()
         if app is not None:
             app.processEvents()
+        import os
+        if self._prev_prefs is None:
+            os.environ.pop("DOC_TOOL_CONVERT_PREFS_PATH", None)
+        else:
+            os.environ["DOC_TOOL_CONVERT_PREFS_PATH"] = self._prev_prefs
         self._tmp.cleanup()
 
     def _dialog(self):
@@ -2814,15 +2822,22 @@ class ConvertDialogTests(unittest.TestCase):
         self.assertEqual(dlg._target_format(), "pdf")
         dlg.close()
 
-    def test_legacy_doc_falls_back_to_pdf_for_markdown_target(self):
-        """.doc 不支持 Markdown，但支持默认 PDF：应加入并提示方向回落，而不是静默跳过。"""
+    def test_legacy_doc_falls_back_to_pdf_for_unsupported_target(self):
+        """.doc 支持 Markdown，不支持 CSV 时回落默认 PDF 并提示方向回落，而不是静默跳过。"""
         dlg = self._dialog()
         dlg._format_combo.setCurrentIndex(dlg._format_combo.findData("md"))
         dlg._append([str(self.root / "old.doc")])
         self.assertEqual(dlg._table.rowCount(), 1)
-        self.assertEqual(dlg._table.item(0, 1).text(), "Word → PDF")
-        self.assertIn("默认方向", dlg._details.toPlainText())
+        self.assertEqual(dlg._table.item(0, 1).text(), "Word (.doc) → Markdown")
         dlg.close()
+
+        dlg2 = self._dialog()
+        dlg2._format_combo.setCurrentIndex(dlg2._format_combo.findData("csv"))
+        dlg2._append([str(self.root / "old.doc")])
+        self.assertEqual(dlg2._table.rowCount(), 1)
+        self.assertEqual(dlg2._table.item(0, 1).text(), "Word → PDF")
+        self.assertIn("默认方向", dlg2._details.toPlainText())
+        dlg2.close()
 
     def test_markdown_summary_logged_on_append(self):
         dlg = self._dialog()
@@ -3035,9 +3050,23 @@ class HomeTaskPageTests(unittest.TestCase):
         class _FakeDialog:
             def __init__(self, parent=None, busy_check=None):
                 captured["parent"] = parent
+                self._closing = False
 
-            def exec(self):
-                captured["exec_called"] = True
+            def isVisible(self):
+                return bool(captured.get("show_called")) and not self._closing
+
+            def show(self):
+                captured["show_called"] = True
+
+            def raise_(self):
+                pass
+
+            def activateWindow(self):
+                pass
+
+            def close(self):
+                self._closing = True
+                return True
 
         window = MainWindow()
         self.addCleanup(window.close)
@@ -3046,7 +3075,7 @@ class HomeTaskPageTests(unittest.TestCase):
             "doc_tool.ui.convert_dialog.ConvertDialog", _FakeDialog
         ):
             self._click(window._empty_state._convert_card)
-        self.assertTrue(captured.get("exec_called"))
+        self.assertTrue(captured.get("show_called"))
         self.assertIs(captured.get("parent"), window)
 
     def test_pdf_toolbox_card_click_triggers_main_window_pdf_toolbox(self):
@@ -3090,13 +3119,29 @@ class HomeTaskPageTests(unittest.TestCase):
                     captured["parent"] = parent
                     captured["busy_check"] = busy_check
                     captured["ingested"] = None
-                    captured["exec_called"] = False
+                    captured["show_called"] = False
+                    captured["raised"] = False
+                    captured["activated"] = False
+                    self._closing = False
 
                 def _ingest_paths(self, paths):
                     captured["ingested"] = list(paths)
 
-                def exec(self):
-                    captured["exec_called"] = True
+                def isVisible(self):
+                    return captured["show_called"] and not self._closing
+
+                def show(self):
+                    captured["show_called"] = True
+
+                def raise_(self):
+                    captured["raised"] = True
+
+                def activateWindow(self):
+                    captured["activated"] = True
+
+                def close(self):
+                    self._closing = True
+                    return True
 
             window = MainWindow()
             self.addCleanup(window.close)
@@ -3105,7 +3150,9 @@ class HomeTaskPageTests(unittest.TestCase):
             ):
                 window._on_convert_documents([docx])
             self.assertEqual(captured["ingested"], [docx])
-            self.assertTrue(captured["exec_called"])
+            self.assertTrue(captured["show_called"])
+            self.assertTrue(captured["raised"])
+            self.assertTrue(captured["activated"])
             self.assertIs(captured["parent"], window)
             self.assertFalse(captured["busy_check"]())
 
@@ -3127,13 +3174,27 @@ class HomeTaskPageTests(unittest.TestCase):
             class _FakeDialog:
                 def __init__(self, parent=None, busy_check=None):
                     captured["ingested"] = None
-                    captured["exec_called"] = False
+                    captured["show_called"] = False
+                    self._closing = False
 
                 def _ingest_paths(self, paths):
                     captured["ingested"] = list(paths)
 
-                def exec(self):
-                    captured["exec_called"] = True
+                def isVisible(self):
+                    return captured["show_called"] and not self._closing
+
+                def show(self):
+                    captured["show_called"] = True
+
+                def raise_(self):
+                    pass
+
+                def activateWindow(self):
+                    pass
+
+                def close(self):
+                    self._closing = True
+                    return True
 
             window = MainWindow()
             self.addCleanup(window.close)
@@ -3143,7 +3204,7 @@ class HomeTaskPageTests(unittest.TestCase):
             ):
                 home._on_drop_convert([docx])
             self.assertEqual(captured["ingested"], [docx])
-            self.assertTrue(captured["exec_called"])
+            self.assertTrue(captured["show_called"])
             # drop 后高亮还原
             self.assertFalse(home._drag_over)
             self.assertEqual(home._convert_title.text(), "文档互转")

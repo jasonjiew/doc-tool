@@ -1,4 +1,4 @@
-# 文档工具（Doc Tool） v3.2.0
+# 文档工具（Doc Tool） v3.0.5
 
 本版以「桌面文档工作台主流程优化」为主线：把日常最频繁的文档往返、切分支、
 看改动、出稿、查成果收敛到一条更短、更稳、更省资源的路径上，并同步加固
@@ -69,7 +69,7 @@
 
 ## 三、版本与兼容
 
-- 应用版本 `3.2.0`；`installer.iss`、`packaging/build.ps1`、GitHub/GitLab CI
+- 应用版本 `3.0.5`；`installer.iss`、`packaging/build.ps1`、GitHub/GitLab CI
   版本源保持四处一致（发布门禁要求 tag 与四处相同）。
 - 项目 schema 保持 2，v1 项目仍可读可写；既有项目无需迁移。
 - 旧版最近记录、内存归档会话与 `export-result.json` 继续兼容读取。
@@ -84,7 +84,7 @@
 
 ## 五、安装
 
-- 安装包 `DocTool-Setup-3.2.0.exe` 与免安装包 `DocTool-3.2.0-portable.zip`
-  由本地构建后发布到内网 GitLab Release；GitHub 侧由 `v3.2.0` 标签触发的
+- 安装包 `DocTool-Setup-3.0.5.exe` 与免安装包 `DocTool-3.0.5-portable.zip`
+  由本地构建后发布到内网 GitLab Release；GitHub 侧由 `v3.0.5` 标签触发的
   Actions 构建并发布同一组资产（含 SHA-256、SBOM 与 `latest.json`）。
 - 默认安装到 `%LOCALAPPDATA%\DocTool`，无需管理员权限，可与内部旧版并存。

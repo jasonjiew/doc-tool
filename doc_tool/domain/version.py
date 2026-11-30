@@ -14,7 +14,7 @@ from functools import lru_cache
 from typing import Dict
 
 
-# 应用语义版本：3.2.0 桌面文档工作台主流程优化——单行紧凑顶栏、跨目录文档选择器
+# 应用语义版本：3.0.5 桌面文档工作台主流程优化——单行紧凑顶栏、跨目录文档选择器
 # 与同窗热切换、Git 工作树保护与侧栏改动清单/中央 Diff 标签页、两档渐进式导出确认、
 # 统一渐进式成果面板与按项目多轮历史，以及延迟创建/复用的高保真预览实例。
 # 3.0.4 面向报障的可用性收尾——全局滚动日志、环境快照与一键诊断
@@ -64,7 +64,7 @@ from typing import Dict
 # 1.4.0 为修订记录以 _revision_record.md 为唯一维护点，并修复修订表
 # 回填、排版与换行；1.3.0 的 mermaid 官方网页渲染后端已撤销（ad5c1fd），未发布；
 # 1.2.0 为多窗口、版本控制变更、mermaid-cli 渲染与机器可读 CLI 发布。
-APP_VERSION = "3.2.0"
+APP_VERSION = "3.0.5"
 
 # 项目清单 ``project.yml`` 的模式版本。每次不兼容变更必须 +1 并实现迁移。
 # v2（V2.8）新增可选 ``documentKind`` / ``chapters`` / ``variables`` / ``standardPack``；

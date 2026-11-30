@@ -57,9 +57,15 @@ def plain_text_to_word_html(text: str, title: str = "") -> str:
     blocks: List[str] = []
     paragraph: List[str] = []
     for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        stripped = line.strip()
-        if stripped:
-            paragraph.append(_html.escape(stripped, quote=False))
+        trimmed = line.rstrip()
+        if trimmed:
+            expanded = trimmed.expandtabs(4)
+            leading = len(expanded) - len(expanded.lstrip(" "))
+            if leading > 0:
+                formatted = ("&nbsp;" * leading) + _html.escape(expanded[leading:], quote=False)
+            else:
+                formatted = _html.escape(expanded, quote=False)
+            paragraph.append(formatted)
         elif paragraph:
             blocks.append("<p>{0}</p>".format("<br/>".join(paragraph)))
             del paragraph[:]

@@ -246,6 +246,7 @@ class MainWindow(QMainWindow):
         self._content_workspace = None
         self._content_index_ready = False
         self._content_current_file: Optional[str] = None
+        self._convert_dialog = None
 
         self._build_ui()
         self._build_menu()
@@ -6371,10 +6372,10 @@ class MainWindow(QMainWindow):
         paths_or_target: Optional[object] = None,
         target_format: Optional[str] = None,
     ) -> None:
-        """文档互转：处理任意文件（Word/PDF/Markdown），无需打开项目。
+        """文档互转：非模态独立工具窗（单实例复用，不阻塞主窗口编辑与浏览）。
 
-        工具菜单、首页互转卡与首页拖放共用此入口；拖放路径（文件夹由
-        ``ConvertDialog._ingest_paths`` 展开一层）在打开对话框前填入清单。
+        工具菜单、命令面板、首页互转卡与首页拖放共用此入口；若工具窗已打开则前置激活
+        并追加新路径/切换目标格式。
         """
         from doc_tool.ui.convert_dialog import ConvertDialog
 
@@ -6387,18 +6388,56 @@ class MainWindow(QMainWindow):
         elif isinstance(paths_or_target, Path):
             paths = [paths_or_target]
 
-        dialog = ConvertDialog(parent=self, busy_check=lambda: self.runner.is_running)
-        try:
-            if target and hasattr(dialog, "_format_combo"):
+        existing = getattr(self, "_convert_dialog", None)
+        reusable = False
+        if existing is not None and not getattr(existing, "_closing", False):
+            try:
+                reusable = bool(existing.isVisible()) if hasattr(existing, "isVisible") else True
+            except RuntimeError:
+                reusable = False
+
+        if reusable:
+            dialog = existing
+        else:
+            dialog = ConvertDialog(parent=self, busy_check=lambda: self.runner.is_running)
+            if hasattr(dialog, "set_cross_module_callbacks"):
+                dialog.set_cross_module_callbacks(
+                    on_import_project=self._on_import_document,
+                    on_send_to_pdf_toolbox=self._on_pdf_toolbox,
+                )
+            self._convert_dialog = dialog
+
+            def _cleanup_convert_ref(_res=None, dlg=dialog) -> None:
+                if getattr(self, "_convert_dialog", None) is dlg:
+                    self._convert_dialog = None
+                if hasattr(dlg, "deleteLater"):
+                    try:
+                        dlg.deleteLater()
+                    except RuntimeError:
+                        pass
+
+            if hasattr(dialog, "finished"):
+                try:
+                    dialog.finished.connect(_cleanup_convert_ref)
+                except Exception:
+                    pass
+
+        if target:
+            if hasattr(dialog, "set_target_format"):
+                dialog.set_target_format(target)
+            elif hasattr(dialog, "_format_combo"):
                 idx = dialog._format_combo.findData(target)
                 if idx >= 0:
                     dialog._format_combo.setCurrentIndex(idx)
-            if paths:
-                dialog._ingest_paths(list(paths))
-            dialog.exec()
-        finally:
-            if hasattr(dialog, "deleteLater"):
-                dialog.deleteLater()
+        if paths:
+            dialog._ingest_paths(list(paths))
+
+        if hasattr(dialog, "show"):
+            dialog.show()
+        if hasattr(dialog, "raise_"):
+            dialog.raise_()
+        if hasattr(dialog, "activateWindow"):
+            dialog.activateWindow()
 
     def _on_template_fill(self, paths: Optional[list] = None) -> None:
         """模板填充向导：底模 + 多个 Markdown 按顺序合并为单个 Word（无需项目）。"""
@@ -8024,6 +8063,15 @@ class MainWindow(QMainWindow):
                     self._task_hub.cancel_project(root)
                 event.ignore()
                 return
+            conv_dlg = getattr(self, "_convert_dialog", None)
+            if conv_dlg is not None and not getattr(conv_dlg, "_closing", False):
+                try:
+                    if hasattr(conv_dlg, "close") and not conv_dlg.close():
+                        event.ignore()
+                        return
+                except RuntimeError:
+                    pass
+                self._convert_dialog = None
             self._cleanup_export_template_staging()
             self._persist_workspace_session()
             self._persist_geometry()

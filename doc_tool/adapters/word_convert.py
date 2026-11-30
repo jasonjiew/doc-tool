@@ -26,6 +26,8 @@
 from __future__ import annotations
 
 import os
+import queue
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -84,6 +86,7 @@ _WD_FORMAT_DOCX = 12
 _WD_STATISTIC_PAGES = 2
 _WD_PAPER_A4 = 7
 _WD_PORTRAIT = 0
+_WD_LANDSCAPE = 1
 _MARGIN_TOP_PT = 72.0
 _MARGIN_BOTTOM_PT = 72.0
 _MARGIN_SIDE_PT = 85.05
@@ -154,7 +157,7 @@ class _WordHandle:
 
     def __init__(self) -> None:
         self._pid: Optional[int] = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._busy = False
         self._stage = ""
         self._owned_proven = False
@@ -439,12 +442,23 @@ def _embed_linked_pictures(document) -> str:
     return note
 
 
-def _apply_word_layout(document, with_toc: bool) -> str:
+def _html_requests_landscape(source: Path) -> bool:
+    """检测临时 HTML 是否声明了宽表横向输出（``doc-tool-landscape``）。"""
+    if source.suffix.lower() not in (".html", ".htm"):
+        return False
+    try:
+        head = source.read_text(encoding="utf-8", errors="ignore")[:4096]
+    except OSError:
+        return False
+    return 'name="doc-tool-landscape"' in head and 'content="1"' in head
+
+
+def _apply_word_layout(document, with_toc: bool, *, landscape: bool = False) -> str:
     """HTML 导入后的排版收口：图片内嵌、纸张与页边距、（可选）自动目录。
 
     CSS 的 ``@page`` 在 Word 的 HTML 导入器里不可靠，纸张与页边距一律在这里显式
     设置；目录用内置标题样式（1~3 级）生成，插入后立即刷新域，避免出现
-    「错误!未定义书签」。
+    「错误!未定义书签」。宽表（>6 列）自动切换 A4 横向并自适应表格列宽。
     """
     notes: List[str] = []
     pictures = _embed_linked_pictures(document)
@@ -453,13 +467,26 @@ def _apply_word_layout(document, with_toc: bool) -> str:
     try:
         setup = document.PageSetup
         setup.PaperSize = _WD_PAPER_A4
-        setup.Orientation = _WD_PORTRAIT
-        setup.TopMargin = _MARGIN_TOP_PT
-        setup.BottomMargin = _MARGIN_BOTTOM_PT
-        setup.LeftMargin = _MARGIN_SIDE_PT
-        setup.RightMargin = _MARGIN_SIDE_PT
+        setup.Orientation = _WD_LANDSCAPE if landscape else _WD_PORTRAIT
+        if landscape:
+            setup.TopMargin = 54.0
+            setup.BottomMargin = 54.0
+            setup.LeftMargin = 54.0
+            setup.RightMargin = 54.0
+            notes.append("宽表已自动切换 A4 横向")
+        else:
+            setup.TopMargin = _MARGIN_TOP_PT
+            setup.BottomMargin = _MARGIN_BOTTOM_PT
+            setup.LeftMargin = _MARGIN_SIDE_PT
+            setup.RightMargin = _MARGIN_SIDE_PT
     except Exception as exc:
         notes.append("页面设置未生效（{0}）".format(_classify_failure(exc)))
+    if landscape:
+        try:
+            for idx in range(1, int(document.Tables.Count) + 1):
+                document.Tables.Item(idx).AutoFitBehavior(2)  # wdAutoFitWindow
+        except Exception:
+            pass
     if with_toc:
         try:
             document.TablesOfContents.Add(
@@ -552,91 +579,17 @@ def _run_session(
             if parent:
                 os.makedirs(parent, exist_ok=True)
 
-            _stage(STAGE_OPEN, "打开 {0}".format(source.name))
-            started_open = time.monotonic()
-            opened = _open_word_document(word, source, mode)
-            if handle._pid is None:
-                handle.attach(word)
-            if report is not None:
-                report.timed(STAGE_OPEN, started_open, "已打开源文档")
-
-            if mode in PDF_EXPORT_MODES:
-                _stage(STAGE_PROCESS, "刷新分页并导出 PDF")
-                started_process = time.monotonic()
-                # 页数是廉价的（实测 1.2 秒），给用户一个体量读数；DOCX 源
-                # 额外 Repaginate 保证导出前分页一致。
-                pages = _page_count(opened)
-                try:
-                    opened.Repaginate()
-                except Exception:
-                    pass
-                notes = ""
-                if mode == MODE_HTML_TO_PDF:
-                    # HTML 的 CSS @page 在 Word 导入器里不可靠：A4 与页边距
-                    # 在这里显式设置（与 HTML→Word 同一套收口）。
-                    notes = _apply_word_layout(opened, with_toc)
-                problem = _export_pdf(opened, target, page_range)
-                opened.Close(SaveChanges=False)
-                opened = None
-                if report is not None:
-                    report.timed(STAGE_SAVE, started_process, "已写出 PDF")
-                if problem:
-                    return _outcome(
-                        mode, source, target, False, REASON_CONVERT_FAILED, problem,
-                        pages=pages, error_code="E6008",
-                    )
-                missing = _missing_output(target)
-                if missing:
-                    return _outcome(mode, source, target, False, REASON_OUTPUT_MISSING, missing)
-                detail = "源文档 {0} 页，PDF 已生成".format(pages) if pages else "PDF 已生成"
-                if page_range is not None:
-                    # 上界超出文档页数时 _export_pdf 会按页数收口，说明也要用实际范围。
-                    effective_to = page_range[1]
-                    if pages and effective_to > pages:
-                        effective_to = pages
-                    detail += "（第 {0}-{1} 页）".format(page_range[0], effective_to)
-                if notes:
-                    detail += "；{0}".format(notes)
-                return _outcome(
-                    mode, source, target, True, REASON_OK, detail, pages=pages
-                )
-
-            if mode == MODE_IMPORT_TO_DOCX:
-                # RTF/ODT 导入：原样另存为 DOCX，不做排版改动。
-                _stage(STAGE_SAVE, "另存为 DOCX")
-                started_save = time.monotonic()
-                opened.SaveAs2(str(target), FileFormat=_WD_FORMAT_DOCX)
-                opened.Close(SaveChanges=False)
-                opened = None
-                if report is not None:
-                    report.timed(STAGE_SAVE, started_save, "已写出 DOCX")
-                problem, paragraphs = _verify_docx_output(word, target)
-                if problem:
-                    return _outcome(mode, source, target, False, REASON_OUTPUT_MISSING, problem)
-                return _outcome(
-                    mode, source, target, True, REASON_OK,
-                    "导入 Word 完成，{0} 段".format(paragraphs),
-                )
-
-            # HTML → Word：排版收口（图片内嵌、纸张页边距、可选目录）→ 另存 → 复打开校验。
-            _stage(STAGE_PROCESS, "排版收口（图片内嵌、纸张页边距、目录）")
-            started_process = time.monotonic()
-            notes = _apply_word_layout(opened, with_toc)
-            _stage(STAGE_SAVE, "另存为 DOCX")
-            started_save = time.monotonic()
-            opened.SaveAs2(str(target), FileFormat=_WD_FORMAT_DOCX)
-            opened.Close(SaveChanges=False)
-            opened = None
-            if report is not None:
-                report.timed(STAGE_PROCESS, started_process, notes or "排版收口完成")
-                report.timed(STAGE_SAVE, started_save, "已写出 DOCX")
-            problem, paragraphs = _verify_docx_output(word, target)
-            if problem:
-                return _outcome(mode, source, target, False, REASON_OUTPUT_MISSING, problem)
-            detail = "HTML → Word {0} 段".format(paragraphs)
-            if notes:
-                detail += "；{0}".format(notes)
-            return _outcome(mode, source, target, True, REASON_OK, detail)
+            return _execute_with_word(
+                word,
+                source,
+                target,
+                mode,
+                handle,
+                with_toc=with_toc,
+                page_range=page_range,
+                report=report,
+                stage_fn=_stage,
+            )
         finally:
             if opened is not None:
                 try:
@@ -663,6 +616,414 @@ def _run_session(
     except Exception as exc:
         reason = _classify_failure(exc)
         return _outcome(mode, source, target, False, reason, repr(exc)[:300])
+
+
+def _execute_with_word(
+    word,
+    source: Path,
+    target: Path,
+    mode: str,
+    handle: _WordHandle,
+    *,
+    with_toc: bool = False,
+    page_range: Optional[Tuple[int, int]] = None,
+    report=None,
+    stage_fn=None,
+) -> WordConversionOutcome:
+    """在已就绪的 Word 实例上执行单文件 Open → 导出/另存 → Close。"""
+    def _stage(name: str, detail: str = "") -> None:
+        if stage_fn is not None:
+            stage_fn(name, detail)
+
+    opened = None
+    try:
+        parent = os.path.dirname(os.path.abspath(str(target)))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        _stage(STAGE_OPEN, "打开 {0}".format(source.name))
+        started_open = time.monotonic()
+        opened = _open_word_document(word, source, mode)
+        if handle._pid is None:
+            handle.attach(word)
+        if report is not None:
+            report.timed(STAGE_OPEN, started_open, "已打开源文档")
+
+        if mode in PDF_EXPORT_MODES:
+            _stage(STAGE_PROCESS, "刷新分页并导出 PDF")
+            started_process = time.monotonic()
+            pages = _page_count(opened)
+            try:
+                opened.Repaginate()
+            except Exception:
+                pass
+            notes = ""
+            if mode == MODE_HTML_TO_PDF:
+                notes = _apply_word_layout(
+                    opened, with_toc, landscape=_html_requests_landscape(source)
+                )
+            problem = _export_pdf(opened, target, page_range)
+            opened.Close(SaveChanges=False)
+            opened = None
+            if report is not None:
+                report.timed(STAGE_SAVE, started_process, "已写出 PDF")
+            if problem:
+                return _outcome(
+                    mode, source, target, False, REASON_CONVERT_FAILED, problem,
+                    pages=pages, error_code="E6008",
+                )
+            missing = _missing_output(target)
+            if missing:
+                return _outcome(mode, source, target, False, REASON_OUTPUT_MISSING, missing)
+            detail = "源文档 {0} 页，PDF 已生成".format(pages) if pages else "PDF 已生成"
+            if page_range is not None:
+                effective_to = page_range[1]
+                if pages and effective_to > pages:
+                    effective_to = pages
+                detail += "（第 {0}-{1} 页）".format(page_range[0], effective_to)
+            if notes:
+                detail += "；{0}".format(notes)
+            return _outcome(
+                mode, source, target, True, REASON_OK, detail, pages=pages
+            )
+
+        if mode == MODE_IMPORT_TO_DOCX:
+            _stage(STAGE_SAVE, "另存为 DOCX")
+            started_save = time.monotonic()
+            opened.SaveAs2(str(target), FileFormat=_WD_FORMAT_DOCX)
+            opened.Close(SaveChanges=False)
+            opened = None
+            if report is not None:
+                report.timed(STAGE_SAVE, started_save, "已写出 DOCX")
+            problem, paragraphs = _verify_docx_output(word, target)
+            if problem:
+                return _outcome(mode, source, target, False, REASON_OUTPUT_MISSING, problem)
+            return _outcome(
+                mode, source, target, True, REASON_OK,
+                "导入 Word 完成，{0} 段".format(paragraphs),
+            )
+
+        if mode == MODE_PDF_TO_DOCX:
+            _stage(STAGE_SAVE, "另存为 DOCX")
+            started_save = time.monotonic()
+            opened.SaveAs2(str(target), FileFormat=_WD_FORMAT_DOCX)
+            opened.Close(SaveChanges=False)
+            opened = None
+            if report is not None:
+                report.timed(STAGE_SAVE, started_save, "已写出 DOCX")
+            problem, paragraphs = _verify_docx_output(word, target)
+            if problem:
+                return _outcome(mode, source, target, False, REASON_OUTPUT_MISSING, problem)
+            return _outcome(
+                mode, source, target, True, REASON_OK,
+                "PDF → Word {0} 段".format(paragraphs),
+            )
+
+        _stage(STAGE_PROCESS, "排版收口（图片内嵌、纸张页边距、目录）")
+        started_process = time.monotonic()
+        notes = _apply_word_layout(opened, with_toc)
+        _stage(STAGE_SAVE, "另存为 DOCX")
+        started_save = time.monotonic()
+        opened.SaveAs2(str(target), FileFormat=_WD_FORMAT_DOCX)
+        opened.Close(SaveChanges=False)
+        opened = None
+        if report is not None:
+            report.timed(STAGE_PROCESS, started_process, notes or "排版收口完成")
+            report.timed(STAGE_SAVE, started_save, "已写出 DOCX")
+        problem, paragraphs = _verify_docx_output(word, target)
+        if problem:
+            return _outcome(mode, source, target, False, REASON_OUTPUT_MISSING, problem)
+        detail = "HTML → Word {0} 段".format(paragraphs)
+        if notes:
+            detail += "；{0}".format(notes)
+        return _outcome(mode, source, target, True, REASON_OK, detail)
+    finally:
+        if opened is not None:
+            try:
+                opened.Close(SaveChanges=False)
+            except Exception:
+                pass
+
+
+def _is_rpc_fatal(exc: BaseException) -> bool:
+    """判断异常是否为 COM RPC 断开/进程崩溃类错误（需要销毁并重建 Word 实例）。"""
+    text = str(exc).lower()
+    return any(
+        token in text
+        for token in (
+            "0x800706be",
+            "-2147023170",
+            "0x800706ba",
+            "-2147023174",
+            "0x80010108",
+            "-2147417848",
+            "0x80010100",
+            "rpc",
+            "被调用方拒绝",
+            "服务器出现意外情况",
+        )
+    )
+
+
+class WordConvertSession:
+    """批内 Word COM 会话复用器：同批多文件复用单一专用 Word 实例并在故障后自愈。
+
+    用法::
+
+        with WordConvertSession() as session:
+            for src, dst in jobs:
+                outcome = session.convert_document(src, dst, mode)
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._job_queue: Optional[queue.Queue] = None
+        self._worker_thread: Optional[threading.Thread] = None
+        self._handle: Optional[_WordHandle] = None
+        self._closed = False
+
+    def __enter__(self) -> "WordConvertSession":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def _start_worker(self) -> None:
+        job_q: queue.Queue = queue.Queue()
+        handle = _WordHandle()
+
+        def _worker() -> None:
+            try:
+                import pythoncom
+                import win32com.client
+            except ImportError as exc:
+                while True:
+                    item = job_q.get()
+                    if item is None:
+                        break
+                    job, done_ev, box = item
+                    box.append(_outcome(
+                        job["mode"], job["source"], job["target"],
+                        False, REASON_WORD_UNAVAILABLE,
+                        "未安装 pywin32，无法调用 Word：{0}".format(exc),
+                    ))
+                    done_ev.set()
+                return
+
+            word = None
+            pythoncom.CoInitialize()
+            try:
+                while True:
+                    item = job_q.get()
+                    if item is None:
+                        break
+                    job, done_ev, box = item
+                    source = job["source"]
+                    target = job["target"]
+                    mode = job["mode"]
+                    report = job["report"]
+                    progress_cb = job["progress_cb"]
+
+                    def _stage(name: str, detail: str = "") -> None:
+                        handle.set_stage(name)
+                        if report is not None:
+                            report.stage(name, detail, outcome=STAGE_PENDING)
+                        if progress_cb is not None:
+                            try:
+                                progress_cb(name, detail)
+                            except Exception:
+                                pass
+
+                    try:
+                        if word is None:
+                            _stage(STAGE_BUSY_LOCK, "等待可用的 Word 会话")
+                            pids_before = _get_winword_pids()
+                            if report is not None:
+                                report.ownership.pidsBefore = sorted(pids_before)
+                            _stage(STAGE_START, "启动专用 Word 实例")
+                            started_start = time.monotonic()
+                            word = win32com.client.DispatchEx("Word.Application")
+                            handle.attach(word, pids_before)
+                            if report is not None:
+                                report.timed(STAGE_START, started_start, "专用 Word 实例已建立")
+                            word.Visible = False
+                            word.DisplayAlerts = 0
+                            try:
+                                word.AutomationSecurity = 3
+                            except Exception:
+                                pass
+                        outcome = _execute_with_word(
+                            word,
+                            source,
+                            target,
+                            mode,
+                            handle,
+                            with_toc=job["with_toc"],
+                            page_range=job["page_range"],
+                            report=report,
+                            stage_fn=_stage,
+                        )
+                        box.append(outcome)
+                    except Exception as exc:
+                        reason = _classify_failure(exc)
+                        if _is_rpc_fatal(exc):
+                            # 熔断：RPC 断开时立即按归属销毁当前实例，下个文件冷启干净实例
+                            handle.kill()
+                            handle.detach()
+                            word = None
+                        box.append(_outcome(mode, source, target, False, reason, repr(exc)[:300]))
+                    finally:
+                        handle.end()
+                        done_ev.set()
+            finally:
+                if word is not None:
+                    try:
+                        word.Quit(SaveChanges=False)
+                    except Exception:
+                        handle.kill()
+                handle.detach()
+                handle.end()
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+
+        thread = threading.Thread(
+            target=_worker, name="doc-tool-word-session", daemon=True
+        )
+        # 调用方已持有 self._lock；先绑定句柄再启动线程，避免重复加锁死锁
+        self._job_queue = job_q
+        self._worker_thread = thread
+        self._handle = handle
+        thread.start()
+
+    def _reset_worker_after_fault(self) -> None:
+        with self._lock:
+            old_q = self._job_queue
+            old_handle = self._handle
+            self._job_queue = None
+            self._worker_thread = None
+            self._handle = None
+        if old_handle is not None:
+            old_handle.kill()
+            old_handle.detach()
+            old_handle.end()
+        if old_q is not None:
+            try:
+                old_q.put(None)
+            except Exception:
+                pass
+
+    def convert_document(
+        self,
+        source: Path,
+        target: Path,
+        mode: str,
+        timeout_seconds: Optional[float] = None,
+        with_toc: bool = False,
+        page_range: Optional[Tuple[int, int]] = None,
+        report: Optional[WordOperationReport] = None,
+        budgets=None,
+        progress_cb: Optional[Callable[[str, str], None]] = None,
+        cancel_token=None,
+    ) -> WordConversionOutcome:
+        if mode not in CONVERT_MODES:
+            raise ValueError("未知转换方向: {0}".format(mode))
+        if timeout_seconds is None:
+            timeout_seconds = float(default_timeout_seconds(mode))
+        source = Path(source)
+        target = Path(target)
+        if not source.is_file():
+            return _outcome(mode, source, target, False, REASON_CONVERT_FAILED, "源文件不存在")
+
+        if report is None:
+            report = WordOperationReport(
+                operation="word-convert:{0}".format(mode),
+                source=str(source), target=str(target),
+                budgets=budgets if budgets is not None else budgets_for_timeout(timeout_seconds),
+            )
+        elif budgets is not None:
+            report.budgets = budgets
+
+        with self._lock:
+            if self._closed:
+                return _outcome(mode, source, target, False, REASON_CONVERT_FAILED, "Word 会话已关闭")
+            if self._job_queue is None or self._worker_thread is None or not self._worker_thread.is_alive():
+                self._start_worker()
+            job_q = self._job_queue
+            handle = self._handle
+
+        def _abort_owned_word() -> None:
+            if handle is not None and handle._owned_proven:
+                handle.kill()
+
+        if cancel_token is not None and hasattr(cancel_token, "register_abort_hook"):
+            cancel_token.register_abort_hook(_abort_owned_word)
+
+        done_ev = threading.Event()
+        box: list = []
+        started = time.monotonic()
+        try:
+            job_q.put((
+                {
+                    "source": source,
+                    "target": target,
+                    "mode": mode,
+                    "with_toc": with_toc,
+                    "page_range": page_range,
+                    "report": report,
+                    "progress_cb": progress_cb,
+                },
+                done_ev,
+                box,
+            ))
+            finished = done_ev.wait(timeout=max(1.0, float(timeout_seconds)))
+        finally:
+            if cancel_token is not None and hasattr(cancel_token, "unregister_abort_hook"):
+                cancel_token.unregister_abort_hook(_abort_owned_word)
+
+        elapsed = time.monotonic() - started
+        if not finished:
+            stage = (handle.stage if handle is not None else None) or STAGE_PROCESS
+            if handle is not None:
+                report.set_ownership(handle.ownership(report))
+                stop = stop_and_cleanup(handle, report.budgets.stop, report=report)
+            else:
+                stop = None
+            self._reset_worker_after_fault()
+            detail = "Word「{0}」超过 {1:g} 秒，{2}".format(
+                STAGE_LABELS.get(stage, stage),
+                float(timeout_seconds),
+                stop.summary_line() if stop else "已销毁当前 Word 实例",
+            )
+            return _outcome(mode, source, target, False, REASON_TIMEOUT, detail, elapsed_seconds=elapsed)
+
+        outcome = box[0] if box else _outcome(
+            mode, source, target, False, REASON_CONVERT_FAILED, "Word 会话未返回结果"
+        )
+        outcome.elapsed_seconds = elapsed
+        if not outcome.ok and _is_rpc_fatal(RuntimeError(outcome.detail)):
+            self._reset_worker_after_fault()
+        return outcome
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            job_q = self._job_queue
+            thread = self._worker_thread
+            handle = self._handle
+            self._job_queue = None
+            self._worker_thread = None
+            self._handle = None
+        if job_q is not None:
+            try:
+                job_q.put(None)
+            except Exception:
+                pass
+        if thread is not None:
+            thread.join(timeout=8.0)
+            if thread.is_alive() and handle is not None:
+                handle.kill()
+                thread.join(timeout=2.0)
 
 
 def _missing_output(target: Path) -> str:
@@ -702,6 +1063,7 @@ def convert_document(
     report: Optional[WordOperationReport] = None,
     budgets=None,
     progress_cb: Optional[Callable[[str, str], None]] = None,
+    cancel_token=None,
 ) -> WordConversionOutcome:
     """把 ``source`` 转成 ``target``。方向由 ``mode`` 指定。
 
@@ -744,10 +1106,21 @@ def convert_document(
         finally:
             handle.end()
 
+    def _abort_owned_word() -> None:
+        if handle._owned_proven:
+            handle.kill()
+
+    if cancel_token is not None and hasattr(cancel_token, "register_abort_hook"):
+        cancel_token.register_abort_hook(_abort_owned_word)
+
     started = time.monotonic()
     thread = threading.Thread(target=_worker, name="doc-tool-word-convert", daemon=True)
     thread.start()
-    thread.join(max(1.0, float(timeout_seconds)))
+    try:
+        thread.join(max(1.0, float(timeout_seconds)))
+    finally:
+        if cancel_token is not None and hasattr(cancel_token, "unregister_abort_hook"):
+            cancel_token.unregister_abort_hook(_abort_owned_word)
     elapsed = time.monotonic() - started
 
     if thread.is_alive():

@@ -26,7 +26,8 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from doc_tool.domain.errors import (
     ConversionTargetExistsError,
@@ -46,6 +47,9 @@ KIND_MARKDOWN_TO_DOCX = "markdown_to_docx"
 KIND_HTML_TO_DOCX = "html_to_docx"
 KIND_DOCX_TO_MARKDOWN = "docx_to_markdown"
 KIND_DOCX_TO_HTML = "docx_to_html"
+KIND_DOC_TO_DOCX = "doc_to_docx"
+KIND_DOC_TO_MARKDOWN = "doc_to_markdown"
+KIND_DOC_TO_HTML = "doc_to_html"
 KIND_MARKDOWN_TO_HTML = "markdown_to_html"
 KIND_HTML_TO_PDF = "html_to_pdf"
 KIND_TXT_TO_PDF = "txt_to_pdf"
@@ -61,7 +65,9 @@ KIND_RTF_TO_TXT = "rtf_to_txt"
 KIND_ODT_TO_PDF = "odt_to_pdf"
 KIND_ODT_TO_DOCX = "odt_to_docx"
 
-# 源扩展名按族分组（小写、带点）；.doc 与 .docx 同属 Word 族。
+# 源扩展名按族分组（小写、带点）；.doc 支持直连 PDF/DOCX 及经临时 DOCX 的 MD/HTML 组合方向。
+DOCX_SUFFIXES = (".docx",)
+LEGACY_DOC_SUFFIXES = (".doc",)
 DOC_SUFFIXES = (".docx", ".doc")
 PDF_SUFFIXES = (".pdf",)
 MARKDOWN_SUFFIXES = (".md", ".markdown")
@@ -80,6 +86,11 @@ TARGET_HTML = "html"
 TARGET_TEXT = "txt"
 TARGET_CSV = "csv"
 TARGET_XLSX = "xlsx"
+
+CONFLICT_RENAME = "rename"
+CONFLICT_OVERWRITE = "overwrite"
+CONFLICT_ERROR = "error"
+CONFLICT_POLICIES = (CONFLICT_RENAME, CONFLICT_OVERWRITE, CONFLICT_ERROR)
 
 
 @dataclass(frozen=True)
@@ -112,12 +123,24 @@ DIRECTIONS = (
         word_mode="docx_to_pdf", is_default=True,
     ),
     Direction(
-        KIND_DOCX_TO_MARKDOWN, "Word → Markdown", DOC_SUFFIXES, TARGET_MARKDOWN, ".md",
+        KIND_DOCX_TO_MARKDOWN, "Word → Markdown", DOCX_SUFFIXES, TARGET_MARKDOWN, ".md",
         backend="markdown", markdown_assets=True,
     ),
     Direction(
-        KIND_DOCX_TO_HTML, "Word → HTML", DOC_SUFFIXES, TARGET_HTML, ".html",
+        KIND_DOCX_TO_HTML, "Word → HTML", DOCX_SUFFIXES, TARGET_HTML, ".html",
         backend="docx_to_html", markdown_assets=True,
+    ),
+    Direction(
+        KIND_DOC_TO_MARKDOWN, "Word (.doc) → Markdown", LEGACY_DOC_SUFFIXES, TARGET_MARKDOWN, ".md",
+        backend="doc_to_markdown", markdown_assets=True,
+    ),
+    Direction(
+        KIND_DOC_TO_HTML, "Word (.doc) → HTML", LEGACY_DOC_SUFFIXES, TARGET_HTML, ".html",
+        backend="doc_to_html", markdown_assets=True,
+    ),
+    Direction(
+        KIND_DOC_TO_DOCX, "Word (.doc) → DOCX", LEGACY_DOC_SUFFIXES, TARGET_DOCX, ".docx",
+        word_mode="import_to_docx",
     ),
     Direction(
         KIND_PDF_TO_DOCX, "PDF → Word", PDF_SUFFIXES, TARGET_DOCX, ".docx",
@@ -235,6 +258,8 @@ _COMPOSITE_TIMEOUT_MODES = {
     "text_to_pdf": "html_to_pdf",
     "import_to_markdown": "import_to_docx",
     "import_to_text": "import_to_docx",
+    "doc_to_markdown": "import_to_docx",
+    "doc_to_html": "import_to_docx",
 }
 
 # Word 产出 DOCX 的方向：成功后做标题结构核验（可导入章节树的信号）。
@@ -409,8 +434,6 @@ def available_targets_for(source: PathLike) -> List[Tuple[str, str]]:
     targets: List[Tuple[str, str]] = []
     seen = set()
     for row in rows:
-        if suffix == ".doc" and row.target_format != TARGET_PDF:
-            continue
         if row.target_format not in seen:
             seen.add(row.target_format)
             label = TARGET_LABELS.get(row.target_format, row.target_format.upper())
@@ -439,67 +462,88 @@ def format_file_size(size_bytes: int) -> str:
 
 
 
-def validate_source_signature(path: PathLike) -> Tuple[bool, str]:
-    """校验源文件特征头与声明的扩展名是否一致，防范伪装或严重损坏的文件。
+_IMAGE_MAGIC_HEADERS = (b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"BM")
+_EXECUTABLE_MAGIC_HEADERS = (
+    b"\x7fELF",
+    b"\xfe\xed\xfa\xce",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xcf\xfa\xed\xfe",
+)
 
-    返回 (is_valid, error_message)。
+
+def inspect_source_signature(path: PathLike) -> Tuple[str, str]:
+    """三态检测源文件特征头，兼顾伪装拦截与透明加密（DocGuard）密文软放行。
+
+    返回 ``(state, message)``，其中 ``state`` 取值为：
+    - ``"valid"``：文件头与扩展名完全匹配；
+    - ``"encrypted_suspect"``：非黑名单二进制头且非 0 字节，未匹配明文特征头，
+      可能为亿赛通等透明加密落盘密文（或损坏文件）；
+    - ``"invalid"``：0 字节空文件、明确伪装（MZ/ELF/Mach-O/图片头）或不支持扩展名。
     """
     path = Path(path)
     if not path.is_file():
-        return False, f"源文件不存在或不是文件：{path}"
+        return "invalid", f"源文件不存在或不是文件：{path}"
     try:
         size = path.stat().st_size
     except OSError as exc:
-        return False, f"无法读取源文件信息（{exc}）：{path.name}"
+        return "invalid", f"无法读取源文件信息（{exc}）：{path.name}"
     if size == 0:
-        return False, f"源文件为空文件（0 字节），无内容可转换：{path.name}"
+        return "invalid", f"源文件为空文件（0 字节），无内容可转换：{path.name}"
 
     suffix = path.suffix.lower()
     if suffix not in SUPPORTED_SUFFIXES:
-        return False, f"不支持的文件扩展名：{suffix or '无扩展名'}"
+        return "invalid", f"不支持的文件扩展名：{suffix or '无扩展名'}"
 
     try:
         with open(str(path), "rb") as f:
             header = f.read(1024)
     except OSError as exc:
-        return False, f"无法读取文件头部特征（{exc}）：{path.name}"
+        return "invalid", f"无法读取文件头部特征（{exc}）：{path.name}"
 
-    # 1. 拦截伪装成文档的 Windows PE 可执行程序 (MZ)
+    # 1. 黑名单：明确伪装成文档的可执行程序与图片文件
     if header.startswith(b"MZ"):
-        return False, f"检测到可执行程序二进制特征（MZ），拒绝转换伪装程序：{path.name}"
+        return "invalid", f"检测到可执行程序二进制特征（MZ），拒绝转换伪装程序：{path.name}"
+    if header.startswith(_EXECUTABLE_MAGIC_HEADERS):
+        return "invalid", f"检测到二进制程序文件头，拒绝转换伪装文件：{path.name}"
+    if header.startswith(_IMAGE_MAGIC_HEADERS):
+        return "invalid", f"文件扩展名为 {suffix}，但实际为图片文件（伪装扩展名）：{path.name}"
 
     # 2. Office OpenXML 格式 (.docx, .xlsx, .odt) 必须为 ZIP 容器且以 PK 开头
     if suffix in (".docx", ".xlsx", ".odt"):
-        if header.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"BM")):
-            return False, f"文件扩展名为 {suffix}，但实际为图片文件（伪装扩展名）：{path.name}"
         if size < 22 or not header.startswith(b"PK"):
-            return False, f"文件扩展名为 {suffix}，但缺少合法的 ZIP 压缩包头部标识（PK）：{path.name}"
+            return "encrypted_suspect", f"文件扩展名为 {suffix}，但缺少合法的 ZIP 压缩包头部标识（PK）：{path.name}"
 
     # 3. PDF 格式在其前 1024 字节内必须包含 %PDF-
     elif suffix == ".pdf":
-        if header.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"BM")):
-            return False, f"文件扩展名为 .pdf，但实际为图片文件（伪装扩展名）：{path.name}"
         if size < 20 or b"%PDF-" not in header:
-            return False, f"文件扩展名为 .pdf，但未检测到合法的 PDF 文件头标识（%PDF-）：{path.name}"
+            return "encrypted_suspect", f"文件扩展名为 .pdf，但未检测到合法的 PDF 文件头标识（%PDF-）：{path.name}"
 
     # 4. RTF 格式
     elif suffix == ".rtf":
         if size < 10 or not header.lstrip().startswith(b"{\\rtf"):
-            return False, f"文件扩展名为 .rtf，但缺少 RTF 格式头部标识（{{\\rtf）：{path.name}"
+            return "encrypted_suspect", f"文件扩展名为 .rtf，但缺少 RTF 格式头部标识（{{\\rtf）：{path.name}"
 
     # 5. Word 97-2003 复合文档 (.doc)
     elif suffix == ".doc":
         if size < 512 or not header.startswith(b"\xd0\xcf\x11\xe0"):
-            return False, f"文件扩展名为 .doc，但缺少复合二进制文档（OLE2）头部标识：{path.name}"
+            return "encrypted_suspect", f"文件扩展名为 .doc，但缺少复合二进制文档（OLE2）头部标识：{path.name}"
 
-    # 6. 纯文本与表格源不得为 ELF/Mach-O 二进制，非 UTF-16 时不得包含 NUL 二进制字符
+    # 6. 纯文本与表格源，非 UTF-16 时不得包含 NUL 二进制字符
     elif suffix in (".txt", ".md", ".markdown", ".csv", ".html", ".htm"):
-        if header.startswith((b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe")):
-            return False, f"文件扩展名为纯文本/数据格式，但检测到二进制程序文件头，拒绝转换：{path.name}"
         if not header.startswith((b"\xff\xfe", b"\xfe\xff")) and b"\x00" in header[:512]:
-            return False, f"纯文本/数据文件检测到二进制空字符（NUL），可能是二进制文件伪装或已损坏：{path.name}"
+            return "encrypted_suspect", f"纯文本/数据文件检测到二进制空字符（NUL），可能是加密密文或已损坏：{path.name}"
 
-    return True, ""
+    return "valid", ""
+
+
+def validate_source_signature(path: PathLike) -> Tuple[bool, str]:
+    """校验源文件特征头与声明的扩展名是否一致，防范伪装或严重损坏的文件。
+
+    返回 (is_valid, error_message)。
+    """
+    state, msg = inspect_source_signature(path)
+    return (state == "valid", msg)
 
 def error_resolution_guide(error_code: Optional[str], detail: str = "") -> Tuple[str, str]:
     guides = {
@@ -555,14 +599,7 @@ def detect_kind(source: PathLike, target_format: Optional[str] = None) -> str:
             ),
             details={"source": Path(source).name},
         )
-    if suffix == ".doc" and target_format not in (None, TARGET_PDF):
-        raise UnsupportedConversionError(
-            suggested_action=(
-                "旧版 .doc 仅支持转出 PDF；如需 Markdown/HTML 等其他格式，"
-                "请先转成 .docx（RTF 可直接转 Word 后再导出）。"
-            ),
-            details={"source": Path(source).name},
-        )
+
     row = None
     if target_format:
         row = next((item for item in rows if item.target_format == target_format), None)
@@ -587,6 +624,65 @@ def assets_dir_for(target: PathLike) -> Path:
     """Word → Markdown 系的资源目录（图片与复杂表格），与输出文件同级。"""
     target = Path(target)
     return target.parent / (target.stem + "_assets")
+
+
+def _resolve_path_safe(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path
+
+
+def resolve_unique_target(
+    target: PathLike,
+    kind: str,
+    claimed_targets: Optional[set] = None,
+    claimed_assets: Optional[set] = None,
+) -> Path:
+    """同名冲突「自动递增改名」：生成 ``stem (1).ext``（及同步 ``stem (1)_assets/``）。
+
+    同时跳过磁盘已存在的文件/目录以及同批次已占用的目标路径。
+    """
+    base = Path(target)
+    claimed_t = claimed_targets or set()
+    claimed_a = claimed_assets or set()
+    needs_assets = kind in MARKDOWN_ASSETS_KINDS
+
+    def _is_available(candidate: Path) -> bool:
+        resolved = _resolve_path_safe(candidate)
+        if candidate.exists() or resolved in claimed_t or resolved in claimed_a:
+            return False
+        if needs_assets:
+            assets = assets_dir_for(candidate)
+            resolved_assets = _resolve_path_safe(assets)
+            if assets.exists() or resolved_assets in claimed_a or resolved_assets in claimed_t:
+                return False
+        return True
+
+    if _is_available(base):
+        return base
+    counter = 1
+    while True:
+        candidate = base.parent / "{0} ({1}){2}".format(base.stem, counter, base.suffix)
+        if _is_available(candidate):
+            return candidate
+        counter += 1
+
+
+def direction_requires_word(
+    kind: str,
+    *,
+    template_path: Optional[PathLike] = None,
+    with_toc: bool = False,
+) -> bool:
+    """判断该转换方向当前配置下是否需要调用本机 Microsoft Word。"""
+    direction = DIRECTION_BY_KIND.get(kind)
+    if direction is None:
+        return False
+    if kind == KIND_MARKDOWN_TO_DOCX and template_path is not None:
+        # 模板填充为纯 Python 装配，仅勾选「出稿后用 Word 刷新目录/域」时才调用 Word。
+        return bool(with_toc)
+    return bool(direction.word_mode or direction.backend in _WORD_COMPOSITES)
 
 
 def parse_page_range(text: Optional[str]) -> Optional[Tuple[int, int]]:
@@ -616,6 +712,7 @@ def build_plan(
     validate_signature: bool = False,
     template_path: Optional[PathLike] = None,
     template_style_map: Optional[Dict[str, int]] = None,
+    conflict_policy: Optional[str] = None,
 ) -> ConversionPlan:
     """构造单个文件的转换计划，顺带做输入输出可用性预检。
 
@@ -646,10 +743,15 @@ def build_plan(
                 details={"source": source.name},
             )
     if validate_signature:
-        is_valid, err_msg = validate_source_signature(source)
-        if not is_valid:
+        sig_state, err_msg = inspect_source_signature(source)
+        if sig_state == "invalid":
             raise UnsupportedConversionError(
                 suggested_action=err_msg,
+                details={"source": source.name},
+            )
+        if sig_state == "encrypted_suspect" and DIRECTION_BY_KIND[kind].backend != "word":
+            raise UnsupportedConversionError(
+                suggested_action=f"文件可能已被加密系统加密（{err_msg}），纯 Python 离线方向无法读取。",
                 details={"source": source.name},
             )
     if output_dir:
@@ -666,16 +768,22 @@ def build_plan(
                 suggested_action="无法创建或访问输出目录：{0}".format(exc),
                 details={"target": str(out_p)},
             )
+    policy = (conflict_policy or (CONFLICT_OVERWRITE if overwrite else CONFLICT_ERROR)).strip().lower()
+    if policy not in CONFLICT_POLICIES:
+        policy = CONFLICT_OVERWRITE if overwrite else CONFLICT_ERROR
     target = target_for(source, kind, output_dir)
-    if target.exists() and not overwrite:
-        raise ConversionTargetExistsError(details={"target": str(target)})
-    if kind in MARKDOWN_ASSETS_KINDS:
-        assets = assets_dir_for(target)
-        if assets.exists() and not overwrite:
-            raise ConversionTargetExistsError(
-                suggested_action="资源目录已存在，勾选「覆盖同名文件」或改用其他输出目录。",
-                details={"target": str(assets)},
-            )
+    if policy == CONFLICT_RENAME:
+        target = resolve_unique_target(target, kind)
+    elif policy == CONFLICT_ERROR:
+        if target.exists():
+            raise ConversionTargetExistsError(details={"target": str(target)})
+        if kind in MARKDOWN_ASSETS_KINDS:
+            assets = assets_dir_for(target)
+            if assets.exists():
+                raise ConversionTargetExistsError(
+                    suggested_action="资源目录已存在，勾选「覆盖同名文件」或改用其他输出目录。",
+                    details={"target": str(assets)},
+                )
     return ConversionPlan(
         source=source,
         target=target,
@@ -770,17 +878,31 @@ def error_for_reason(reason: str, timeout_seconds: Optional[float] = None) -> Do
 def _call_converter(
     converter, source, target, mode: str, timeout_seconds: float, with_toc: bool,
     page_range: Optional[Tuple[int, int]],
+    progress_cb: Optional[Callable[[str, str], None]] = None,
+    cancel_token=None,
 ):
-    """调 Word 转换器；页范围仅在给出时以关键字下传，兼容既有 5 参注入实现。"""
-    if page_range is None:
-        return converter(source, target, mode, timeout_seconds, with_toc)
-    return converter(
-        source, target, mode, timeout_seconds, with_toc, page_range=page_range
-    )
+    """调 Word 转换器；页范围与阶段回调仅在给出/接收方支持时下传，兼容既有 5 参注入实现。"""
+    import inspect
+
+    kwargs: Dict[str, Any] = {}
+    if page_range is not None:
+        kwargs["page_range"] = page_range
+    try:
+        params = inspect.signature(converter).parameters
+        accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if progress_cb is not None and (accepts_varkw or "progress_cb" in params):
+            kwargs["progress_cb"] = progress_cb
+        if cancel_token is not None and (accepts_varkw or "cancel_token" in params):
+            kwargs["cancel_token"] = cancel_token
+    except (TypeError, ValueError):
+        pass
+    return converter(source, target, mode, timeout_seconds, with_toc, **kwargs)
 
 
 def _markdown_to_docx_via_word(
-    plan: ConversionPlan, timeout_seconds: float, converter, with_toc: bool
+    plan: ConversionPlan, timeout_seconds: float, converter, with_toc: bool,
+    progress_cb: Optional[Callable[[str, str], None]] = None,
+    cancel_token=None,
 ):
     """Markdown → Word：先渲染成带排版样式的 HTML 落临时目录，再交 Word 导入。"""
     import tempfile
@@ -795,16 +917,17 @@ def _markdown_to_docx_via_word(
             ok=False, reason="encoding_failed", error_code=exc.code,
             detail=exc.user_message + " " + exc.suggested_action,
         )
-    document = markdown_to_word_html(text, source.parent, title=source.stem)
     with tempfile.TemporaryDirectory(prefix="doc-tool-md2docx-") as workspace:
-        # 图片已在 HTML 里改写成绝对 file URI，因此 HTML 可以放心待在临时目录，
-        # 不在用户目录里留任何中间文件。
+        # 图片及 Mermaid PNG 均写入临时工作目录并改写为绝对 file URI，不污染用户目录。
+        document = markdown_to_word_html(
+            text, source.parent, title=source.stem, mermaid_dir=Path(workspace)
+        )
         html_path = Path(workspace) / (source.stem + ".html")
         with open(str(html_path), "w", encoding="utf-8", newline="\n") as handle:
             handle.write(document)
         return _call_converter(
             converter, html_path, plan.target, WORD_MODE_BY_KIND[plan.kind],
-            timeout_seconds, with_toc, None,
+            timeout_seconds, with_toc, None, progress_cb=progress_cb, cancel_token=cancel_token,
         )
 
 
@@ -853,11 +976,16 @@ def _markdown_to_docx_via_template(
 
 def _markdown_to_docx_entry(
     plan: ConversionPlan, timeout: float, converter, writer, with_toc: bool, page_range,
+    progress_cb: Optional[Callable[[str, str], None]] = None,
+    cancel_token=None,
 ):
     """Markdown → Word 的统一入口：给了底模走模板填充（离线），否则走 HTML+Word。"""
     if plan.template_path is not None:
         return _markdown_to_docx_via_template(plan, timeout, with_toc)
-    return _markdown_to_docx_via_word(plan, timeout, converter, with_toc)
+    return _markdown_to_docx_via_word(
+        plan, timeout, converter, with_toc,
+        progress_cb=progress_cb, cancel_token=cancel_token,
+    )
 
 
 def _markdown_to_html(plan: ConversionPlan) -> OfflineOutcome:
@@ -919,6 +1047,8 @@ def _docx_to_html(plan: ConversionPlan) -> OfflineOutcome:
 def _table_to_pdf_via_word(
     plan: ConversionPlan, timeout_seconds: float, converter, markdown_writer,
     with_toc: bool, page_range: Optional[Tuple[int, int]],
+    progress_cb: Optional[Callable[[str, str], None]] = None,
+    cancel_token=None,
 ):
     """XLSX/CSV → PDF：openpyxl 渲染成 HTML，临时文件交 Word 导出。"""
     import tempfile
@@ -941,6 +1071,7 @@ def _table_to_pdf_via_word(
         outcome = _call_converter(
             converter, html_path, plan.target, WORD_MODE_BY_KIND[KIND_HTML_TO_PDF],
             timeout_seconds, with_toc, page_range,
+            progress_cb=progress_cb, cancel_token=cancel_token,
         )
     if getattr(outcome, "ok", False):
         outcome.detail = "{0}；{1}".format(book.summary(), outcome.detail)
@@ -950,6 +1081,8 @@ def _table_to_pdf_via_word(
 def _text_to_pdf_via_word(
     plan: ConversionPlan, timeout_seconds: float, converter, markdown_writer,
     with_toc: bool, page_range: Optional[Tuple[int, int]],
+    progress_cb: Optional[Callable[[str, str], None]] = None,
+    cancel_token=None,
 ):
     """TXT → PDF：编码探测读取后包成 HTML，临时文件交 Word 导出。"""
     import tempfile
@@ -973,6 +1106,7 @@ def _text_to_pdf_via_word(
         outcome = _call_converter(
             converter, html_path, plan.target, WORD_MODE_BY_KIND[KIND_HTML_TO_PDF],
             timeout_seconds, with_toc, page_range,
+            progress_cb=progress_cb, cancel_token=cancel_token,
         )
     if getattr(outcome, "ok", False):
         lines = len(text.replace("\r\n", "\n").splitlines())
@@ -983,6 +1117,8 @@ def _text_to_pdf_via_word(
 def _import_to_markdown(
     plan: ConversionPlan, timeout_seconds: float, converter, markdown_writer, with_toc: bool,
     page_range: Optional[Tuple[int, int]],
+    progress_cb: Optional[Callable[[str, str], None]] = None,
+    cancel_token=None,
 ):
     """RTF → Markdown：Word 先导入成临时 DOCX，再走离线 Markdown 导出。"""
     import tempfile
@@ -993,6 +1129,7 @@ def _import_to_markdown(
         word_outcome = _call_converter(
             converter, source, docx_path, WORD_MODE_BY_KIND[KIND_RTF_TO_DOCX],
             timeout_seconds, with_toc, None,
+            progress_cb=progress_cb, cancel_token=cancel_token,
         )
         if not getattr(word_outcome, "ok", False):
             return word_outcome
@@ -1005,6 +1142,8 @@ def _import_to_markdown(
 def _import_to_text(
     plan: ConversionPlan, timeout_seconds: float, converter, markdown_writer, with_toc: bool,
     page_range: Optional[Tuple[int, int]],
+    progress_cb: Optional[Callable[[str, str], None]] = None,
+    cancel_token=None,
 ):
     """RTF → 纯文本：Word 先导入成临时 DOCX，再离线抽取正文。"""
     import tempfile
@@ -1017,6 +1156,7 @@ def _import_to_text(
         word_outcome = _call_converter(
             converter, source, docx_path, WORD_MODE_BY_KIND[KIND_RTF_TO_DOCX],
             timeout_seconds, with_toc, None,
+            progress_cb=progress_cb, cancel_token=cancel_token,
         )
         if not getattr(word_outcome, "ok", False):
             return word_outcome
@@ -1024,6 +1164,72 @@ def _import_to_text(
         if outcome.ok:
             outcome.detail = "{0}；{1}".format(word_outcome.detail, outcome.detail)
         return outcome
+
+
+def _doc_to_markdown(
+    plan: ConversionPlan, timeout_seconds: float, converter, markdown_writer, with_toc: bool,
+    page_range: Optional[Tuple[int, int]],
+    progress_cb: Optional[Callable[[str, str], None]] = None,
+    cancel_token=None,
+):
+    """旧版 .doc → Markdown：先通过 Word 导入为临时 .docx，再离线导出 Markdown 与资源。"""
+    import tempfile
+
+    source = Path(plan.source)
+    with tempfile.TemporaryDirectory(prefix="doc-tool-doc2md-") as workspace:
+        docx_path = Path(workspace) / (source.stem + ".docx")
+        word_outcome = _call_converter(
+            converter, source, docx_path, WORD_MODE_BY_KIND[KIND_DOC_TO_DOCX],
+            timeout_seconds, with_toc, None,
+            progress_cb=progress_cb, cancel_token=cancel_token,
+        )
+        if not getattr(word_outcome, "ok", False):
+            return word_outcome
+        outcome = markdown_writer(docx_path, plan.target)
+        if getattr(outcome, "ok", False):
+            outcome.detail = "{0}；{1}".format(word_outcome.detail, outcome.detail)
+        return outcome
+
+
+def _doc_to_html(
+    plan: ConversionPlan, timeout_seconds: float, converter, markdown_writer, with_toc: bool,
+    page_range: Optional[Tuple[int, int]],
+    progress_cb: Optional[Callable[[str, str], None]] = None,
+    cancel_token=None,
+):
+    """旧版 .doc → HTML：先通过 Word 导入为临时 .docx，再离线导出单文件阅读 HTML。"""
+    import tempfile
+
+    from doc_tool.application.docx_markdown import docx_to_markdown
+    from doc_tool.application.markdown_word import markdown_to_word_html
+
+    source = Path(plan.source)
+    target = Path(plan.target)
+    final_assets = assets_dir_for(target)
+    with tempfile.TemporaryDirectory(prefix="doc-tool-doc2html-") as workspace:
+        docx_path = Path(workspace) / (source.stem + ".docx")
+        word_outcome = _call_converter(
+            converter, source, docx_path, WORD_MODE_BY_KIND[KIND_DOC_TO_DOCX],
+            timeout_seconds, with_toc, None,
+            progress_cb=progress_cb, cancel_token=cancel_token,
+        )
+        if not getattr(word_outcome, "ok", False):
+            return word_outcome
+        md_path = Path(workspace) / (target.stem + ".md")
+        outcome = docx_to_markdown(docx_path, md_path, assets_dir=final_assets)
+        if not outcome.ok:
+            return outcome
+        md_text = md_path.read_text(encoding="utf-8")
+    document = markdown_to_word_html(
+        md_text, base_dir=target.parent, title=target.stem, output_dir=target.parent
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(str(target), "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(document)
+    outcome.detail = "{0}；{1}；HTML 已生成（浏览器可直接打开）".format(
+        word_outcome.detail, outcome.detail
+    )
+    return outcome
 
 
 # Word 组合方向：本模块先生成中间文件，再交 Word 或离线后端完成。
@@ -1034,6 +1240,8 @@ _WORD_COMPOSITES = {
     "text_to_pdf": _text_to_pdf_via_word,
     "import_to_markdown": _import_to_markdown,
     "import_to_text": _import_to_text,
+    "doc_to_markdown": _doc_to_markdown,
+    "doc_to_html": _doc_to_html,
 }
 
 
@@ -1073,7 +1281,7 @@ def _xlsx_to_html(plan: ConversionPlan) -> OfflineOutcome:
         book = read_table_book(Path(plan.source))
     except (TableConvertError, TextEncodingError) as exc:
         return _table_error_outcome(exc)
-    document = book_to_word_html(book, title=Path(plan.source).stem)
+    document = book_to_word_html(book, title=Path(plan.source).stem, for_browser=True)
     plan.target.parent.mkdir(parents=True, exist_ok=True)
     with open(str(plan.target), "w", encoding="utf-8", newline="\n") as handle:
         handle.write(document)
@@ -1121,6 +1329,7 @@ def convert_paths(
     output_dir: Optional[PathLike] = None,
     *,
     overwrite: bool = False,
+    conflict_policy: Optional[str] = None,
     target_format: Optional[str] = None,
     timeout_seconds: Optional[float] = None,
     with_toc: bool = False,
@@ -1128,6 +1337,8 @@ def convert_paths(
     converter: Optional[Callable[..., object]] = None,
     markdown_writer: Optional[Callable[[Path, Path], object]] = None,
     on_progress: Optional[Callable[[int, int, ConversionRecord], None]] = None,
+    on_stage: Optional[Callable[[Path, str, str], None]] = None,
+    on_event: Optional[Callable[[Any], None]] = None,
     cancel_token=None,
     template_path: Optional[PathLike] = None,
     template_style_map: Optional[Dict[str, int]] = None,
@@ -1149,8 +1360,9 @@ def convert_paths(
     单个文件失败不中断整批：每个文件各自记录结果与错误码，便于一次投递整摞
     文档后只重试失败项。
     """
+    use_word_session = converter is None
     if converter is None:
-        from doc_tool.adapters.word_convert import convert_document
+        from doc_tool.adapters.word_convert import WordConvertSession, convert_document
 
         converter = convert_document
     if markdown_writer is None:
@@ -1180,11 +1392,26 @@ def convert_paths(
     plans: List[tuple] = []
     ordered: Dict[int, ConversionRecord] = {}
     claimed: Dict[Path, str] = {}
+    claimed_assets: Dict[Path, str] = {}
+
+    policy = (conflict_policy or (CONFLICT_OVERWRITE if overwrite else CONFLICT_ERROR)).strip().lower()
+    if policy not in CONFLICT_POLICIES:
+        policy = CONFLICT_OVERWRITE if overwrite else CONFLICT_ERROR
+
+    def _emit_event(stage: str, status: str = "", detail: str = "", metrics: Optional[Dict[str, Any]] = None) -> None:
+        if on_event is not None:
+            on_event(SimpleNamespace(stage=stage, status=status, detail=detail, metrics=metrics or {}))
 
     def _report(record: ConversionRecord) -> None:
         nonlocal done
         ordered[record.position] = record
         done += 1
+        _emit_event(
+            "file_done",
+            status="ok" if record.ok else "failed",
+            detail=record.detail,
+            metrics={"done": done, "total": total, "record": record},
+        )
         if on_progress is not None:
             on_progress(done, total, record)
 
@@ -1215,14 +1442,27 @@ def convert_paths(
                 path, output_dir, overwrite, item_tf,
                 template_path=row_template,
                 template_style_map=template_style_map,
+                conflict_policy=CONFLICT_OVERWRITE if policy == CONFLICT_RENAME else policy,
             )
+            if policy == CONFLICT_RENAME:
+                unique_target = resolve_unique_target(
+                    plan.target,
+                    plan.kind,
+                    claimed_targets=set(claimed.keys()),
+                    claimed_assets=set(claimed_assets.keys()),
+                )
+                if unique_target != plan.target:
+                    plan = ConversionPlan(
+                        source=plan.source,
+                        target=unique_target,
+                        kind=plan.kind,
+                        template_path=plan.template_path,
+                        template_style_map=plan.template_style_map,
+                    )
             # 同批次里两个源不能落到同一个输出：a.doc 与 a.docx 都指向 a.pdf 时，
             # 后一个会静默覆盖前一个的产物。
-            try:
-                resolved_target = plan.target.resolve()
-            except (OSError, RuntimeError):
-                resolved_target = plan.target
-            owner = claimed.get(resolved_target)
+            resolved_target = _resolve_path_safe(plan.target)
+            owner = claimed.get(resolved_target) or claimed_assets.get(resolved_target)
             if owner is not None:
                 raise ConversionTargetExistsError(
                     suggested_action="与同批次的 {0} 输出同名，请去掉其中一个或分开转换。".format(
@@ -1230,6 +1470,18 @@ def convert_paths(
                     ),
                     details={"target": str(plan.target)},
                 )
+            resolved_assets: Optional[Path] = None
+            if plan.kind in MARKDOWN_ASSETS_KINDS:
+                assets_dir = assets_dir_for(plan.target)
+                resolved_assets = _resolve_path_safe(assets_dir)
+                assets_owner = claimed_assets.get(resolved_assets) or claimed.get(resolved_assets)
+                if assets_owner is not None:
+                    raise ConversionTargetExistsError(
+                        suggested_action="资源目录与同批次的 {0} 输出同名，请去掉其中一个或分开转换。".format(
+                            Path(assets_owner).name
+                        ),
+                        details={"target": str(assets_dir)},
+                    )
         except DocToolError as exc:
             _report(
                 ConversionRecord(
@@ -1244,34 +1496,85 @@ def convert_paths(
                 )
             )
             continue
-        claimed[plan.target.resolve()] = str(plan.source)
+        claimed[resolved_target] = str(plan.source)
+        if resolved_assets is not None:
+            claimed_assets[resolved_assets] = str(plan.source)
         plans.append((position, plan))
 
-    for position, plan in plans:
+    word_task_count = sum(
+        1 for _pos, pl in plans
+        if direction_requires_word(
+            pl.kind,
+            template_path=pl.template_path,
+            with_toc=with_toc,
+        )
+    )
+    session_cm = None
+    active_converter = converter
+    if use_word_session and word_task_count >= 2:
+        from doc_tool.adapters.word_convert import WordConvertSession
+
+        session_cm = WordConvertSession()
+        active_converter = session_cm.__enter__().convert_document
+
+    try:
+      for position, plan in plans:
         if cancel_token is not None and cancel_token.is_cancelled:
             result.cancelled = True
             break
         direction = DIRECTION_BY_KIND[plan.kind]
+        _emit_event(
+            "file_started",
+            status="running",
+            detail=str(plan.source),
+            metrics={"source": plan.source, "kind": plan.kind, "position": position, "total": total},
+        )
         effective_timeout = (
             float(timeout_seconds)
             if timeout_seconds
             else float(default_timeout_for(plan.kind))
         )
+        def _stage_cb(stage_name: str, stage_detail: str = "") -> None:
+            _emit_event(
+                "file_stage",
+                status=stage_name,
+                detail=stage_detail,
+                metrics={
+                    "source": plan.source,
+                    "stage": stage_name,
+                    "detail": stage_detail,
+                },
+            )
+            if on_stage is not None:
+                on_stage(plan.source, stage_name, stage_detail)
+
         try:
             if direction.backend == "word":
                 outcome = _call_converter(
-                    converter, plan.source, plan.target, direction.word_mode,
+                    active_converter, plan.source, plan.target, direction.word_mode,
                     effective_timeout, with_toc, page_span
                     if direction.target_suffix == ".pdf" else None,
+                    progress_cb=_stage_cb,
+                    cancel_token=cancel_token,
                 )
             elif direction.backend == "markdown":
+                _stage_cb("process", "离线抽取 Markdown")
                 outcome = markdown_writer(plan.source, plan.target)
             elif direction.backend in _WORD_COMPOSITES:
-                outcome = _WORD_COMPOSITES[direction.backend](
-                    plan, effective_timeout, converter, markdown_writer,
-                    with_toc, page_span if direction.target_suffix == ".pdf" else None,
-                )
+                try:
+                    outcome = _WORD_COMPOSITES[direction.backend](
+                        plan, effective_timeout, active_converter, markdown_writer,
+                        with_toc, page_span if direction.target_suffix == ".pdf" else None,
+                        progress_cb=_stage_cb,
+                        cancel_token=cancel_token,
+                    )
+                except TypeError:
+                    outcome = _WORD_COMPOSITES[direction.backend](
+                        plan, effective_timeout, active_converter, markdown_writer,
+                        with_toc, page_span if direction.target_suffix == ".pdf" else None,
+                    )
             else:
+                _stage_cb("process", "纯 Python 离线转换")
                 outcome = _OFFLINE_BACKENDS[direction.backend](plan)
         except Exception as exc:  # 后端意外异常（源被删、产物被占用等）：落成单文件失败，不拖垮整批
             outcome = None
@@ -1300,6 +1603,15 @@ def convert_paths(
         ok = bool(getattr(outcome, "ok", False))
         reason = str(getattr(outcome, "reason", "") or "")
         provided_code = getattr(outcome, "error_code", None)
+        detail_text = str(getattr(outcome, "detail", "") or "")
+        if not ok and direction.backend != "word":
+            sig_state, _ = inspect_source_signature(plan.source)
+            if sig_state == "encrypted_suspect" and "加密" not in detail_text:
+                detail_text = (
+                    f"文件可能已被加密系统加密；{detail_text}"
+                    if detail_text
+                    else "文件可能已被加密系统加密，离线读取失败。"
+                )
         record = ConversionRecord(
             source=plan.source,
             target=plan.target,
@@ -1307,7 +1619,7 @@ def convert_paths(
             position=position,
             ok=ok,
             reason=reason,
-            detail=str(getattr(outcome, "detail", "") or ""),
+            detail=detail_text,
             elapsed_seconds=float(getattr(outcome, "elapsed_seconds", 0.0) or 0.0),
             error_code=(
                 None
@@ -1324,5 +1636,8 @@ def convert_paths(
         elif ok and direction.markdown_assets:
             record.note = _assets_note(plan.target, outcome)
         _report(record)
+    finally:
+        if session_cm is not None:
+            session_cm.__exit__(None, None, None)
     result.records = [ordered[position] for position in sorted(ordered)]
     return result

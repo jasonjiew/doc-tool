@@ -1,34 +1,65 @@
 # -*- coding: utf-8 -*-
 """Word(.docx) → 单文件 Markdown + assets 目录。
 
-复用导入链路的 ``adapters.importer.extract_content``（它已经会把标题层级、表格、
-图片、加粗/斜体等正确还原成 Markdown），但它产出的是「按一级章节拆分的多文件 +
-构建方言注记」，面向的是本项目的工作台。本模块负责把它折成一份读者可直接使用的
-单文件 Markdown：
-
-- 章节按源文档顺序合并，不再拆文件；
-- 丢弃只对构建有意义的注记（``<!-- P: -->`` 行距注记、``<!-- TBL: -->`` 表宽注记、
-  ``<EMPTY_PAR/>`` 空段占位）；
-- 复杂表格无法用 Markdown 表达，原样导出为 assets 下的 OOXML 资源并在正文留提示；
-- 图片落到 ``<输出名>_assets/images/``，链接改写为标准 Markdown——因此
-  ``![alt](images/x.png =96x96)`` 的显示尺寸后缀会被去掉（那是本项目的方言，
-  通用 Markdown 渲染器会把它当成 URL 的一部分）。
+P2 升级：
+- 复杂表格（含合并单元格、嵌套结构等）从 OOXML 解析为**可直接渲染的标准 HTML ``<table>``**
+  （带 ``rowspan``/``colspan``）直接嵌入 Markdown 正文（保留可选 ``keep_complex_table_xml`` 兼容参数）；
+- 图片链接路径统一进行空格/括号等字符的 URL 安全编码，确保主流 Markdown 编辑器正常出图；
+- 丢弃只对工作台构建有意义的注记（``<!-- P: -->``、``<!-- TBL: -->``、``<EMPTY_PAR/>``）。
 """
 
 from __future__ import annotations
 
+import html as _html
 import os
 import re
 import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import quote as _url_quote
 
-_CHAPTER_IMAGE_RE = re.compile(r"(!\[[^\]]*\]\()images/([^)\s]+)(?:\s+=[\dxX]+)?(\))")
+_CHAPTER_SIZE_SUFFIX_RE = re.compile(r"\s+=[\dxX]+\s*$")
+_CHAPTER_IMG_HEAD_RE = re.compile(r"!\[[^\]]*\]\(images/")
+
+
+def _rewrite_chapter_images(line: str, assets_name: str) -> str:
+    """改写 Markdown 图片链接并安全 URL 编码（支持文件名中含空格及成对括号）。"""
+    out: List[str] = []
+    pos = 0
+    while pos < len(line):
+        m = _CHAPTER_IMG_HEAD_RE.search(line, pos)
+        if not m:
+            out.append(line[pos:])
+            break
+        out.append(line[pos : m.start()])
+        open_paren = m.end() - len("images/") - 1
+        prefix_label = line[m.start() : open_paren + 1]
+        idx = m.end()
+        depth = 1
+        while idx < len(line) and depth > 0:
+            ch = line[idx]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            idx += 1
+        if depth != 0:
+            out.append(line[m.start() :])
+            break
+        raw_target = line[m.end() : idx]
+        clean_target = _CHAPTER_SIZE_SUFFIX_RE.sub("", raw_target).strip()
+        encoded = _encode_rel_url(f"{assets_name}/images/{clean_target}")
+        out.append(f"{prefix_label}{encoded})")
+        pos = idx + 1
+    return "".join(out)
 _COMPLEX_TABLE_RE = re.compile(r"^<!--\s*TABLE:(\d+)(?::([\w.\-]+))?\s*-->\s*$")
 _BUILD_NOTE_RE = re.compile(r"^\s*<!--\s*(?:P|TBL):.*-->\s*$")
 _EMPTY_PAR_RE = re.compile(r"^\s*<EMPTY_PAR/>\s*$")
+_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
 @dataclass
@@ -59,25 +90,170 @@ class MarkdownExportOutcome:
         }
 
 
-def _rewrite_line(line: str, assets_name: str) -> List[str]:
+def _ooxml_table_to_html(xml_path: Path) -> Optional[str]:
+    """将导出的 OOXML 复杂表格文件解析为带 rowspan/colspan 的标准 HTML <table>。"""
+    try:
+        from lxml import etree
+
+        root = etree.fromstring(xml_path.read_bytes())
+    except Exception:
+        return None
+
+    trs = root.findall(f"./{_W_NS}tr")
+    if not trs:
+        return None
+
+    # 解析每一行单元格的文本、colspan (gridSpan) 与 vMerge 状态
+    grid_rows: List[Tuple[bool, List[dict]]] = []
+    for r_idx, tr in enumerate(trs):
+        tr_pr = tr.find(f"{_W_NS}trPr")
+        is_header = (r_idx == 0) or (tr_pr is not None and tr_pr.find(f"{_W_NS}tblHeader") is not None)
+        row_cells: List[dict] = []
+        col_cursor = 0
+        for tc in tr.findall(f"{_W_NS}tc"):
+            tc_pr = tc.find(f"{_W_NS}tcPr")
+            colspan = 1
+            vmerge: Optional[str] = None
+            if tc_pr is not None:
+                gs = tc_pr.find(f"{_W_NS}gridSpan")
+                if gs is not None:
+                    try:
+                        colspan = max(1, int(gs.get(f"{_W_NS}val") or "1"))
+                    except ValueError:
+                        colspan = 1
+                vm = tc_pr.find(f"{_W_NS}vMerge")
+                if vm is not None:
+                    val = vm.get(f"{_W_NS}val")
+                    vmerge = "restart" if val == "restart" else "continue"
+
+            # 抽取单元格内全部段落文本（包含嵌套表摘要）
+            para_texts: List[str] = []
+            for p in tc.iter(f"{_W_NS}p"):
+                txt = "".join(t.text or "" for t in p.iter(f"{_W_NS}t")).strip()
+                if txt:
+                    para_texts.append(_html.escape(txt, quote=False))
+            cell_html = "<br/>".join(para_texts)
+
+            row_cells.append({
+                "col": col_cursor,
+                "colspan": colspan,
+                "rowspan": 1,
+                "vmerge": vmerge,
+                "html": cell_html,
+                "skip": False,
+            })
+            col_cursor += colspan
+        grid_rows.append((is_header, row_cells))
+
+    # 纵向合并归并：把 continue 单元格合并进上方最近的 restart/起始单元格
+    active_anchors: Dict[int, dict] = {}
+    for _is_hdr, row_cells in grid_rows:
+        for cell in row_cells:
+            c = cell["col"]
+            if cell["vmerge"] == "continue" and c in active_anchors:
+                active_anchors[c]["rowspan"] += 1
+                cell["skip"] = True
+            else:
+                for cc in range(c, c + cell["colspan"]):
+                    active_anchors[cc] = cell
+
+    header_end = 0
+    while header_end < len(grid_rows) and grid_rows[header_end][0]:
+        header_end += 1
+    crosses_thead = any(
+        r_idx < header_end and not cell["skip"] and r_idx + cell["rowspan"] > header_end
+        for r_idx, (_hdr, row_cells) in enumerate(grid_rows)
+        for cell in row_cells
+    )
+
+    parts: List[str] = ["<table>"]
+    thead_open = False
+    tbody_open = False
+    for r_idx, (is_header, row_cells) in enumerate(grid_rows):
+        in_thead = (not crosses_thead) and (r_idx < header_end)
+        if in_thead:
+            if not thead_open:
+                parts.append("<thead>")
+                thead_open = True
+        else:
+            if thead_open:
+                parts.append("</thead>")
+                thead_open = False
+            if not tbody_open:
+                parts.append("<tbody>")
+                tbody_open = True
+
+        tag = "th" if (in_thead or (crosses_thead and is_header and r_idx == 0)) else "td"
+        parts.append("<tr>")
+        for cell in row_cells:
+            if cell["skip"]:
+                continue
+            attrs = ""
+            if cell["colspan"] > 1:
+                attrs += f' colspan="{cell["colspan"]}"'
+            if cell["rowspan"] > 1:
+                attrs += f' rowspan="{cell["rowspan"]}"'
+            parts.append(f"<{tag}{attrs}>{cell['html']}</{tag}>")
+        parts.append("</tr>")
+
+    if thead_open:
+        parts.append("</thead>")
+    if tbody_open:
+        parts.append("</tbody>")
+    parts.append("</table>")
+    return "".join(parts)
+
+
+_REL_URL_UNRESERVED = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~/"
+)
+
+
+def _encode_rel_url(path_fragment: str) -> str:
+    """对图片/资源相对路径中的 ASCII 特殊字符（空格、括号等）做 URL 编码，保留中文与斜杠。"""
+    normalized = path_fragment.replace("\\", "/")
+    out: List[str] = []
+    for ch in normalized:
+        if ord(ch) >= 128 or ch in _REL_URL_UNRESERVED:
+            out.append(ch)
+        else:
+            out.append(_url_quote(ch, safe=""))
+    return "".join(out)
+
+
+def _rewrite_line(
+    line: str,
+    assets_name: str,
+    tables_dir: Optional[Path] = None,
+) -> List[str]:
     """把一行提取结果改写为面向读者的 Markdown 行；返回要写出的行列表。"""
     if _BUILD_NOTE_RE.match(line) or _EMPTY_PAR_RE.match(line):
         return []
     complex_match = _COMPLEX_TABLE_RE.match(line)
     if complex_match:
         index, resource = complex_match.group(1), complex_match.group(2)
+        if resource and tables_dir is not None:
+            xml_path = tables_dir / resource
+            if xml_path.is_file():
+                html_table = _ooxml_table_to_html(xml_path)
+                if html_table:
+                    return ["", html_table, ""]
         if resource:
+            encoded = _encode_rel_url(f"{assets_name}/tables/{resource}")
             return [
                 "> ⚠ 第 {0} 个表格是复杂表格（合并单元格、嵌套等），Markdown 无法表达，"
-                "已原样导出为 [{1}]({2}/tables/{1})".format(index, resource, assets_name)
+                "已原样导出为 [{1}]({2})".format(index, resource, encoded)
             ]
         return ["> ⚠ 第 {0} 个表格无法用 Markdown 表示，未导出".format(index)]
-    return [_CHAPTER_IMAGE_RE.sub(
-        lambda m: "{0}{1}/images/{2})".format(m.group(1), assets_name, m.group(2)), line
-    )]
+    return [_rewrite_chapter_images(line, assets_name)]
 
 
-def _merge_chapters(content_dir: Path, chapters: List[dict], assets_name: str) -> List[str]:
+def _merge_chapters(
+    content_dir: Path,
+    chapters: List[dict],
+    assets_name: str,
+    tables_dir: Optional[Path] = None,
+) -> List[str]:
     lines: List[str] = []
     for chapter in chapters:
         path = content_dir / chapter["file"]
@@ -85,7 +261,7 @@ def _merge_chapters(content_dir: Path, chapters: List[dict], assets_name: str) -
             continue
         text = path.read_text(encoding="utf-8", errors="replace").splitlines()
         for line in text:
-            lines.extend(_rewrite_line(line, assets_name))
+            lines.extend(_rewrite_line(line, assets_name, tables_dir=tables_dir))
         lines.append("")
     while lines and not lines[-1].strip():
         lines.pop()
@@ -96,10 +272,13 @@ def docx_to_markdown(
     source: Path,
     target: Path,
     assets_dir: Optional[Path] = None,
+    *,
+    keep_complex_table_xml: bool = True,
 ) -> MarkdownExportOutcome:
     """把 ``source``(.docx) 转成单文件 ``target``(.md) + 同级 assets 目录。
 
-    ``assets_dir`` 缺省为 ``<target.stem>_assets``，与 target 同目录。
+    复杂表格会自动转换为标准 HTML ``<table>``（含 ``rowspan``/``colspan``）直接嵌入正文；
+    ``keep_complex_table_xml=True`` 时同时保留 ``assets/tables/*.xml`` 兼容资产。
     """
     from time import monotonic
 
@@ -122,16 +301,9 @@ def docx_to_markdown(
         images_dir.mkdir(parents=True, exist_ok=True)
         tables_dir.mkdir(parents=True, exist_ok=True)
         try:
-            # Workbench-only proxy metadata must not leak into public Markdown.
             result = extract_content(
                 source, content_dir, images_dir, tables_dir, "general",
-                # 文档互转面向任意 Word 文件：没有标准 Heading 1（例如标题从
-                # Heading 4/5 开始、或只有正文段落）也应能导出，而不是像项目
-                # 导入那样以 E1002 拒绝。提取器会按最近标题级别平移层级，并在
-                # 完全没有标题时以「正文」作为单章。
                 allow_missing_headings=True,
-                # 保留第一个标题之前的封面/摘要等正文，避免转换结果只剩正文而
-                # 静默丢掉封面；提取器会把它作为独立的「前言」章节。
                 retain_pre_title_body=True,
                 pre_title_title="前言",
                 emit_complex_table_proxy=False,
@@ -148,29 +320,31 @@ def docx_to_markdown(
                 ok=False, reason="markdown_failed", error_code=WordConvertError.code,
                 detail=text[:300], elapsed_seconds=monotonic() - started,
             )
-        except Exception as exc:  # 压缩包损坏、XML 非法等：结构化报出，不抛裸异常
+        except Exception as exc:
             return MarkdownExportOutcome(
                 ok=False, reason="markdown_failed", error_code=WordConvertError.code,
                 detail=repr(exc)[:300], elapsed_seconds=monotonic() - started,
             )
 
-        lines = _merge_chapters(content_dir, result.chapters, assets_name)
+        lines = _merge_chapters(
+            content_dir, result.chapters, assets_name, tables_dir=tables_dir
+        )
         if not lines:
             return MarkdownExportOutcome(
                 ok=False, reason="markdown_failed", error_code=WordConvertError.code,
                 detail="提取结果为空：源文档没有可导出的正文章节。",
                 elapsed_seconds=monotonic() - started,
             )
-        # 覆盖同名输出时先清掉上次转换留下的受管资源子目录，避免旧图片/旧表格
-        # 在 assets 中继续存活、与新结果混在一起。
         for managed in ("images", "tables"):
             managed_dir = assets / managed
             if managed_dir.is_dir():
                 shutil.rmtree(managed_dir, ignore_errors=True)
         copied_images = _mirror_dir(images_dir, assets / "images")
-        copied_tables = _mirror_dir(tables_dir, assets / "tables")
+        complex_count = sum(1 for p in tables_dir.rglob("*") if p.is_file())
+        if keep_complex_table_xml:
+            _mirror_dir(tables_dir, assets / "tables")
+
         target.parent.mkdir(parents=True, exist_ok=True)
-        # 先写临时文件再原子替换：写入失败时不留下被截断的半成品 Markdown。
         tmp_target = target.with_name(target.name + ".tmp")
         try:
             with open(str(tmp_target), "w", encoding="utf-8", newline="\n") as handle:
@@ -178,8 +352,6 @@ def docx_to_markdown(
             try:
                 os.replace(str(tmp_target), str(target))
             except OSError:
-                # 部分公司加密盘/受管盘上 os.replace 对中文文件名报 WinError 17
-                # （同目录也被判成不同卷）；退回 shutil.move，仍尽量保证成功。
                 shutil.move(str(tmp_target), str(target))
         except OSError:
             try:
@@ -189,11 +361,10 @@ def docx_to_markdown(
             raise
 
     detail = "{0} 章、图片 {1} 张、表格 {2} 个".format(
-        result.chapter_count, copied_images, result.simple_table_count + copied_tables
+        result.chapter_count, copied_images, result.simple_table_count + complex_count
     )
-    complex_count = copied_tables
     if complex_count:
-        detail += "，其中 {0} 个复杂表格已另存为 assets 资源".format(complex_count)
+        detail += "，其中 {0} 个复杂表格已转换为内嵌 HTML 表格".format(complex_count)
     return MarkdownExportOutcome(
         ok=True,
         reason="ok",

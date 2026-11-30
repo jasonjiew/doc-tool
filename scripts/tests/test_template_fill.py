@@ -910,7 +910,8 @@ class ConvertDialogTemplateLabelTests(_UiTestCase):
 
         source = self.root / "手册.md"
         source.write_text("# 标题" + chr(10), encoding="utf-8")
-        dialog = ConvertDialog()
+        dialog = ConvertDialog(prefs_path=self.root / "convert_prefs.json")
+        self.addCleanup(dialog.close)
         dialog._append([str(source)])
         combo = dialog._row_combos[str(source)]
         index = combo.findData(TARGET_DOCX)

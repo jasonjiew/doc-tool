@@ -42,6 +42,31 @@ class CancellationToken:
     def __init__(self) -> None:
         self._cancelled = threading.Event()
         self._in_critical = threading.local()
+        self._hook_lock = threading.Lock()
+        self._abort_hooks: list = []
+
+    def register_abort_hook(self, callback) -> None:
+        """注册由当前取消令牌拥有的阻塞进程强杀回调（仅在取消后超时仍未退出时触发）。"""
+        with self._hook_lock:
+            if callback not in self._abort_hooks:
+                self._abort_hooks.append(callback)
+
+    def unregister_abort_hook(self, callback) -> None:
+        with self._hook_lock:
+            self._abort_hooks = [cb for cb in self._abort_hooks if cb is not callback]
+
+    def trigger_abort_hooks(self) -> int:
+        """触发当前登记的全部自有进程终止回调，返回执行次数。"""
+        with self._hook_lock:
+            hooks = list(self._abort_hooks)
+        count = 0
+        for cb in hooks:
+            try:
+                cb()
+                count += 1
+            except Exception:
+                pass
+        return count
 
     @property
     def is_cancelled(self) -> bool:
