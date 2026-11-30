@@ -952,7 +952,7 @@ class RoundtripGateTests(unittest.TestCase):
 
 
 class TableOptimizationTests(unittest.TestCase):
-    """测试表格优化：消除 gridSpan=1 / vMerge=none 误伤，以及两列功能表智能对齐康尚标准样式。"""
+    """测试表格优化：消除 gridSpan=1 / vMerge=none 误伤，以及两列功能表智能对齐标准样式。"""
 
     def test_gridspan_1_is_treated_as_simple(self):
         from lxml import etree
