@@ -91,7 +91,6 @@ def copy_project(destination):
             handle.write("基线正文 {0}\n".format(number))
     os.makedirs(os.path.join(destination, "assets", "requirement", "images"), exist_ok=True)
     os.makedirs(os.path.join(destination, "assets", "requirement", "tables"), exist_ok=True)
-    shutil.copy2(os.path.join(BASE, "生成需求说明书.cmd"), destination)
     os.makedirs(os.path.join(destination, "output"))
 
 
