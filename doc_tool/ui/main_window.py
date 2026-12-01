@@ -24,7 +24,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Any, Callable, Dict, List, Optional
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Signal, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -186,6 +186,9 @@ def _run_reimport_preview(service, source, dirty_paths, local_contents, cancel_t
 class MainWindow(QMainWindow):
     """PySide6 主窗口。"""
 
+    _lan_comment_arrived_sig = Signal(object)
+    _lan_badge_refresh_sig = Signal()
+
     def __init__(
         self,
         parent: Optional[QWidget] = None,
@@ -194,6 +197,12 @@ class MainWindow(QMainWindow):
         window_factory=None,
     ) -> None:
         super().__init__(parent)
+        self._lan_comment_arrived_sig.connect(
+            self._schedule_auto_sync_lan_comments, Qt.ConnectionType.QueuedConnection
+        )
+        self._lan_badge_refresh_sig.connect(
+            self._refresh_lan_review_badge, Qt.ConnectionType.QueuedConnection
+        )
         self._local_runner = TaskRunner()
         self.runner = self._local_runner
         self._unsaved_resolver = unsaved_resolver or confirm_unsaved_dialog
@@ -8045,8 +8054,7 @@ class MainWindow(QMainWindow):
     # V3.0.6：局域网网页评审（线程安全回主线程）与工作台模式分级
     # ------------------------------------------------------------------
     def _schedule_lan_review_badge_refresh(self) -> None:
-        from PySide6.QtCore import QTimer
-        QTimer.singleShot(0, self._refresh_lan_review_badge)
+        self._lan_badge_refresh_sig.emit()
 
     def _on_open_lan_review(self) -> None:
         if getattr(self, "project", None) is None:
@@ -8059,6 +8067,7 @@ class MainWindow(QMainWindow):
             on_stop=self._stop_lan_review_server,
             on_sync=self._sync_lan_review_comments,
             on_refresh_snapshot=self._refresh_lan_review_snapshot,
+            on_open_review_panel=self._open_review_panel_dock,
             parent=self,
         )
         dlg.exec()
@@ -8099,11 +8108,14 @@ class MainWindow(QMainWindow):
             ttl_seconds=ttl_seconds,
             changed_paths=changed_paths,
             text_resolver=self._lan_review_text_resolver,
-            on_comment_added=lambda _c: self._schedule_lan_review_badge_refresh(),
+            on_comment_added=self._on_lan_comment_arrived,
             on_stopped=self._schedule_lan_review_badge_refresh,
         )
         srv.start()
         self._lan_review_server = srv
+        ws = getattr(self, "_content_workspace", None)
+        if ws is not None:
+            ws._on_review_indicators_changed = self._refresh_lan_review_badge
         self._refresh_lan_review_badge()
         return srv
 
@@ -8135,6 +8147,71 @@ class MainWindow(QMainWindow):
             self._lan_review_server = None
         self._refresh_lan_review_badge()
 
+    def _on_lan_comment_arrived(self, comment) -> None:
+        """后台 HTTP 线程收到新批注后，经 QueuedConnection 切回 Qt 主线程。"""
+        self._lan_comment_arrived_sig.emit(comment)
+
+    def _schedule_auto_sync_lan_comments(self, comment) -> None:
+        """主线程单定时器防抖合并高频批注，自动入库并弹顶部轻提醒。"""
+        pending = getattr(self, "_pending_lan_comments", None)
+        if pending is None:
+            pending = []
+            self._pending_lan_comments = pending
+        if comment is not None:
+            pending.append(comment)
+        timer = getattr(self, "_lan_auto_sync_timer", None)
+        if timer is None:
+            from PySide6.QtCore import QTimer
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(250)
+            timer.timeout.connect(self._auto_sync_lan_comments)
+            self._lan_auto_sync_timer = timer
+        timer.start()
+
+    def _auto_sync_lan_comments(self) -> None:
+        srv = getattr(self, "_lan_review_server", None)
+        if srv is None or not srv.is_running:
+            return
+        pending = list(getattr(self, "_pending_lan_comments", None) or [])
+        self._pending_lan_comments = []
+        self._sync_lan_review_comments()
+        ws = getattr(self, "_content_workspace", None)
+        if ws is not None:
+            ws._on_review_indicators_changed = self._refresh_lan_review_badge
+        if pending and ws is not None and hasattr(ws, "show_incoming_review_banner"):
+            comment = pending[-1]
+            author = str(getattr(comment, "author", "") or "同事")
+            rel_path = str(getattr(comment, "rel_path", "") or "")
+            line_no = int(getattr(comment, "line_no", 1) or 1)
+            chapter_name = Path(rel_path).stem if rel_path else "文档"
+            snippet = str(getattr(comment, "text", "") or "").replace("\n", " ").strip()[:48]
+            if len(pending) > 1:
+                msg = f"💬 收到 {author} 等 {len(pending)} 条新批注（最新：{chapter_name} L{line_no}）：{snippet}"
+            else:
+                msg = f"💬 收到 {author} 的新批注（{chapter_name} L{line_no}）：{snippet}"
+            ws.show_incoming_review_banner(
+                msg,
+                on_view=lambda r=rel_path, ln=line_no: self._open_review_comment_in_workspace(r, ln),
+            )
+
+    def _open_review_panel_dock(self) -> None:
+        dock = getattr(self, "_panels_dock", None)
+        if dock is not None:
+            dock.show()
+            dock.raise_()
+        ws = getattr(self, "_content_workspace", None)
+        if ws is not None and hasattr(ws, "show_review"):
+            ws.show_review()
+
+    def _open_review_comment_in_workspace(self, rel_path: str, line_no: int = 1) -> None:
+        self._open_review_panel_dock()
+        ws = getattr(self, "_content_workspace", None)
+        if ws is not None and rel_path:
+            ws.open_file(rel_path, line_no, source="评审")
+            if hasattr(ws, "refresh_review_indicators"):
+                ws.refresh_review_indicators()
+
     def _sync_lan_review_comments(self):
         srv = getattr(self, "_lan_review_server", None)
         if srv is None:
@@ -8144,6 +8221,8 @@ class MainWindow(QMainWindow):
         rp = getattr(ws, "_review_panel", None) if ws is not None else None
         if rp is not None and hasattr(rp, "reload"):
             rp.reload()
+        if ws is not None and hasattr(ws, "refresh_review_indicators"):
+            ws.refresh_review_indicators()
         self._refresh_lan_review_badge()
         return result
 
@@ -8153,7 +8232,22 @@ class MainWindow(QMainWindow):
             return
         srv = getattr(self, "_lan_review_server", None)
         if srv is not None and srv.is_running:
-            bar.set_lan_review_state(True, srv.inbox.unsynced_count())
+            # 优先展示未解决的网页评审意见数（若尚未同步则计入未同步数）
+            open_count = srv.inbox.unsynced_count()
+            try:
+                inbox_ids = {c.comment_id for c in srv.inbox.list_comments()}
+                if inbox_ids:
+                    open_synced = sum(
+                        1
+                        for wc in srv.store.comments()
+                        if (getattr(wc, "comment_id", "") in inbox_ids)
+                        and getattr(wc, "status", "") != "resolved"
+                        and getattr(wc, "confirm_status", "") != "已确认"
+                    )
+                    open_count = max(open_count, open_synced)
+            except Exception:
+                pass
+            bar.set_lan_review_state(True, open_count)
         else:
             bar.set_lan_review_state(False, 0)
 

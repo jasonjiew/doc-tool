@@ -874,10 +874,37 @@ class EditorPanel(QWidget):
             self._find_selections
             + self._spell_selections
             + getattr(self, "_mermaid_selections", [])
+            + getattr(self, "_review_selections", [])
         )
         if getattr(self, "_flash_selection", None) is not None:
             combined = combined + [self._flash_selection]
         self._editor.setExtraSelections(combined)
+
+    def set_review_comments(self, comments: List[object]) -> None:
+        """高亮当前章节存在未解决批注的源码行。"""
+        from PySide6.QtGui import QTextFormat
+        self._review_comments = list(comments or [])
+        selections: List[QTextEdit.ExtraSelection] = []
+        doc = self._editor.document()
+        bg = QColor("#3b2d18") if self._dark else QColor("#fff7ed")
+        seen_lines = set()
+        for c in comments or []:
+            line_no = int(getattr(c, "line_no", 0) or 0)
+            if line_no <= 0 or line_no in seen_lines:
+                continue
+            seen_lines.add(line_no)
+            block = doc.findBlockByNumber(line_no - 1)
+            if not block.isValid():
+                continue
+            sel = QTextEdit.ExtraSelection()
+            sel.format.setBackground(bg)
+            sel.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
+            cursor = QTextCursor(block)
+            cursor.clearSelection()
+            sel.cursor = cursor
+            selections.append(sel)
+        self._review_selections = selections
+        self._apply_extra_selections()
 
     def _find_next(self) -> None:
         query = self._find_text()
@@ -2237,6 +2264,8 @@ class EditorPanel(QWidget):
             if hasattr(self._preview, "set_dark"):
                 self._preview.set_dark(dark)
             self._refresh_preview(self._editor.toPlainText())
+            if hasattr(self, "_review_comments"):
+                self.set_review_comments(self._review_comments)
 
     def _preview_base_url(self) -> QUrl:
         """返回当前文档图片等相对资源的解析目录。"""

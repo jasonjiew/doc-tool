@@ -686,20 +686,23 @@ class ContentWorkspace(QWidget):
             if hasattr(self, "_project_root") and self._project_root
             else None
         )
+        self._review_store = ReviewStore(self._state_dir)
         review = ReviewPanel(
-            store=ReviewStore(self._state_dir),
+            store=self._review_store,
             content_root=self._content_root,
             snapshot=self._snapshot,
             index=self._index,
             project_paths=project_paths,
             on_open_file=self.open_file,
             on_lan_review=self._on_lan_review,
+            on_comments_changed=self.refresh_review_indicators,
             writable=self._writable,
             parent=self,
         )
         self._panels.addTab(review, "评审")
         self._remove_placeholder("评审")
         self._review_panel = review
+        self.refresh_review_indicators()
 
         self._search_panel = search
         self._replace_panel = replace
@@ -2046,6 +2049,48 @@ class ContentWorkspace(QWidget):
     def _on_current_file_changed(self, rel_path: Optional[str]) -> None:
         if rel_path is not None and self._on_open_file is not None:
             self._on_open_file(rel_path)
+        self.refresh_review_indicators()
+
+    def refresh_review_indicators(self) -> None:
+        """同步未解决评审批注到左侧章节树计数徽标与当前编辑器行高亮。"""
+        store = getattr(self, "_review_store", None)
+        if store is None:
+            return
+        try:
+            all_comments = store.comments()
+        except Exception:
+            return
+        counts: Dict[str, int] = {}
+        by_rel: Dict[str, List[object]] = {}
+        for c in all_comments:
+            if getattr(c, "status", "") == "resolved" or getattr(c, "confirm_status", "") == "已确认":
+                continue
+            rel = str(getattr(c, "rel_path", "") or "").replace("\\", "/")
+            if not rel:
+                continue
+            counts[rel] = counts.get(rel, 0) + 1
+            by_rel.setdefault(rel, []).append(c)
+        if hasattr(self, "_tree") and hasattr(self._tree, "set_comment_counts"):
+            self._tree.set_comment_counts(counts)
+        cur_rel = self.tabs_host.current_rel_path() if hasattr(self.tabs_host, "current_rel_path") else None
+        cur_editor = self.tabs_host.current_editor() if hasattr(self.tabs_host, "current_editor") else None
+        if cur_editor is not None and hasattr(cur_editor, "set_review_comments"):
+            norm_rel = str(cur_rel or "").replace("\\", "/")
+            cur_editor.set_review_comments(by_rel.get(norm_rel, []))
+        cb = getattr(self, "_on_review_indicators_changed", None)
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def show_incoming_review_banner(
+        self,
+        message: str,
+        on_view: Optional[Callable[[], None]] = None,
+    ) -> None:
+        if hasattr(self.tabs_host, "show_review_notification"):
+            self.tabs_host.show_review_notification(message, on_view=on_view)
 
     # --- 新增/删除/清除标记 ---
 

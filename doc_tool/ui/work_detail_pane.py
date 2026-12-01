@@ -56,6 +56,7 @@ class LogStream(QWidget):
         # 标题行：状态 + 待读 + 折叠/展开 + 复制 + 打开目录
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(4)
         self._summary_label = QLabel("日志", self)
         self._summary_label.setObjectName("statusMuted")
         header.addWidget(self._summary_label)
@@ -85,7 +86,8 @@ class LogStream(QWidget):
         self._view = QPlainTextEdit(self)
         self._view.setObjectName("logView")
         self._view.setReadOnly(True)
-        self._view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self._view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self._view.setMinimumHeight(84)
         self._view.verticalScrollBar().valueChanged.connect(self._on_scroll)
         layout.addWidget(self._view, 1)
 

@@ -439,6 +439,7 @@ class ReviewPanel(QWidget):
         on_open_file: Optional[Callable[[str, int], None]] = None,
         on_lan_review: Optional[Callable[[], None]] = None,
         on_sync_lan_comments: Optional[Callable[[], None]] = None,
+        on_comments_changed: Optional[Callable[[], None]] = None,
         writable: bool = True,
         parent: Optional[QWidget] = None,
     ) -> None:
@@ -451,6 +452,7 @@ class ReviewPanel(QWidget):
         self._on_open_file = on_open_file
         self._on_lan_review = on_lan_review
         self._on_sync_lan_comments = on_sync_lan_comments
+        self._on_comments_changed = on_comments_changed
         self._writable = writable
         self._comments: List[ReviewComment] = []
         self._filtered_indices: List[int] = []
@@ -669,6 +671,11 @@ class ReviewPanel(QWidget):
         self._comments = self._store.comments()
         self._apply_filter()
         self._update_dashboard()
+        if self._on_comments_changed is not None:
+            try:
+                self._on_comments_changed()
+            except Exception:
+                pass
 
     def _update_dashboard(self) -> None:
         stats = self._store.stats()

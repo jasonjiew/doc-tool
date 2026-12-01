@@ -157,6 +157,10 @@ def build_qss(dark: bool = False) -> str:
         f"\nQLabel#resultRowTitle {{ font-weight: 600; color: {c['text']}; }}"
         f"\nQListWidget#exportScopeOverviewList {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 6px; padding: 2px; }}"
         f"\nQListWidget#exportScopeOverviewList::item {{ padding: 4px 6px; border-radius: 4px; }}"
+        f"\nQToolButton#resultsMoreBtn::menu-indicator, QToolButton#barQuickExportMenu::menu-indicator, QToolButton#barMoreBtn::menu-indicator {{ image: none; width: 0px; }}"
+        f"\nQToolButton#exportDetailsToggle {{ background: transparent; color: {dual_muted}; border: 1px solid {c['border']}; border-radius: 6px; padding: 4px 10px; font-weight: 500; }}"
+        f"\nQToolButton#exportDetailsToggle:hover {{ color: {c['text']}; background: {dual_hv}; }}"
+        f"\nQToolButton#exportDetailsToggle:checked {{ color: {c['text']}; background: {dual_hv}; border-color: {c['border']}; font-weight: 600; }}"
     )
 
     return """

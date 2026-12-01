@@ -399,14 +399,20 @@ class _DropZone(QFrame):
         self._layout.setContentsMargins(24, 24, 24, 22)
         self._layout.setSpacing(10)
 
-        # 头部标题（兼容既有测试 dlg._drop_zone._title.text()）
+        # 头部标题行（兼容既有测试 dlg._drop_zone._title.text()）
+        self._title_row = QHBoxLayout()
+        self._title_row.setContentsMargins(0, 0, 0, 0)
+        self._title_row.setSpacing(10)
+        self._title_row.addStretch(1)
         self._title = QLabel("把文件拖到这里，或点击选择", self)
         self._title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         font = self._title.font()
         font.setPointSize(12)
         font.setBold(True)
         self._title.setFont(font)
-        self._layout.addWidget(self._title)
+        self._title_row.addWidget(self._title)
+        self._title_row.addStretch(1)
+        self._layout.addLayout(self._title_row)
 
         # 提示文案（兼容既有测试 dlg._drop_zone._hint）
         self._hint = QLabel(
@@ -414,6 +420,7 @@ class _DropZone(QFrame):
             self,
         )
         self._hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._hint.setWordWrap(True)
         self._hint.setProperty("statusTone", "neutral")
         self._layout.addWidget(self._hint)
 
@@ -430,12 +437,12 @@ class _DropZone(QFrame):
         chips_layout.addStretch(1)
         self._layout.addWidget(self._chips_row)
 
-        # 空态显式快捷按钮
+        # 空态显式快捷按钮与子文件夹开关
         self._empty_btns_row = QWidget(self)
-        btns_layout = QHBoxLayout(self._empty_btns_row)
-        btns_layout.setContentsMargins(0, 4, 0, 2)
-        btns_layout.setSpacing(10)
-        btns_layout.addStretch(1)
+        self._btns_layout = QHBoxLayout(self._empty_btns_row)
+        self._btns_layout.setContentsMargins(0, 4, 0, 2)
+        self._btns_layout.setSpacing(10)
+        self._btns_layout.addStretch(1)
         self._empty_add_files_btn = QPushButton("＋ 添加文件…", self._empty_btns_row)
         self._empty_add_files_btn.setProperty("btnRole", "primary")
         self._empty_add_files_btn.setAutoDefault(False)
@@ -444,9 +451,13 @@ class _DropZone(QFrame):
         self._empty_add_folder_btn.setProperty("btnRole", "secondary")
         self._empty_add_folder_btn.setAutoDefault(False)
         self._empty_add_folder_btn.clicked.connect(lambda _c=False: self.add_folder_requested.emit())
-        btns_layout.addWidget(self._empty_add_files_btn)
-        btns_layout.addWidget(self._empty_add_folder_btn)
-        btns_layout.addStretch(1)
+        self._recursive_cb = QCheckBox("包含子文件夹", self)
+        self._recursive_cb.setCursor(Qt.CursorShape.ArrowCursor)
+        self._recursive_cb.setToolTip("拖入或选择文件夹时，递归收集所有子目录内的可转换文档")
+        self._btns_layout.addWidget(self._empty_add_files_btn)
+        self._btns_layout.addWidget(self._empty_add_folder_btn)
+        self._btns_layout.addWidget(self._recursive_cb)
+        self._btns_layout.addStretch(1)
         self._layout.addWidget(self._empty_btns_row)
 
         # 隐私安全承诺徽标（样式走 QSS #dropSecurityBadge 与 statusTone）
@@ -457,6 +468,7 @@ class _DropZone(QFrame):
         self._security_badge.setObjectName("dropSecurityBadge")
         self._security_badge.setProperty("statusTone", "success")
         self._security_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._security_badge.setWordWrap(True)
         badge_font = self._security_badge.font()
         badge_font.setPointSizeF(8.5)
         self._security_badge.setFont(badge_font)
@@ -470,6 +482,11 @@ class _DropZone(QFrame):
             self._security_badge.setVisible(False)
             self._chips_row.setVisible(False)
             self._empty_btns_row.setVisible(False)
+            if self._title_row.indexOf(self._recursive_cb) < 0:
+                self._btns_layout.removeWidget(self._recursive_cb)
+                self._recursive_cb.setParent(self)
+                self._title_row.addWidget(self._recursive_cb)
+                self._recursive_cb.setVisible(True)
             self._title.setText("📄 拖入更多文件至此追加，或点击继续选择")
             font = self._title.font()
             font.setPointSizeF(9.5)
@@ -481,6 +498,11 @@ class _DropZone(QFrame):
             self._layout.setSpacing(10)
             self._security_badge.setVisible(True)
             self._chips_row.setVisible(True)
+            if self._btns_layout.indexOf(self._recursive_cb) < 0:
+                self._title_row.removeWidget(self._recursive_cb)
+                self._recursive_cb.setParent(self._empty_btns_row)
+                self._btns_layout.insertWidget(self._btns_layout.count() - 1, self._recursive_cb)
+                self._recursive_cb.setVisible(True)
             self._empty_btns_row.setVisible(True)
             self._title.setText("把文件拖到这里，或点击选择")
             font = self._title.font()
@@ -952,8 +974,7 @@ class ConvertDialog(QDialog):
 
         # 兼容既有单测对 _overwrite QCheckBox 的读写（与 _conflict_combo 双向同步）
         self._overwrite = QCheckBox("覆盖同名文件", self)
-        self._recursive_cb = QCheckBox("包含子文件夹", self)
-        self._recursive_cb.setToolTip("拖入文件夹时递归收集所有子目录内的可转换文档")
+        self._recursive_cb = self._drop_zone._recursive_cb
         self._overwrite.setVisible(False)
         self._overwrite.setChecked(self._conflict_policy() == CONFLICT_OVERWRITE)
         self._overwrite.toggled.connect(self._on_legacy_overwrite_toggled)
@@ -1366,11 +1387,12 @@ class ConvertDialog(QDialog):
             self._ingest_paths(paths)
 
     def _ingest_paths(self, paths: List[Path]) -> None:
-        """拖放入口：文件夹展开为一层内的可转换文件，文件原样交清单。"""
+        """拖放入口：按递归开关展开文件夹内的可转换文件，文件原样交清单。"""
+        recursive = self._recursive_cb.isChecked()
         collected: List[Path] = []
         for path in paths:
             if path.is_dir():
-                collected.extend(expand_sources([path]))
+                collected.extend(expand_sources([path], recursive=recursive))
             else:
                 collected.append(path)
         if collected:
@@ -1387,9 +1409,11 @@ class ConvertDialog(QDialog):
             self._append(picked)
 
     def _on_add_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "添加文件夹（一层内的可转换文件）")
+        recursive = self._recursive_cb.isChecked()
+        title = "添加文件夹（含子文件夹内的可转换文件）" if recursive else "添加文件夹（一层内的可转换文件）"
+        folder = QFileDialog.getExistingDirectory(self, title)
         if folder:
-            files = [str(path) for path in expand_sources([folder])]
+            files = [str(path) for path in expand_sources([folder], recursive=recursive)]
             if not files:
                 QMessageBox.information(
                     self,
@@ -2012,7 +2036,10 @@ class ConvertDialog(QDialog):
         if meta is not None:
             item.setData(_ROLE_META, meta)
         colors = semantic_colors(QApplication.instance())
-        if tone and tone in colors:
+        if column == 1:
+            # 方向列由 QComboBox 承载视觉显示，隐藏底层 item 文字避免透出重影，同时保留 item.text() 契约
+            item.setForeground(QColor(0, 0, 0, 0))
+        elif tone and tone in colors:
             item.setForeground(QColor(colors[tone]))
         self._table.setItem(row, column, item)
 

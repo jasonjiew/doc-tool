@@ -67,6 +67,7 @@ class ChapterTreeModel(QAbstractItemModel):
     def __init__(self, items, parent=None, *, status=None, on_drop=None) -> None:
         super().__init__(parent)
         self._on_drop = on_drop
+        self._comment_counts: Dict[str, int] = {}
         self.set_items(items, status)
 
     def set_items(self, items: List[TreeItem], status: Optional[Dict[str, str]] = None) -> None:
@@ -129,7 +130,17 @@ class ChapterTreeModel(QAbstractItemModel):
         if item is None:
             return None
         if role == Qt.ItemDataRole.DisplayRole:
+            if item.is_file:
+                cnt = self._comment_counts.get(item.rel_path, 0)
+                if cnt > 0:
+                    return f"{item.text}  💬 {cnt}"
             return item.text
+        if role == Qt.ItemDataRole.ToolTipRole:
+            if item.is_file:
+                cnt = self._comment_counts.get(item.rel_path, 0)
+                if cnt > 0:
+                    return f"{item.rel_path}\n有 {cnt} 条未解决评审批注"
+            return item.rel_path if item.is_file else item.text
         if role == Qt.ItemDataRole.UserRole:
             return item.rel_path if item.is_file else None
         if role == Qt.ItemDataRole.DecorationRole:
@@ -216,6 +227,22 @@ class ChapterTreeModel(QAbstractItemModel):
                 if found.isValid():
                     return found
         return QModelIndex()
+
+    def set_comment_counts(self, counts: Dict[str, int]) -> None:
+        """更新章节未解决评审批注计数并增量重绘（不折叠展开）。"""
+        self._comment_counts = {
+            str(k).replace("\\", "/"): int(v)
+            for k, v in (counts or {}).items()
+            if int(v) > 0
+        }
+        for item in self._items:
+            if not item.is_file:
+                continue
+            index = self.index_for_id(item.node_id)
+            if index.isValid():
+                self.dataChanged.emit(
+                    index, index, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole]
+                )
 
     def set_status(self, status: Dict[str, str]) -> None:
         """更新徽标状态并重绘受影响文件节点（不重置模型/不折叠展开）。"""
@@ -394,6 +421,10 @@ class ChapterTree(QWidget):
         """设置徽标状态映射并重建可见节点（配合 set_items 使用）。"""
         self._status_map = dict(status_map)
         self._apply_filter(self._filter_entry.text())
+
+    def set_comment_counts(self, counts: Dict[str, int]) -> None:
+        """更新章节未解决评审批注计数徽标（如 💬 2）。"""
+        self._model.set_comment_counts(counts)
 
     def set_status(self, status: Dict[str, str]) -> None:
         """增量更新徽标状态（不重建模型/不折叠展开），仅重绘受影响节点。"""

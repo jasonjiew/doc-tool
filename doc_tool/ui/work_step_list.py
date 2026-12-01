@@ -126,6 +126,8 @@ class StepListFooter(QWidget):
         layout.setSpacing(4)
 
         self._progress = QProgressBar(self)
+        self._progress.setMaximumHeight(14)
+        self._progress.setTextVisible(True)
         self._progress.setRange(0, 100)
         self._progress.setValue(0)
         self._progress.setTextVisible(True)

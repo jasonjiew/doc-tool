@@ -213,8 +213,8 @@ class TaskDock(QWidget):
         self._export_active = False
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(8)
 
         # 标题行
         header = QHBoxLayout()
@@ -251,7 +251,8 @@ class TaskDock(QWidget):
         self._export_layout.addWidget(self._results_view, 1)
         detail_row = QHBoxLayout()
         self._export_details = QToolButton(self._export_page)
-        self._export_details.setText("步骤、进度与日志")
+        self._export_details.setObjectName("exportDetailsToggle")
+        self._export_details.setText("▸ 步骤、进度与日志")
         self._export_details.setCheckable(True)
         self._export_details.toggled.connect(self._toggle_export_details)
         detail_row.addWidget(self._export_details)

@@ -35,16 +35,18 @@ class LanReviewDialog(QDialog):
         on_stop: Callable[[], None],
         on_sync: Callable[[], Optional[SyncResult]],
         on_refresh_snapshot: Optional[Callable[[], None]] = None,
+        on_open_review_panel: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("局域网网页评审")
-        self.setMinimumWidth(540)
+        self.setMinimumSize(560, 360)
         self._get_server = get_server
         self._on_start = on_start
         self._on_stop = on_stop
         self._on_sync = on_sync
         self._on_refresh_snapshot = on_refresh_snapshot
+        self._on_open_review_panel = on_open_review_panel
 
         self._build_ui()
         self._poll_timer = QTimer(self)
@@ -60,7 +62,7 @@ class LanReviewDialog(QDialog):
 
         intro = QLabel(
             "启动临时只读网页服务，同事在局域网浏览器打开链接即可阅读 Markdown/Mermaid 并按段落打批注；"
-            "批注先进入收件箱，由你一键同步到当前工作空间。",
+            "新批注会自动实时同步到「评审」面板并在编辑区顶部提醒。",
             self,
         )
         intro.setWordWrap(True)
@@ -129,13 +131,19 @@ class LanReviewDialog(QDialog):
         url_layout.addWidget(self._meta_label)
         layout.addWidget(url_frame)
 
-        # 收件箱同步区
+        # 批注同步与快捷查看区
         inbox_row = QHBoxLayout()
-        self._inbox_label = QLabel("批注收件箱：0 条待同步", self)
+        self._inbox_label = QLabel("自动实时同步已开启 · 累计 0 条批注", self)
         inbox_row.addWidget(self._inbox_label, 1)
 
-        self._sync_btn = QPushButton("同步批注到工作空间", self)
-        self._sync_btn.setProperty("btnRole", "primary")
+        self._open_panel_btn = QPushButton("打开评审面板", self)
+        self._open_panel_btn.setProperty("btnRole", "primary")
+        self._open_panel_btn.clicked.connect(self._handle_open_panel)
+        self._open_panel_btn.setVisible(self._on_open_review_panel is not None)
+        inbox_row.addWidget(self._open_panel_btn)
+
+        self._sync_btn = QPushButton("手动重新同步", self)
+        self._sync_btn.setProperty("btnRole", "secondary")
         self._sync_btn.clicked.connect(self._handle_sync)
         inbox_row.addWidget(self._sync_btn)
         layout.addLayout(inbox_row)
@@ -190,15 +198,18 @@ class LanReviewDialog(QDialog):
             self._meta_label.setText(
                 f"{lan_hint} · 章节 {info.chapter_count}（改动 {info.changed_count}）· {exp_hint}"
             )
-            self._inbox_label.setText(f"批注收件箱：{unsynced} 条待同步（累计 {total} 条）")
-            self._sync_btn.setEnabled(unsynced > 0)
+            if unsynced > 0:
+                self._inbox_label.setText(f"自动同步中：{unsynced} 条待入库（累计 {total} 条）")
+            else:
+                self._inbox_label.setText(f"自动实时同步已开启 · 累计 {total} 条（已全部入库）")
+            self._sync_btn.setEnabled(total > 0)
         else:
             self._status_label.setText("状态：未启动")
             self._url_edit.clear()
             self._nic_label.setVisible(False)
             self._nic_combo.setVisible(False)
             self._meta_label.setText("点击「开启网页评审」冻结当前文档快照并生成随机访问口令。")
-            self._inbox_label.setText("批注收件箱：0 条待同步")
+            self._inbox_label.setText("自动实时同步 · 启动服务后生效")
             self._sync_btn.setEnabled(False)
 
     def _handle_start(self) -> None:
@@ -232,6 +243,11 @@ class LanReviewDialog(QDialog):
         if url:
             QGuiApplication.clipboard().setText(url)
             self._meta_label.setText("已复制访问链接到剪贴板，可直接发给同事在浏览器打开。")
+
+    def _handle_open_panel(self) -> None:
+        self.accept()
+        if self._on_open_review_panel is not None:
+            self._on_open_review_panel()
 
     def _handle_sync(self) -> None:
         result = self._on_sync()

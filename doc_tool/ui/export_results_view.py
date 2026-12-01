@@ -84,7 +84,7 @@ class _FormatRow(QFrame):
         self.path.setObjectName("statusMuted")
         self.path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.reason.setObjectName("statusMuted")
-        buttons = FlowRow(stack_below=320, parent=self)
+        buttons = FlowRow(stack_below=150, parent=self)
         self._buttons = buttons
         self.open = QPushButton("打开", self)
         self.open.clicked.connect(lambda: view._open_format(self.item.format, self.item.path))
@@ -103,7 +103,15 @@ class _FormatRow(QFrame):
 
     def update_format(self, item, *, primary, refresh, retry) -> None:
         self.item = item
-        self.title.setText(item.describe())
+        full_desc = str(item.describe() or "")
+        if len(full_desc) > 76:
+            short_title = full_desc[:75].rstrip() + "…"
+            extra_reason = full_desc
+        else:
+            short_title = full_desc
+            extra_reason = ""
+        self.title.setText(short_title)
+        self.title.setToolTip(full_desc)
         # V3.0.6：在路径分隔符后插入零宽断行符，防止超长 Windows 路径撑爆右侧 Dock
         raw_path = str(item.path or "")
         wrappable_path = raw_path.replace("\\", "\\​").replace("/", "/​")
@@ -125,8 +133,14 @@ class _FormatRow(QFrame):
             if st is not None:
                 st.unpolish(self)
                 st.polish(self)
-        self.reason.setText(item.message if item.can_open else "")
-        self.reason.setVisible(bool(self.reason.text()))
+        raw_reason = str(item.message or "") if item.can_open else extra_reason
+        if len(raw_reason) > 130:
+            shown_reason = raw_reason[:129].rstrip() + "…"
+        else:
+            shown_reason = raw_reason
+        self.reason.setText(shown_reason)
+        self.reason.setToolTip(raw_reason)
+        self.reason.setVisible(bool(shown_reason))
         self.open.setVisible(item.can_open)
         self.open.setText("打开 Word" if item.format == FORMAT_DOCX else "打开")
         role = "primary" if primary else "compact"
@@ -241,6 +255,7 @@ class ExportResultsView(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setMinimumHeight(112)
         self._rows_host = QWidget(scroll)
         self._rows_host.setObjectName("resultsRowsHost")
         self._rows_layout = QVBoxLayout(self._rows_host)
@@ -267,7 +282,7 @@ class ExportResultsView(QWidget):
         self._primary_btn.clicked.connect(self._handle_primary_action)
         layout.insertWidget(2, self._primary_btn)
 
-        actions = FlowRow(stack_below=380, parent=self)
+        actions = FlowRow(stack_below=160, parent=self)
         actions.inner_layout.setContentsMargins(0, 0, 0, 0)
         self._retry_btn = QPushButton("重试本次内容", self)
         self._retry_btn.setProperty("btnRole", "compact")

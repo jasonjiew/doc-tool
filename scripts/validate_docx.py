@@ -745,6 +745,8 @@ def expected_events_for_document(
         if block.kind in (KIND_FOOTNOTE_DEF, KIND_SECTION, KIND_PAGEBREAK, KIND_EMPTY_PARAGRAPH):
             continue
         resolved = _expected_text(block.text, registry)
+        if not resolved:
+            continue
         paragraph_kind = (
             "X" if re.search(r"\[[^\]]+\]\([^)]+\)|\[\^[^\]]+\]", block.text) else "P"
         )

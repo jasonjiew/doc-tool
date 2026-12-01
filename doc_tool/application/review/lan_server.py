@@ -159,6 +159,88 @@ def compute_git_changed_lines(repo_root: Path, content_root: Path, rel_path: str
         return []
 
 
+
+
+def _build_manifest_tree(chapters: Sequence[ChapterSnapshot]) -> List[dict]:
+    """复用桌面端 ``build_tree`` 构造与章节树一致的多级目录树。
+
+    规则：
+    1. 保持 ``第1章 → 1.1 → 1.1.1`` 多级文件夹嵌套与自然排序；
+    2. ``_index.md`` 自动挂载到所属父目录节点上，不单独暴露丑陋的 ``_index`` 叶子；
+    3. ``_revision_record.md`` 统一显示为「修订记录」并置顶；
+    4. 子节点有改动时，父目录自动向上汇总 ``changed=True``。
+    """
+    from doc_tool.application.content.tree import build_tree, natural_sort_key
+
+    snap_by_rel = {c.rel_path: c for c in chapters}
+    rel_list = sorted(
+        snap_by_rel.keys(),
+        key=lambda r: (
+            0 if Path(r).name == "_revision_record.md" else 1,
+            tuple(natural_sort_key(part) for part in r.split("/")),
+        ),
+    )
+    flat_items = build_tree(rel_list)
+
+    node_map: Dict[str, dict] = {}
+    roots: List[dict] = []
+    index_files_to_attach: List[Tuple[Optional[str], ChapterSnapshot]] = []
+
+    for item in flat_items:
+        if item.is_file and item.rel_path:
+            fname = Path(item.rel_path).name
+            snap = snap_by_rel.get(item.rel_path)
+            if fname == "_index.md" and item.parent_id is not None and snap is not None:
+                index_files_to_attach.append((item.parent_id, snap))
+                continue
+            label = "修订记录" if fname == "_revision_record.md" else Path(item.text).stem
+            node = {
+                "id": item.node_id,
+                "label": label,
+                "is_file": True,
+                "rel_path": item.rel_path,
+                "changed": bool(snap.changed) if snap else False,
+                "content_hash": snap.content_hash if snap else "",
+                "children": [],
+            }
+        else:
+            node = {
+                "id": item.node_id,
+                "label": item.text,
+                "is_file": False,
+                "rel_path": None,
+                "changed": False,
+                "content_hash": "",
+                "children": [],
+            }
+        node_map[item.node_id] = node
+        if item.parent_id is None or item.parent_id not in node_map:
+            roots.append(node)
+        else:
+            node_map[item.parent_id]["children"].append(node)
+
+    # 将 _index.md 挂载到其父文件夹节点
+    for parent_id, snap in index_files_to_attach:
+        parent_node = node_map.get(parent_id or "")
+        if parent_node is not None:
+            parent_node["rel_path"] = snap.rel_path
+            parent_node["content_hash"] = snap.content_hash
+            if snap.changed:
+                parent_node["changed"] = True
+
+    def _propagate_changed(node: dict) -> bool:
+        ch = bool(node.get("changed"))
+        for child in node.get("children", []):
+            if _propagate_changed(child):
+                ch = True
+        node["changed"] = ch
+        return ch
+
+    for r in roots:
+        _propagate_changed(r)
+    return roots
+
+
 @dataclass(frozen=True)
 class ChapterSnapshot:
     rel_path: str
@@ -546,10 +628,11 @@ class LanReviewServer:
                             "session_id": server.session_id,
                             "snapshot_version": snap_ver,
                             "expires_at": info.expires_at if info else "",
+                            "tree": _build_manifest_tree(chapters),
                             "chapters": [
                                 {
                                     "rel_path": c.rel_path,
-                                    "title": c.title,
+                                    "title": "修订记录" if Path(c.rel_path).name == "_revision_record.md" else (Path(c.rel_path).parent.name if Path(c.rel_path).name == "_index.md" else Path(c.rel_path).stem),
                                     "chapter_no": c.chapter_no,
                                     "changed": c.changed,
                                     "content_hash": c.content_hash,
@@ -573,7 +656,22 @@ class LanReviewServer:
                     return
 
                 if path == "/api/comments":
-                    inbox_items = [asdict(c) for c in server.inbox.list_comments()]
+                    resolved_ids = set()
+                    try:
+                        for wc in server.store.comments():
+                            rid = getattr(wc, "comment_id", "") or ""
+                            if rid and (
+                                getattr(wc, "status", "") == "resolved"
+                                or getattr(wc, "confirm_status", "") == "已确认"
+                            ):
+                                resolved_ids.add(rid)
+                    except Exception:
+                        pass
+                    inbox_items = []
+                    for c in server.inbox.list_comments():
+                        d = asdict(c)
+                        d["status"] = "resolved" if c.comment_id in resolved_ids else "open"
+                        inbox_items.append(d)
                     with server._lock:
                         snap_ver = server._snapshot_version
                     self._send_json(

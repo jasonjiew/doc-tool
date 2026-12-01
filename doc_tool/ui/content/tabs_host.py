@@ -12,7 +12,7 @@ from typing import Callable, Dict, List, Optional
 
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import QApplication, QMenu, QTabWidget, QWidget
+from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QTabWidget, QWidget
 
 from doc_tool.ui.content.editor_panel import EditorPanel
 from doc_tool.ui.content.preview_adapter import WorkspacePreview
@@ -73,7 +73,30 @@ class TabsHost(QWidget):
         self._prev_tab_shortcut = QShortcut(QKeySequence("Ctrl+Shift+Tab"), self)
         self._prev_tab_shortcut.activated.connect(self.prev_tab)
 
+        # 顶部非模态新批注到达提醒条（默认隐藏，不打断写作）
+        self._review_banner = QFrame(self)
+        self._review_banner.setObjectName("incomingReviewBanner")
+        rb_lay = QHBoxLayout(self._review_banner)
+        rb_lay.setContentsMargins(12, 6, 10, 6)
+        rb_lay.setSpacing(8)
+        self._review_banner_label = QLabel("", self._review_banner)
+        self._apply_review_banner_theme()
+        rb_lay.addWidget(self._review_banner_label, 1)
+        self._review_banner_view_btn = QPushButton("立即查看", self._review_banner)
+        self._review_banner_view_btn.setProperty("btnRole", "primary")
+        self._review_banner_view_btn.setFixedHeight(24)
+        self._review_banner_view_btn.clicked.connect(self._on_review_banner_view)
+        rb_lay.addWidget(self._review_banner_view_btn)
+        self._review_banner_close_btn = QPushButton("忽略", self._review_banner)
+        self._review_banner_close_btn.setProperty("btnRole", "compact")
+        self._review_banner_close_btn.setFixedHeight(24)
+        self._review_banner_close_btn.clicked.connect(self.hide_review_notification)
+        rb_lay.addWidget(self._review_banner_close_btn)
+        self._review_banner.setVisible(False)
+        self._review_banner_callback: Optional[Callable[[], None]] = None
+
         layout = self._make_layout()
+        layout.addWidget(self._review_banner)
         layout.addWidget(self._tabs)
 
         # rel_path -> EditorPanel
@@ -222,9 +245,22 @@ class TabsHost(QWidget):
         for editor in self._editors.values():
             editor.set_writable(writable)
 
+    def _apply_review_banner_theme(self) -> None:
+        if self._dark:
+            self._review_banner.setStyleSheet(
+                "#incomingReviewBanner { background: #172554; border-bottom: 1px solid #1d4ed8; }"
+            )
+            self._review_banner_label.setStyleSheet("color: #dbeafe; font-size: 12px;")
+        else:
+            self._review_banner.setStyleSheet(
+                "#incomingReviewBanner { background: #eff6ff; border-bottom: 1px solid #bfdbfe; }"
+            )
+            self._review_banner_label.setStyleSheet("color: #1e3a8a; font-size: 12px;")
+
     def set_dark(self, dark: bool) -> None:
         """广播暗黑模式状态至全部已打开的编辑器。"""
         self._dark = dark
+        self._apply_review_banner_theme()
         for editor in self._editors.values():
             editor.set_dark(dark)
         for diff_tab in self._diff_tabs.values():
@@ -593,3 +629,25 @@ class TabsHost(QWidget):
         self.check_external_change_current()
         if self._on_current_changed is not None:
             self._on_current_changed(self.current_rel_path())
+
+
+    def show_review_notification(
+        self,
+        message: str,
+        on_view: Optional[Callable[[], None]] = None,
+    ) -> None:
+        """在编辑区顶部显示非模态新批注提醒条。"""
+        self._review_banner_label.setText(message)
+        self._review_banner_callback = on_view
+        self._review_banner_view_btn.setVisible(on_view is not None)
+        self._review_banner.setVisible(True)
+
+    def hide_review_notification(self) -> None:
+        self._review_banner.setVisible(False)
+        self._review_banner_callback = None
+
+    def _on_review_banner_view(self) -> None:
+        cb = self._review_banner_callback
+        self.hide_review_notification()
+        if cb is not None:
+            cb()

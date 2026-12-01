@@ -219,11 +219,11 @@ class TestV306GuiOffscreen(unittest.TestCase):
                     self.assertEqual(resp.status, 201)
 
                 dlg.refresh_state()
-                self.assertIn("1 条待同步", dlg._inbox_label.text())
+                self.assertIn("1 条待入库", dlg._inbox_label.text())
                 sync_res = holder["srv"].sync_to_workspace()
                 self.assertEqual(sync_res.imported_count, 1)
                 dlg.refresh_state()
-                self.assertIn("0 条待同步", dlg._inbox_label.text())
+                self.assertIn("已全部入库", dlg._inbox_label.text())
             finally:
                 dlg.close()
                 stop_srv()
