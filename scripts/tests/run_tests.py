@@ -33,7 +33,7 @@ DEFAULT_TESTS = [
     "test_template_fill.py", "test_pdf_toolbox.py", "test_packaging.py",
     "test_installer.py", "test_brand_consistency.py", "test_settings_migration.py",
     "test_migration.py", "test_self_heal.py", "test_public_export.py",
-    "test_review_docx.py", "test_table_format.py", "test_command_palette.py",
+    "test_review_docx.py", "test_lan_review_server.py", "test_review_comment_sync.py", "test_v306_mainflow_enhancements.py", "test_table_format.py", "test_command_palette.py",
     "test_validate_adaptation.py", "test_branch_ui.py", "test_action_positioning.py",
     "test_changes_refresh.py", "test_diagram_viewer_interaction.py", "test_preview_fidelity_adapter.py", "test_markdown_fidelity_semantics.py", "test_style_and_resource_boundaries.py", "test_official_mermaid_fidelity.py", "test_mermaid_export_and_cache.py", "test_reading_continuity_and_sync.py", "test_packaging_and_delivery_fidelity.py", "test_preview_image_and_mermaid_dialog_regression.py", "test_operation_loading_overlay.py",
     "test_expression_contract.py", "test_prepared_source.py", "test_quality_gates_v27.py",

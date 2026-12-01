@@ -642,7 +642,7 @@ class _PreflightPage(QWizardPage):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self.setTitle("步骤 2/6：导入预检与保真风险确认")
+        self.setTitle("导入预检")
         layout = QVBoxLayout(self)
         self._status_label = QLabel("准备中…", self)
         layout.addWidget(self._status_label)
@@ -1302,7 +1302,7 @@ class _ExecutingPage(QWizardPage):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setTitle("正在执行流水线导入…")
-        self.setSubTitle("系统正在事务化构建项目结构，提取文本、表格与多媒体资源。")
+        self.setSubTitle("正在拆解章节结构并提取正文、表格与图片资源，请稍候。")
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
 

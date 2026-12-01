@@ -952,6 +952,8 @@ class ConvertDialog(QDialog):
 
         # 兼容既有单测对 _overwrite QCheckBox 的读写（与 _conflict_combo 双向同步）
         self._overwrite = QCheckBox("覆盖同名文件", self)
+        self._recursive_cb = QCheckBox("包含子文件夹", self)
+        self._recursive_cb.setToolTip("拖入文件夹时递归收集所有子目录内的可转换文档")
         self._overwrite.setVisible(False)
         self._overwrite.setChecked(self._conflict_policy() == CONFLICT_OVERWRITE)
         self._overwrite.toggled.connect(self._on_legacy_overwrite_toggled)
@@ -2812,3 +2814,13 @@ class ConvertDialog(QDialog):
             self._on_cancel()
         self._shutdown_tracking()
         super().reject()
+
+    def apply_quick_preset(self, target_format: str) -> None:
+        """V3.0.6：快捷场景预设切换（如 pdf / docx / md / html）。"""
+        combo = getattr(self, "_target_format_combo", None)
+        if combo is None:
+            return
+        for idx in range(combo.count()):
+            if str(combo.itemData(idx) or "").lower() == str(target_format).lower():
+                combo.setCurrentIndex(idx)
+                return

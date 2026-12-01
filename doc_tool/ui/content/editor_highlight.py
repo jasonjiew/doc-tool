@@ -616,6 +616,20 @@ class _LineNumberedEdit(QPlainTextEdit):
             if image is not None:
                 self._image_import_callback(image)
                 return
+        if not self.isReadOnly() and source.hasText():
+            raw_text = source.text()
+            if "\t" in raw_text and "\n" in raw_text:
+                try:
+                    from doc_tool.application.content.table_format import tsv_to_markdown_table
+                    md_table = tsv_to_markdown_table(raw_text)
+                except Exception:
+                    md_table = None
+                if md_table:
+                    cursor = self.textCursor()
+                    cursor.beginEditBlock()
+                    cursor.insertText(md_table)
+                    cursor.endEditBlock()
+                    return
         super().insertFromMimeData(source)
 
     def dropEvent(self, event) -> None:

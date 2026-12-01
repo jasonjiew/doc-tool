@@ -55,6 +55,8 @@ class IntakeResultWindow(QDialog):
         self.setMinimumSize(760, 480)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(8)
         header = QLabel("\n".join(page.summary or ["项目已生成，可直接编辑"]), self)
         header.setWordWrap(True)
         header.setObjectName("intakeSummary")
@@ -74,6 +76,7 @@ class IntakeResultWindow(QDialog):
 
         filters = QHBoxLayout()
         self._search = QLineEdit(self)
+        self._search.setClearButtonEnabled(True)
         self._search.setPlaceholderText("搜索类型/章节/说明（例如：图片、第1章）")
         self._search.textChanged.connect(self._on_search_changed)
         filters.addWidget(self._search, 1)

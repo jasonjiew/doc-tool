@@ -371,6 +371,7 @@ class EmptyState(QWidget):
         cmd_btn.clicked.connect(self._handle_command_palette)
         banner_layout.addWidget(cmd_btn)
 
+        self._workflow_banner = banner
         return banner
 
     def _build_left_column(self) -> QWidget:
@@ -1103,3 +1104,9 @@ class EmptyState(QWidget):
                 self._body_layout.setDirection(QBoxLayout.Direction.LeftToRight)
                 if hasattr(self, "_content_layout") and self._content_layout is not None:
                     self._content_layout.setContentsMargins(40, 24, 40, 20)
+
+    def set_returning_user_mode(self, has_recent: bool) -> None:
+        """V3.0.6：存在最近项目时默认折叠顶部教学横幅，释放首屏空间。"""
+        banner = getattr(self, "_workflow_banner", None)
+        if banner is not None:
+            banner.setVisible(not bool(has_recent))

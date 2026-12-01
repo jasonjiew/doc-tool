@@ -75,9 +75,11 @@ class _FormatRow(QFrame):
         self.title = QLabel(self)
         self.path = QLabel(self)
         self.reason = QLabel(self)
+        self.title.setObjectName("resultRowTitle")
         for label in (self.title, self.path, self.reason):
             label.setTextFormat(Qt.TextFormat.PlainText)
             label.setWordWrap(True)
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             layout.addWidget(label)
         self.path.setObjectName("statusMuted")
         self.path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -102,8 +104,27 @@ class _FormatRow(QFrame):
     def update_format(self, item, *, primary, refresh, retry) -> None:
         self.item = item
         self.title.setText(item.describe())
-        self.path.setText(item.path)
-        self.path.setVisible(bool(item.path))
+        # V3.0.6：在路径分隔符后插入零宽断行符，防止超长 Windows 路径撑爆右侧 Dock
+        raw_path = str(item.path or "")
+        wrappable_path = raw_path.replace("\\", "\\​").replace("/", "/​")
+        self.path.setText(wrappable_path)
+        self.path.setToolTip(raw_path)
+        self.path.setVisible(bool(raw_path))
+        # 按当前状态切换卡片语义边框（复用 styles.py 既有 resultSuccess/Warning/Failure 规则）
+        if item.can_open and not refresh and not retry:
+            card_cls = "resultSuccess"
+        elif refresh or retry:
+            card_cls = "resultWarning"
+        elif getattr(item, "error_code", "") or (not item.can_open and getattr(item, "message", "")):
+            card_cls = "resultFailure"
+        else:
+            card_cls = "result"
+        if self.property("cardClass") != card_cls:
+            self.setProperty("cardClass", card_cls)
+            st = self.style()
+            if st is not None:
+                st.unpolish(self)
+                st.polish(self)
         self.reason.setText(item.message if item.can_open else "")
         self.reason.setVisible(bool(self.reason.text()))
         self.open.setVisible(item.can_open)
@@ -216,9 +237,12 @@ class ExportResultsView(QWidget):
         layout.addWidget(self._open_directory_btn)
 
         scroll = QScrollArea(self)
+        scroll.setObjectName("resultsScrollArea")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._rows_host = QWidget(scroll)
+        self._rows_host.setObjectName("resultsRowsHost")
         self._rows_layout = QVBoxLayout(self._rows_host)
         self._rows_layout.setContentsMargins(0, 0, 0, 0)
         self._rows_layout.setSpacing(4)
@@ -263,6 +287,12 @@ class ExportResultsView(QWidget):
         self._settings_btn.clicked.connect(lambda: self._invoke(self._on_open_settings))
         self._actions_row = actions
         actions.add(self._settings_btn)
+
+        self._copy_note_btn = QPushButton("复制交付说明", self)
+        self._copy_note_btn.setProperty("btnRole", "compact")
+        self._copy_note_btn.setToolTip("复制本轮交付摘要（版本号、产物与刷新状态），可直接粘贴至邮件或工作群")
+        self._copy_note_btn.clicked.connect(self._copy_delivery_note)
+        actions.add(self._copy_note_btn)
 
         self._destination_btn = QPushButton("换目录并重新导出…", self)
         self._destination_btn.setProperty("btnRole", "compact")
@@ -581,6 +611,29 @@ class ExportResultsView(QWidget):
         if self._on_open_settings is None or self._current is None:
             return
         self._on_open_settings(self._current)
+
+    def _copy_delivery_note(self) -> None:
+        view = self._current
+        if view is None:
+            return
+        from PySide6.QtGui import QGuiApplication
+        from doc_tool.application.export_helpers import format_delivery_note
+
+        outputs = [getattr(f, "path", "") for f in getattr(view, "formats", []) if getattr(f, "path", "")]
+        refreshed = not any(
+            getattr(f, "needs_refresh", False) or "待刷新" in str(getattr(f, "message", ""))
+            for f in getattr(view, "formats", [])
+        )
+        note = format_delivery_note(
+            project_name=str(getattr(view, "project_name", "") or "文档交付"),
+            version=str(getattr(view, "version", "") or ""),
+            output_files=outputs,
+            refreshed=refreshed,
+        )
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(note)
+        self._warning.setText("已复制交付说明到剪贴板。")
 
     def _invoke(self, callback) -> None:
         if callback is None or self._current is None:

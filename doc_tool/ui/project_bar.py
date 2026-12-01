@@ -61,6 +61,7 @@ class ProjectBar(QWidget):
         on_switch_branch: Optional[Callable[[], None]] = None,
         on_select_document: Optional[Callable[[], None]] = None,
         on_show_changes: Optional[Callable[[], None]] = None,
+        on_lan_review: Optional[Callable[[], None]] = None,
         on_close_project: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
@@ -72,7 +73,10 @@ class ProjectBar(QWidget):
         self._on_export_settings = on_export_settings
         self._on_show_results = on_show_results
         self._on_switch_branch = on_switch_branch
+        self._on_lan_review = on_lan_review
         self._on_close_project = on_close_project
+        self._lan_review_active = False
+        self._lan_review_unsynced = 0
         self._changes_count = 0
         self._pending_edit_count = 0
         self._round_count = 0
@@ -127,6 +131,14 @@ class ProjectBar(QWidget):
             self._changes_btn.clicked.connect(on_show_changes)
         main.addWidget(self._changes_btn)
 
+        # V3.0.6：局域网网页评审状态胶囊（未开启为普通入口，运行中显示绿色状态与未同步角标）
+        self._lan_review_btn = QPushButton("网页评审", self)
+        self._lan_review_btn.setObjectName("barLanReviewBtn")
+        self._lan_review_btn.setProperty("btnRole", "secondary")
+        self._lan_review_btn.setToolTip("开启局域网临时网页评审，供同事浏览器看稿并同步批注")
+        self._lan_review_btn.clicked.connect(self._handle_lan_review)
+        main.addWidget(self._lan_review_btn)
+
         # 高频入口：日常「导出 Word」优先可见可点（与菜单 Ctrl+E 同一 handler）；
         # 项目检查 / 快速构建 / 正式出稿作为次级动作保留完整流水线语义。
         self._quick_export_btn = QPushButton("导出 Word…", self)
@@ -145,7 +157,7 @@ class ProjectBar(QWidget):
         self._export_settings_btn.setObjectName("barExportSettingsBtn")
         self._export_settings_btn.setProperty("btnRole", "secondary")
         self._export_settings_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
-        self._export_settings_btn.setToolTip("弹窗配置文档属性（文档部件 → 域 → 文档属性）、格式与范围")
+        self._export_settings_btn.setToolTip("配置导出格式、文档属性、模板与章节范围")
         self._export_settings_btn.clicked.connect(lambda: self._on_export_settings() if self._on_export_settings else None)
         self._export_settings_btn.setVisible(False)
         main.addWidget(self._export_settings_btn)
@@ -177,20 +189,20 @@ class ProjectBar(QWidget):
 
         self._validate_btn = QPushButton("检查 (F5)", self)
         self._validate_btn.setProperty("btnRole", "secondary")
-        self._validate_btn.setToolTip("检查文档结构、引用与格式；若已生成 Word 则一并校验一致性 (F5)")
+        self._validate_btn.setToolTip("检查当前工作台正文的格式、结构与引用（不隐式保存，无需 Word） (F5)")
         self._validate_btn.clicked.connect(self._handle_validate)
         main.addWidget(self._validate_btn)
 
         self._diag_btn = QPushButton("快速构建", self)
         self._diag_btn.setProperty("btnRole", "secondary")
-        self._diag_btn.setToolTip("【开发诊断】快速生成 DOCX 预览（跳过 Word 目录与域刷新） (Ctrl+Shift+B)")
+        self._diag_btn.setToolTip("仅生成快速预览稿 DOCX（不调用本机 Word 刷新目录与页码） (Ctrl+Shift+B)")
         self._diag_btn.clicked.connect(self._handle_diag_build)
         self._diag_btn.setVisible(False)
         main.addWidget(self._diag_btn)
 
         self._merge_btn = QPushButton("正式出稿", self)
         self._merge_btn.setProperty("btnRole", "secondary")
-        self._merge_btn.setToolTip("【开发诊断】直接进行完整构建与 Word 刷新（跳过导出设置弹窗）")
+        self._merge_btn.setToolTip("直接执行完整构建并调用 Word 刷新目录与页码")
         self._merge_btn.clicked.connect(self._handle_merge)
         self._merge_btn.setVisible(False)
         main.addWidget(self._merge_btn)
@@ -629,6 +641,26 @@ class ProjectBar(QWidget):
         if self._on_switch_branch is not None:
             self._on_switch_branch()
 
+
+    def _handle_lan_review(self) -> None:
+        if self._on_lan_review is not None:
+            self._on_lan_review()
+
+    def set_lan_review_state(self, active: bool, unsynced_count: int = 0) -> None:
+        self._lan_review_active = bool(active)
+        self._lan_review_unsynced = max(0, int(unsynced_count))
+        self._lan_review_btn.setProperty("lanReviewActive", self._lan_review_active)
+        if self._lan_review_active:
+            suffix = f" ({self._lan_review_unsynced})" if self._lan_review_unsynced > 0 else ""
+            self._lan_review_btn.setText(f"● 评审中{suffix}")
+            self._lan_review_btn.setToolTip("局域网网页评审运行中（点击查看链接、同步批注或停止共享）")
+        else:
+            self._lan_review_btn.setText("网页评审")
+            self._lan_review_btn.setToolTip("开启局域网临时网页评审，供同事浏览器看稿并同步批注")
+        st = self._lan_review_btn.style()
+        if st is not None:
+            st.unpolish(self._lan_review_btn)
+            st.polish(self._lan_review_btn)
 
     def _handle_close_project(self) -> None:
         if self._on_close_project is not None:

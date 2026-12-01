@@ -11,6 +11,7 @@
 | `mermaid.min.js` | Mermaid v11.16.1 | 官方独立浏览器分发 Bundle | MIT License | `18327bef70d96fb505fe7287d9f6a7362ebf07ff6576ddfaffb1a06f3e1a2954` |
 | `marked.min.js` | Marked v4.3.0 | 历史集成原型库（保留供特定离线回退对照） | MIT License | `c68075672d976e4777390560baa112194855bd4404b13647da4855aae1f9360c` |
 | `preview.html` | 离线宿主页面与样式 | 本工程内置（包含深浅色作用域样式、Task-Lists扩展规则、QWebChannel交互桥梁） | 随工程开源协议 | 动态计算 |
+| `review_web.html` | 局域网网页评审前端 | 本工程内置（复用 markdown-it 块级行号锚点、Mermaid 渲染、批注收件箱与离线 JSON 导出） | 随工程开源协议 | 动态计算 |
 
 ## 支持的方言与语法扩展声明
 

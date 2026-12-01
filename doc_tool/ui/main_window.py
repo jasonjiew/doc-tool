@@ -159,6 +159,9 @@ def _pipeline_stage_labels():
     return _PIPELINE_STAGE_UI_LABELS
 
 
+
+
+
 def _run_reimport_preview(service, source, dirty_paths, local_contents, cancel_token=None):
     """后台执行隔离差异预览（MAIN2-B 2.1）——纯只读，不写正文/源记录。
 
@@ -329,6 +332,7 @@ class MainWindow(QMainWindow):
             on_switch_branch=self._on_switch_branch_clicked,
             on_select_document=self._show_document_picker,
             on_show_changes=self._show_document_changes,
+            on_lan_review=self._on_open_lan_review,
             on_close_project=self.close_project,
         )
         ide_layout.addWidget(self._project_bar)
@@ -2717,6 +2721,7 @@ class MainWindow(QMainWindow):
             unsaved_resolver=self._unsaved_resolver,
             archived_session=archived_session,
             on_worktree_drafts_count=self._count_worktree_drafts,
+            on_lan_review=self._on_open_lan_review,
         )
 
         self._content_workspace.set_dark(self._dark)
@@ -6555,6 +6560,7 @@ class MainWindow(QMainWindow):
             return False
         if not self._confirm_switch_project():
             return False
+        self._stop_lan_review_server()
         self._document_open_generation = getattr(self, "_document_open_generation", 0) + 1
         self._persist_workspace_session()
         self._remove_content_docks()
@@ -8035,12 +8041,140 @@ class MainWindow(QMainWindow):
         if ws is not None and hasattr(ws, "refresh_changes"):
             ws.refresh_changes()
 
+    # ------------------------------------------------------------------
+    # V3.0.6：局域网网页评审（线程安全回主线程）与工作台模式分级
+    # ------------------------------------------------------------------
+    def _schedule_lan_review_badge_refresh(self) -> None:
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, self._refresh_lan_review_badge)
+
+    def _on_open_lan_review(self) -> None:
+        if getattr(self, "project", None) is None:
+            return
+        from doc_tool.ui.content.lan_review_dialog import LanReviewDialog
+
+        dlg = LanReviewDialog(
+            get_server=lambda: getattr(self, "_lan_review_server", None),
+            on_start=self._start_lan_review_server,
+            on_stop=self._stop_lan_review_server,
+            on_sync=self._sync_lan_review_comments,
+            on_refresh_snapshot=self._refresh_lan_review_snapshot,
+            parent=self,
+        )
+        dlg.exec()
+        self._refresh_lan_review_badge()
+
+    def _start_lan_review_server(self, ttl_seconds: int = 7200):
+        from doc_tool.application.review.lan_server import LanReviewServer
+
+        existing = getattr(self, "_lan_review_server", None)
+        if existing is not None and existing.is_running:
+            return existing
+        summary = getattr(self, "project", None)
+        if summary is None:
+            raise RuntimeError("请先打开项目后再开启局域网网页评审。")
+        paths = summary.paths
+        manifest = getattr(summary, "manifest", None)
+        project_name = (
+            getattr(manifest, "project_name", "")
+            or getattr(manifest, "document_name", "")
+            or Path(summary.project_root).name
+        )
+        version = getattr(manifest, "version", "") or getattr(manifest, "document_version", "") or ""
+        changed_paths = []
+        try:
+            from doc_tool.application.content.vcs_changes import list_working_tree_changes
+            changed_paths = [
+                getattr(item, "rel_path", "") for item in list_working_tree_changes(summary.project_root)
+                if getattr(item, "rel_path", "")
+            ]
+        except Exception:
+            changed_paths = []
+        srv = LanReviewServer(
+            project_name=project_name,
+            content_root=paths.content_root,
+            assets_root=paths.assets_root,
+            state_dir=paths.state_dir,
+            version=version,
+            ttl_seconds=ttl_seconds,
+            changed_paths=changed_paths,
+            text_resolver=self._lan_review_text_resolver,
+            on_comment_added=lambda _c: self._schedule_lan_review_badge_refresh(),
+            on_stopped=self._schedule_lan_review_badge_refresh,
+        )
+        srv.start()
+        self._lan_review_server = srv
+        self._refresh_lan_review_badge()
+        return srv
+
+    def _lan_review_live_text(self, rel_path: str) -> Optional[str]:
+        ws = getattr(self, "_content_workspace", None)
+        if ws is not None and hasattr(ws, "_live_buffer_text"):
+            try:
+                return ws._live_buffer_text(rel_path)
+            except Exception:
+                return None
+        return None
+
+    def _lan_review_text_resolver(self, rel_path: str, disk_text: str) -> str:
+        live = self._lan_review_live_text(rel_path)
+        return live if isinstance(live, str) else disk_text
+
+    def _refresh_lan_review_snapshot(self) -> None:
+        srv = getattr(self, "_lan_review_server", None)
+        if srv is not None and srv.is_running:
+            srv.refresh_snapshot()
+
+    def _stop_lan_review_server(self) -> None:
+        srv = getattr(self, "_lan_review_server", None)
+        if srv is not None:
+            try:
+                srv.stop()
+            except Exception:
+                pass
+            self._lan_review_server = None
+        self._refresh_lan_review_badge()
+
+    def _sync_lan_review_comments(self):
+        srv = getattr(self, "_lan_review_server", None)
+        if srv is None:
+            return None
+        result = srv.sync_to_workspace(text_loader=self._lan_review_live_text)
+        ws = getattr(self, "_content_workspace", None)
+        rp = getattr(ws, "_review_panel", None) if ws is not None else None
+        if rp is not None and hasattr(rp, "reload"):
+            rp.reload()
+        self._refresh_lan_review_badge()
+        return result
+
+    def _refresh_lan_review_badge(self) -> None:
+        bar = getattr(self, "_project_bar", None)
+        if bar is None or not hasattr(bar, "set_lan_review_state"):
+            return
+        srv = getattr(self, "_lan_review_server", None)
+        if srv is not None and srv.is_running:
+            bar.set_lan_review_state(True, srv.inbox.unsynced_count())
+        else:
+            bar.set_lan_review_state(False, 0)
+
+    def set_workbench_mode(self, mode: str) -> str:
+        """V3.0.6：切换「标准写作模式（standard）」与「研发受控模式（controlled）」。"""
+        normalized = "controlled" if str(mode).strip().lower() == "controlled" else "standard"
+        self._workbench_mode = normalized
+        show_advanced = normalized == "controlled"
+        for attr in ("_rd_workspace_action", "_standard_pack_action", "_delivery_action"):
+            act = getattr(self, attr, None)
+            if act is not None and hasattr(act, "setVisible"):
+                act.setVisible(show_advanced)
+        return normalized
+
     def closeEvent(self, event) -> None:
         """任务运行中先请求安全取消，终态回调到达后再关闭窗口。
 
         未保存保护：存在脏标签时先确认（保存/不保存/取消），取消中止退出；
         退出前持久化工作区会话与窗口几何。
         """
+        self._stop_lan_review_server()
         cancel_ev = getattr(self, "_upgrade_cancel_event", None)
         if getattr(self, "_upgrade_in_progress", False) is True and cancel_ev is not None:
             cancel_ev.set()
@@ -8049,7 +8183,7 @@ class MainWindow(QMainWindow):
             for _ov, worker in list(getattr(self, "_active_async_overlays", []) or []):
                 try:
                     if worker.isRunning():
-                        worker.wait(1500)
+                        worker.quit()
                 except RuntimeError:
                     pass
         if self._close_after_task:
@@ -8652,10 +8786,11 @@ class MainWindow(QMainWindow):
             self._upgrade_in_progress = False
             self._upgrade_cancel_event = None
             worker = worker_holder[0] if worker_holder else None
+            # V3.0.6：绝不在 GUI 主线程同步 worker.wait()，避免慢网取消时主窗出现「未响应」
             if worker is not None:
                 try:
                     if worker.isRunning():
-                        worker.wait(1500)
+                        worker.quit()
                 except RuntimeError:
                     pass
 

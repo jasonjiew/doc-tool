@@ -75,41 +75,85 @@ class _PickerDelegate(QStyledItemDelegate):
         entry = index.data(ENTRY_ROLE)
         if entry is None:
             return
+        from PySide6.QtGui import QColor, QFont, QPainter
+
         painter.save()
-        painter.setFont(option.font)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        base_font = QFont(option.font)
+        painter.setFont(base_font)
         palette = option.palette
         metrics = option.fontMetrics
         rect = option.rect.adjusted(8, 0, -8, 0)
+
         if self._has_heading(index, entry):
             heading_height = self._heading_height(metrics)
+            hdr_font = QFont(base_font)
+            if hdr_font.pointSize() > 8:
+                hdr_font.setPointSize(hdr_font.pointSize() - 1)
+            hdr_font.setBold(True)
+            painter.setFont(hdr_font)
             painter.setPen(palette.placeholderText().color())
-            painter.drawText(rect.left(), rect.top() + metrics.ascent() + 2, entry.group)
+            painter.drawText(rect.left() + 2, rect.top() + metrics.ascent() + 1, entry.group)
+            painter.setFont(base_font)
             rect.adjust(0, heading_height, 0, 0)
-        selected = option.state & QStyle.StateFlag.State_Selected
-        hovered = option.state & QStyle.StateFlag.State_MouseOver
+
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         if selected or hovered:
-            painter.fillRect(rect.adjusted(-4, 0, 4, 0), palette.highlight() if selected else palette.alternateBase())
+            bg_rect = rect.adjusted(-4, 2, 4, -2)
+            fill_color = palette.highlight().color() if selected else palette.alternateBase().color()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fill_color)
+            painter.drawRoundedRect(bg_rect, 6, 6)
+
         foreground = palette.highlightedText() if selected else palette.text()
         if entry.action:
             action = self.action_rect(option, index)
             painter.setPen(foreground.color())
             painter.drawText(action, Qt.AlignmentFlag.AlignCenter, entry.action)
             rect.setRight(action.left() - 6)
+
         if entry.badge:
-            badge_width = metrics.horizontalAdvance(entry.badge) + 8
-            badge = rect.adjusted(rect.width() - badge_width, 0, 0, 0)
+            badge_font = QFont(base_font)
+            if badge_font.pointSize() > 8:
+                badge_font.setPointSize(badge_font.pointSize() - 1)
+            badge_font.setBold("当前" in entry.badge)
+            painter.setFont(badge_font)
+            b_metrics = painter.fontMetrics()
+            badge_w = b_metrics.horizontalAdvance(entry.badge) + 14
+            badge_h = min(rect.height() - 6, b_metrics.height() + 4)
+            badge_y = rect.top() + (rect.height() - badge_h) // 2
+            badge_rect = rect.adjusted(rect.width() - badge_w, 0, 0, 0)
+            badge_rect.setTop(badge_y)
+            badge_rect.setHeight(badge_h)
+            pill_bg = QColor(foreground.color())
+            pill_bg.setAlpha(38 if selected else 22)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(pill_bg)
+            painter.drawRoundedRect(badge_rect, badge_h / 2.0, badge_h / 2.0)
             painter.setPen(foreground.color())
-            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, entry.badge)
-            rect.setRight(badge.left() - 6)
+            painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, entry.badge)
+            painter.setFont(base_font)
+            rect.setRight(badge_rect.left() - 8)
+
         offset = (rect.height() - (2 if entry.subtitle else 1) * metrics.height()) // 2
         top = rect.top() + offset + metrics.ascent()
+        if entry.badge and "当前" in entry.badge:
+            cur_font = QFont(base_font)
+            cur_font.setBold(True)
+            painter.setFont(cur_font)
         painter.setPen(foreground.color())
-        title = metrics.elidedText(entry.title, Qt.TextElideMode.ElideRight, max(0, rect.width()))
-        painter.drawText(rect.left(), top, title)
+        title = painter.fontMetrics().elidedText(entry.title, Qt.TextElideMode.ElideRight, max(0, rect.width()))
+        painter.drawText(rect.left() + 2, top, title)
+        painter.setFont(base_font)
         if entry.subtitle:
+            sub_font = QFont(base_font)
+            if sub_font.pointSize() > 8:
+                sub_font.setPointSize(sub_font.pointSize() - 1)
+            painter.setFont(sub_font)
             painter.setPen((foreground if selected else palette.placeholderText()).color())
-            subtitle = metrics.elidedText(entry.subtitle, Qt.TextElideMode.ElideMiddle, max(0, rect.width()))
-            painter.drawText(rect.left(), top + metrics.height(), subtitle)
+            subtitle = painter.fontMetrics().elidedText(entry.subtitle, Qt.TextElideMode.ElideMiddle, max(0, rect.width()))
+            painter.drawText(rect.left() + 2, top + metrics.height(), subtitle)
         painter.restore()
 
 
@@ -149,8 +193,12 @@ class SearchablePickerPopup(QDialog):
         self._previous_focus = None
         self._items = {}
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
         self.top_bar = QHBoxLayout()
+        self.top_bar.setSpacing(6)
         self._search_input = QLineEdit(self)
+        self._search_input.setObjectName("pickerSearchInput")
         self._search_input.setPlaceholderText(placeholder)
         self._search_input.setClearButtonEnabled(True)
         self.top_bar.addWidget(self._search_input, 1)

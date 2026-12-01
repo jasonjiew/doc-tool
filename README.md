@@ -3,12 +3,13 @@
 > **Docs-as-Code for Enterprise Documents**  
 > 把大型 Word 文档工程化拆解为可版本追踪、可多人协同、可严谨审查的 Markdown 章节树，并在出稿时一键可靠重建为符合企业规范的正式 DOCX 交付物。
 
-[![Version](https://img.shields.io/badge/version-3.0.5-blue.svg)](https://github.com/jasonjiew/doc-tool)
+[![Version](https://img.shields.io/badge/version-3.0.6-blue.svg)](https://github.com/jasonjiew/doc-tool)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-brightgreen.svg)]()
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![GitHub Issues](https://img.shields.io/badge/issues-feedback-orange.svg)](https://github.com/jasonjiew/doc-tool/issues)
 
-- **当前代码版本**：`v3.0.5`（包含单行紧凑顶栏、跨目录文档选择器与同窗热切换、Git 工作树改动保护与侧栏改动清单/中央 Diff 标签页、两档渐进式导出确认、统一渐进式成果面板与按项目多轮历史，沿用全局滚动日志、Word 刷新防卡死与 AI / CLI 免安装研发流程）
+- **当前代码版本**：`v3.0.6`（新增本地局域网临时网页评审与收件箱防漂移同步、底部 4 Tab 瘦身、模板样式映射记忆、Excel 粘贴转表、递归目录并发互转与导出防冲突助手；详见 [docs/release-notes-v3.0.6.md](docs/release-notes-v3.0.6.md)）
+- **上一版本**：`v3.0.5`（包含单行紧凑顶栏、跨目录文档选择器与同窗热切换、Git 工作树改动保护与侧栏改动清单/中央 Diff 标签页、两档渐进式导出确认、统一渐进式成果面板与按项目多轮历史，沿用全局滚动日志、Word 刷新防卡死与 AI / CLI 免安装研发流程）
 - **分支与仓库定位**：本 GitHub 仓库是作为**对外公开发布镜像与社区反馈分支**，专门用于对外发布二进制安装包/便携包（Releases 下载）、问题追踪与需求/建议收集。
 - **发布下载（Releases）**：<https://github.com/jasonjiew/doc-tool/releases>
 - **问题与建议反馈（Issues）**：<https://github.com/jasonjiew/doc-tool/issues> （欢迎在此提交任何使用问题、缺陷报告或改进建议）

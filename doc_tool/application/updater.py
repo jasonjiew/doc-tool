@@ -41,9 +41,15 @@ DEFAULT_DOWNLOAD_TIMEOUT = 60.0
 DEFAULT_LATEST_JSON_URL = (
     f"{PUBLIC_URL.rstrip('/')}/releases/latest/download/latest.json"
 )
-DEFAULT_GITHUB_API_URL = (
-    "https://api.github.com/repos/wangjie0721666-web/doc-tool/releases/latest"
-)
+def _derive_github_api_url(public_url: str) -> str:
+    parsed = urllib.parse.urlparse(public_url.strip())
+    parts = [p for p in parsed.path.strip("/").split("/") if p]
+    if parsed.netloc.lower() == "github.com" and len(parts) >= 2:
+        return f"https://api.github.com/repos/{parts[0]}/{parts[1]}/releases/latest"
+    return "https://api.github.com/repos/jasonjiew/doc-tool/releases/latest"
+
+
+DEFAULT_GITHUB_API_URL = _derive_github_api_url(PUBLIC_URL)
 
 
 class UpdateVerificationError(Exception):
@@ -171,29 +177,43 @@ def _fetch_from_github_api(
     assets = data.get("assets", [])
     sha_map: Dict[str, str] = {}
 
-    # 先提取所有 .sha256 资产
-    for a in assets:
-        name = a.get("name", "")
-        if name.endswith(".sha256") and a.get("browser_download_url"):
-            try:
-                sha_text = _http_get(a["browser_download_url"], timeout=timeout).decode("utf-8", errors="replace").strip()
-                tokens = sha_text.split()
-                if tokens:
-                    target_name = name[:-7]
-                    sha_map[target_name] = tokens[0].lower()
-            except Exception:
-                pass
+    import time as _time
+    deadline = _time.monotonic() + max(float(timeout), 1.0)
 
-    # 匹配安装包与便携包
+    # 先匹配目标安装包与便携包名称，仅按需拉取对应的 .sha256（避免串行请求全部无关校验文件造成卡顿）
+    target_names = set()
+    installer_name = ""
+    portable_name = ""
     for a in assets:
         name = a.get("name", "")
         dl_url = a.get("browser_download_url", "")
         if name.startswith("DocTool-Setup-") and name.endswith(".exe"):
             installer_url = dl_url
-            installer_sha256 = sha_map.get(name, "")
+            installer_name = name
+            target_names.add(name + ".sha256")
         elif name.startswith("DocTool-") and name.endswith("-portable.zip"):
             portable_url = dl_url
-            portable_sha256 = sha_map.get(name, "")
+            portable_name = name
+            target_names.add(name + ".sha256")
+
+    for a in assets:
+        name = a.get("name", "")
+        if name in target_names and a.get("browser_download_url"):
+            remaining = deadline - _time.monotonic()
+            if remaining < 0.5:
+                break
+            try:
+                sha_text = _http_get(a["browser_download_url"], timeout=min(timeout, remaining)).decode("utf-8", errors="replace").strip()
+                tokens = sha_text.split()
+                if tokens:
+                    sha_map[name[:-7]] = tokens[0].lower()
+            except Exception:
+                pass
+
+    if installer_name:
+        installer_sha256 = sha_map.get(installer_name, "")
+    if portable_name:
+        portable_sha256 = sha_map.get(portable_name, "")
 
     return ReleaseManifest(
         tag_name=tag_name,
@@ -391,15 +411,41 @@ def download_and_verify(
         headers={"User-Agent": f"DocTool/{APP_VERSION} (DownloadWorker)"},
     )
 
+    active_resp_holder: List[Any] = []
+    watch_stop = threading.Event()
+
+    def _cancel_watcher() -> None:
+        if cancel_event is None:
+            return
+        while not watch_stop.is_set():
+            if cancel_event.wait(0.1):
+                for r in list(active_resp_holder):
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
+                return
+
+    watcher_thread: Optional[threading.Thread] = None
+    if cancel_event is not None:
+        watcher_thread = threading.Thread(target=_cancel_watcher, daemon=True)
+        watcher_thread.start()
+
+    socket_timeout = min(max(float(timeout), 2.0), 15.0)
     try:
         _raise_if_cancelled(cancel_event, "已取消更新下载")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=socket_timeout) as resp:
+            active_resp_holder.append(resp)
             total_size = int(resp.headers.get("Content-Length", 0))
             downloaded = 0
             with open(download_file, "wb") as out_f:
                 while True:
                     _raise_if_cancelled(cancel_event, "已取消更新下载")
-                    chunk = resp.read(64 * 1024)
+                    try:
+                        chunk = resp.read(64 * 1024)
+                    except Exception:
+                        _raise_if_cancelled(cancel_event, "已取消更新下载")
+                        raise
                     if not chunk:
                         break
                     _raise_if_cancelled(cancel_event, "已取消更新下载")
@@ -415,7 +461,11 @@ def download_and_verify(
     except Exception as exc:
         if download_file.exists():
             download_file.unlink()
+        if cancel_event is not None and cancel_event.is_set():
+            raise UpdateCancelledError("已取消更新下载") from exc
         raise OSError(f"升级资产下载失败: {exc}") from exc
+    finally:
+        watch_stop.set()
 
     _raise_if_cancelled(cancel_event, "已取消更新校验")
     if on_stage:

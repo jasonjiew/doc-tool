@@ -215,3 +215,48 @@ def format_markdown_table(table_text_or_lines: Union[str, List[str]]) -> str:
             formatted_lines.append("| " + " | ".join(data_cells) + " |")
 
     return "\n".join(formatted_lines)
+
+
+def tsv_to_markdown_table(raw_text: str) -> Optional[str]:
+    """将 Excel / WPS / 网页复制的 TSV 多列表格文本转为对齐的 Markdown 表格。
+
+    仅在包含至少 2 行且至少 2 列制表符分隔数据时触发，避免误伤普通文本粘贴。
+    单元格内换行自动转为 `<br>`，竖线自动转义为 `\|`。
+    """
+    import csv
+    import io
+
+    if not raw_text or "\t" not in raw_text:
+        return None
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    if "\n" not in normalized:
+        return None
+    try:
+        rows = list(csv.reader(io.StringIO(normalized), delimiter="\t"))
+    except csv.Error:
+        return None
+    rows = [r for r in rows if any(cell.strip() for cell in r)]
+    if len(rows) < 2:
+        return None
+    col_count = max(len(r) for r in rows)
+    if col_count < 2:
+        return None
+
+    def _clean(cell: str) -> str:
+        c = cell.strip().replace("|", "\\|")
+        return re.sub(r"\n+", "<br>", c)
+
+    md_lines: List[str] = []
+    header = [_clean(rows[0][i] if i < len(rows[0]) else "") for i in range(col_count)]
+    md_lines.append("| " + " | ".join(header) + " |")
+    md_lines.append("| " + " | ".join(["---"] * col_count) + " |")
+    for row in rows[1:]:
+        cells = [_clean(row[i] if i < len(row) else "") for i in range(col_count)]
+        md_lines.append("| " + " | ".join(cells) + " |")
+    raw_md = "\n".join(md_lines)
+    if "format_markdown_table" in globals():
+        try:
+            return format_markdown_table(raw_md)
+        except Exception:
+            return raw_md
+    return raw_md

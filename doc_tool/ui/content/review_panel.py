@@ -41,6 +41,8 @@ def reveal_in_file_manager(target_path: Union[str, Path]) -> None:
     folder = path.parent if path.is_file() else path
     QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 from PySide6.QtWidgets import (
+    QMenu,
+    QToolButton,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -70,6 +72,7 @@ from doc_tool.application.review.review_docx import (
     generate_evidence_for_comment,
 )
 from doc_tool.application.review.review_store import ReviewComment, ReviewStore
+from doc_tool.application.review.comment_sync import parse_offline_comments_json, sync_comments_to_store
 
 COL_SEQ = 0
 COL_AUTHOR = 1
@@ -434,6 +437,8 @@ class ReviewPanel(QWidget):
         index=None,
         project_paths=None,
         on_open_file: Optional[Callable[[str, int], None]] = None,
+        on_lan_review: Optional[Callable[[], None]] = None,
+        on_sync_lan_comments: Optional[Callable[[], None]] = None,
         writable: bool = True,
         parent: Optional[QWidget] = None,
     ) -> None:
@@ -444,6 +449,8 @@ class ReviewPanel(QWidget):
         self._index = index
         self._project_paths = project_paths
         self._on_open_file = on_open_file
+        self._on_lan_review = on_lan_review
+        self._on_sync_lan_comments = on_sync_lan_comments
         self._writable = writable
         self._comments: List[ReviewComment] = []
         self._filtered_indices: List[int] = []
@@ -470,18 +477,41 @@ class ReviewPanel(QWidget):
         toolbar.setContentsMargins(0, 0, 0, 0)
         toolbar.setSpacing(6)
 
-        # [出稿与回流组]
+        # [V3.0.6 网页评审主入口 + 离线 JSON 回流 + 归档/旧入口折叠]
+        self._btn_lan_review = QPushButton("网页评审…", self)
+        self._btn_lan_review.setProperty("btnRole", "primary")
+        self._btn_lan_review.setToolTip("开启局域网临时网页评审，免安装浏览并收集块级批注")
+        self._btn_lan_review.clicked.connect(self._handle_open_lan_review)
+        toolbar.addWidget(self._btn_lan_review)
+
+        self._btn_import_json = QPushButton("导入离线批注 (.json)", self)
+        self._btn_import_json.setProperty("btnRole", "secondary")
+        self._btn_import_json.setToolTip("导入网页端导出的离线批注 .json 文件并自动重定位行号")
+        self._btn_import_json.clicked.connect(self._on_import_offline_json)
+        toolbar.addWidget(self._btn_import_json)
+
+        # 旧版 Word 评审稿与附录表导入折叠到次级入口，保留对象属性以兼容既有测试与快捷键
         self._btn_export_draft = QPushButton("导出评审稿 (Word)", self)
-        self._btn_export_draft.setProperty("btnRole", "primary")
+        self._btn_export_draft.setProperty("btnRole", "secondary")
         self._btn_export_draft.setToolTip("提取当前改动章节与末尾空白评审表，导出会议 Word 稿")
         self._btn_export_draft.clicked.connect(self._on_export_draft)
-        toolbar.addWidget(self._btn_export_draft)
+        self._btn_export_draft.setVisible(False)
 
         self._btn_import_word = QPushButton("导入 Word 附录意见表", self)
         self._btn_import_word.setProperty("btnRole", "secondary")
         self._btn_import_word.setToolTip("从会议 Word 评审稿文末附录表格中提取评审意见条目（不包含正文修改同步）")
         self._btn_import_word.clicked.connect(self._on_import_word)
-        toolbar.addWidget(self._btn_import_word)
+        self._btn_import_word.setVisible(False)
+
+        self._btn_legacy_review_more = QToolButton(self)
+        self._btn_legacy_review_more.setText("更多 ▾")
+        self._btn_legacy_review_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._btn_legacy_review_more.setToolTip("传统 Word 评审稿导出与附录意见表导入")
+        legacy_menu = QMenu(self._btn_legacy_review_more)
+        legacy_menu.addAction("导出会议评审稿 (Word)…", self._on_export_draft)
+        legacy_menu.addAction("导入 Word 附录意见表…", self._on_import_word)
+        self._btn_legacy_review_more.setMenu(legacy_menu)
+        toolbar.addWidget(self._btn_legacy_review_more)
 
         toolbar.addWidget(self._create_vline())
 
@@ -1182,3 +1212,34 @@ class ReviewPanel(QWidget):
         c.status = "resolved" if status == "已确认" else "unresolved"
         self._store.save_comments(self._comments)
         self.reload()
+
+
+    def _handle_open_lan_review(self) -> None:
+        if self._on_lan_review is not None:
+            self._on_lan_review()
+
+    def _on_import_offline_json(self) -> None:
+        if not self._writable:
+            QMessageBox.information(self, "只读项目", "当前项目为只读模式，无法导入评审意见。")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择离线网页批注 JSON 文件",
+            str(self._content_root.parent),
+            "JSON 文件 (*.json);;所有文件 (*.*)",
+        )
+        if not path:
+            return
+        try:
+            raw = Path(path).read_text(encoding="utf-8")
+            inbox_items = parse_offline_comments_json(raw)
+            res = sync_comments_to_store(inbox_items, self._store, self._content_root)
+            self.reload()
+            QMessageBox.information(
+                self,
+                "离线批注已导入",
+                f"新增 {res.imported_count} 条，跳过重复 {res.skipped_count} 条，"
+                f"自动重定位 {res.relocated_count} 条，需人工核对 {res.stale_count} 条。",
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "导入失败", str(exc))

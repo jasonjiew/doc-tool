@@ -435,11 +435,7 @@ def run_async_operation(
             pass
 
     def _cleanup() -> None:
-        try:
-            if worker.isRunning():
-                worker.wait(500)
-        except RuntimeError:
-            pass
+        # V3.0.6：不在 GUI 主线程同步 worker.wait()，仍在运行时交给 finished 信号异步回收
         try:
             if worker.isRunning():
                 return
