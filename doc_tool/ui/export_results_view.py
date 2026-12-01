@@ -282,7 +282,7 @@ class ExportResultsView(QWidget):
         self._primary_btn.clicked.connect(self._handle_primary_action)
         layout.insertWidget(2, self._primary_btn)
 
-        actions = FlowRow(stack_below=160, parent=self)
+        actions = FlowRow(stack_below=380, parent=self)
         actions.inner_layout.setContentsMargins(0, 0, 0, 0)
         self._retry_btn = QPushButton("重试本次内容", self)
         self._retry_btn.setProperty("btnRole", "compact")
