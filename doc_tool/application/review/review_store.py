@@ -47,6 +47,13 @@ class ReviewComment:
     lifecycle_status: str = ""
     #: 失效或待复核的原因说明。
     stale_reason: str = ""
+    # --- V3.0.6：局域网网页评审与行号防漂移（旧台账缺省仍可读） ---
+    #: 被批注段落的原文摘录（用于内容微调后行号重定位）。
+    quote: str = ""
+    #: 意见来源（如 "lan_web" / "offline_json" / "manual" / "docx_import"）。
+    source: str = ""
+    #: 所属网页评审会话标识。
+    session_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -133,6 +140,10 @@ class ReviewStore:
         evidence: str = "",
         open_issue: str = "",
         seq: Optional[int] = None,
+        content_hash: str = "",
+        quote: str = "",
+        source: str = "",
+        session_id: str = "",
     ) -> ReviewComment:
         if not str(text).strip() or not str(author).strip():
             raise ValueError("评审意见和作者不能为空。")
@@ -152,7 +163,11 @@ class ReviewStore:
             review_note=review_note.strip(),
             evidence=evidence.strip(),
             open_issue=open_issue.strip(),
+            content_hash=str(content_hash or "").strip(),
             lifecycle_status="待修改",
+            quote=str(quote or "").strip(),
+            source=str(source or "").strip(),
+            session_id=str(session_id or "").strip(),
         )
         comments = self.comments()
         comments.append(item)
@@ -172,16 +187,22 @@ class ReviewStore:
 
     def import_comments(self, new_comments: Sequence[ReviewComment]) -> int:
         comments = self.comments()
-        existing_signatures = {(c.author, c.text, c.chapter_no) for c in comments}
+        existing_ids = {c.comment_id for c in comments if c.comment_id}
+        existing_signatures = {(c.author, c.text, c.chapter_no, c.rel_path) for c in comments}
         added_count = 0
         current_seq = self.next_seq()
         for item in new_comments:
-            sig = (item.author, item.text, item.chapter_no)
+            if item.comment_id and item.comment_id in existing_ids:
+                continue
+            sig = (item.author, item.text, item.chapter_no, item.rel_path)
             if sig not in existing_signatures and item.text.strip():
+                if not item.comment_id:
+                    item.comment_id = str(uuid.uuid4())
                 if not item.seq or item.seq <= 0:
                     item.seq = current_seq
                     current_seq += 1
                 comments.append(item)
+                existing_ids.add(item.comment_id)
                 existing_signatures.add(sig)
                 added_count += 1
         if added_count > 0:

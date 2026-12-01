@@ -793,18 +793,50 @@ def build_plan(
     )
 
 
-def expand_sources(inputs: Iterable[PathLike]) -> List[Path]:
-    """展开输入：目录按扩展名收集其中的可转换文件，文件原样保留。"""
+def expand_sources(inputs: Iterable[PathLike], *, recursive: bool = False) -> List[Path]:
+    """展开输入：目录按扩展名收集其中的可转换文件，文件原样保留。
+
+    ``recursive=True`` 时递归扫描子目录（自动跳过 ``.git``/``.state`` 等隐藏目录）。
+    """
     collected: List[Path] = []
     for item in inputs:
         path = Path(item)
         if path.is_dir():
-            for child in sorted(path.iterdir()):
-                if child.is_file() and child.suffix.lower() in SUPPORTED_SUFFIXES:
-                    collected.append(child)
+            if recursive:
+                for child in sorted(path.rglob("*")):
+                    if any(part.startswith(".") for part in child.relative_to(path).parts):
+                        continue
+                    if child.is_file() and child.suffix.lower() in SUPPORTED_SUFFIXES:
+                        collected.append(child)
+            else:
+                for child in sorted(path.iterdir()):
+                    if child.is_file() and child.suffix.lower() in SUPPORTED_SUFFIXES:
+                        collected.append(child)
             continue
         collected.append(path)
     return collected
+
+
+def resolve_tree_output_dir(
+    source: PathLike,
+    output_dir: Optional[PathLike],
+    preserve_tree_root: Optional[PathLike],
+) -> Optional[Path]:
+    """保留目录层级模式：将源文件的相对子目录镜像到 ``output_dir`` 下。"""
+    if output_dir is None:
+        return None
+    base_out = Path(output_dir)
+    if preserve_tree_root is None:
+        return base_out
+    try:
+        rel_parent = Path(source).resolve().relative_to(Path(preserve_tree_root).resolve()).parent
+    except ValueError:
+        return base_out
+    if str(rel_parent) in ("", "."):
+        return base_out
+    target_dir = base_out / rel_parent
+    target_dir.mkdir(parents=True, exist_ok=True)
+    return target_dir
 
 
 def heading_level_counts(docx_path: PathLike) -> Dict[int, int]:
@@ -1641,3 +1673,72 @@ def convert_paths(
             session_cm.__exit__(None, None, None)
     result.records = [ordered[position] for position in sorted(ordered)]
     return result
+
+
+def convert_paths_batch(
+    sources: Sequence[PathLike],
+    output_dir: Optional[PathLike] = None,
+    *,
+    preserve_tree_root: Optional[PathLike] = None,
+    parallel_offline: bool = True,
+    max_workers: int = 4,
+    **kwargs,
+) -> ConvertBatchResult:
+    """增强批量互转入口：支持保留目录层级输出，并对纯离线方向自动多线程并发加速。
+
+    若批次包含任何需要本机 Word COM 的方向，自动回落单线程串行执行以保障 COM 稳定。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    src_list = [Path(s) for s in sources]
+    if not src_list:
+        return convert_paths([], output_dir=output_dir, **kwargs)
+
+    target_format = kwargs.get("target_format")
+    template_path = kwargs.get("template_path")
+    has_word_job = False
+    for s in src_list:
+        try:
+            k = detect_kind(s, target_format)
+            if direction_requires_word(k, template_path=template_path):
+                has_word_job = True
+                break
+        except Exception:
+            has_word_job = True
+            break
+
+    if not parallel_offline or has_word_job or len(src_list) <= 1 or max_workers <= 1:
+        if preserve_tree_root is None:
+            return convert_paths(src_list, output_dir=output_dir, **kwargs)
+        all_records: List[ConversionRecord] = []
+        for s in src_list:
+            sub_out = resolve_tree_output_dir(s, output_dir, preserve_tree_root)
+            res = convert_paths([s], output_dir=sub_out, **kwargs)
+            all_records.extend(res.records)
+        return ConvertBatchResult(records=all_records)
+
+    # 纯离线多文件批次：线程池并发执行并严格按原输入顺序汇聚结果
+    on_progress = kwargs.pop("on_progress", None)
+    total = len(src_list)
+    done_count = 0
+    import threading
+    prog_lock = threading.Lock()
+
+    def _run_one(src_path: Path) -> ConversionRecord:
+        nonlocal done_count
+        sub_out = resolve_tree_output_dir(src_path, output_dir, preserve_tree_root)
+        single_res = convert_paths([src_path], output_dir=sub_out, **kwargs)
+        rec = single_res.records[0]
+        if on_progress is not None:
+            with prog_lock:
+                done_count += 1
+                try:
+                    on_progress(done_count, total, rec)
+                except Exception:
+                    pass
+        return rec
+
+    workers = min(max(2, int(max_workers)), len(src_list))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        records = list(pool.map(_run_one, src_list))
+    return ConvertBatchResult(records=records)

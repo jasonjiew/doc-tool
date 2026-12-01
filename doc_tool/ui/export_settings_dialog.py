@@ -299,6 +299,7 @@ class ExportSettingsDialog(QDialog):
         left_scroll.setObjectName("exportLeftScrollArea")
         left_scroll.setFrameShape(QFrame.Shape.NoFrame)
         left_scroll.setWidgetResizable(True)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         left_scroll.setMinimumWidth(0 if compact else 338)
         self._left_scroll = left_scroll
         left_content = QWidget(left_scroll)
@@ -614,7 +615,7 @@ class ExportSettingsDialog(QDialog):
             self._document_version.textEdited.connect(self._mark_version_edited)
             prop_layout.addLayout(form)
 
-            self._document_hint = QLabel("对应 Word【插入 → 文档部件 → 域 → 文档属性 (DOCPROPERTY)】，用于填充封面、页眉页脚与正文；仅作用于本次导出。", prop_group)
+            self._document_hint = QLabel("用于填充封面、页眉页脚和正文中的文档属性字段（仅对本次导出生效）。", prop_group)
             self._document_hint.setWordWrap(True)
             self._document_hint.setObjectName("statusMuted")
             prop_layout.addWidget(self._document_hint)

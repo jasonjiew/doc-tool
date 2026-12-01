@@ -135,6 +135,29 @@ def build_qss(dark: bool = False) -> str:
             " {{ color: {1}; font-weight: bold; }}".format(tone, color)
         )
     tone_qss = "\n".join(tone_rules)
+    lan_bg = "#064e3b" if dark else "#ecfdf5"
+    lan_fg = "#6ee7b7" if dark else "#047857"
+    lan_bd = "#10b981" if dark else "#6ee7b7"
+    lan_hv = "#065f46" if dark else "#d1fae5"
+    dual_hv = "#262b36" if dark else "#f1f5f9"
+    dual_muted = "#94a3b8" if dark else "#64748b"
+    tone_qss += (
+        f"\nQPushButton#barLanReviewBtn[lanReviewActive=\"true\"] {{"
+        f" background: {lan_bg}; color: {lan_fg}; border: 1px solid {lan_bd};"
+        f" border-radius: 12px; font-weight: 600; padding: 4px 12px; }}"
+        f"\nQPushButton#barLanReviewBtn[lanReviewActive=\"true\"]:hover {{ background: {lan_hv}; }}"
+        f"\nQWidget#dualModeBar QPushButton {{"
+        f" background: transparent; color: {dual_muted}; border: 1px solid transparent;"
+        f" border-radius: 12px; padding: 3px 12px; font-weight: 500; }}"
+        f"\nQWidget#dualModeBar QPushButton:hover {{ color: {c['text']}; background: {dual_hv}; }}"
+        f"\nQWidget#dualModeBar QPushButton:checked {{"
+        f" background: {c['accent']}; color: {c['text_on_accent']};"
+        f" border-color: {c['accent']}; font-weight: 600; }}"
+        f"\nQScrollArea#resultsScrollArea, QWidget#resultsRowsHost, QScrollArea#exportLeftScrollArea, QWidget#exportLeftContent {{ background: transparent; border: none; }}"
+        f"\nQLabel#resultRowTitle {{ font-weight: 600; color: {c['text']}; }}"
+        f"\nQListWidget#exportScopeOverviewList {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 6px; padding: 2px; }}"
+        f"\nQListWidget#exportScopeOverviewList::item {{ padding: 4px 6px; border-radius: 4px; }}"
+    )
 
     return """
 QWidget {{ {font_body} color: {text}; }}
@@ -295,9 +318,11 @@ QLabel[pill="true"]:focus {{ border-color: {accent}; color: {accent}; outline: n
 
 QLabel#defaultPathLabel {{ background: {panel_alt}; border: 1px solid {border}; border-radius: 4px; padding: 6px 10px; color: {text}; }}
 
-QDialog#searchablePickerPopup {{ background: {panel}; border: 1px solid {border}; }}
-QDialog#searchablePickerPopup QListView {{ border: none; }}
-QDialog#searchablePickerPopup QPushButton:checked {{ background: {accent_soft}; }}
+QDialog#searchablePickerPopup {{ background: {panel}; border: 1px solid {border}; border-radius: 10px; }}
+QDialog#searchablePickerPopup QLineEdit#pickerSearchInput {{ padding: 6px 10px; border-radius: 6px; }}
+QDialog#searchablePickerPopup QListView {{ background: transparent; border: none; outline: 0; }}
+QDialog#searchablePickerPopup QPushButton {{ border-radius: 6px; padding: 4px 10px; }}
+QDialog#searchablePickerPopup QPushButton:checked {{ background: {accent_soft}; color: {accent}; border: 1px solid {accent}; font-weight: 600; }}
 QLabel[textRole="muted"] {{ color: {text_muted}; }}
 
 /* --- 预览顶部模式栏 --- */

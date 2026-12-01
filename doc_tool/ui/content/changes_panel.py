@@ -720,7 +720,8 @@ class ChangesPanel(QWidget):
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=5,
+                    timeout=2.5,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 if res.returncode == 0:
                     return res.stdout

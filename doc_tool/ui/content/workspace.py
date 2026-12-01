@@ -165,6 +165,44 @@ def build_content_context(
     return index
 
 
+
+class _DualModePanel(QWidget):
+    """V3.0.6：将两个关联子面板收敛进单一底部 Tab，通过顶部胶囊切换。"""
+
+    def __init__(self, first_label: str, first_widget: QWidget, second_label: str, second_widget: QWidget, parent=None) -> None:
+        super().__init__(parent)
+        from PySide6.QtWidgets import QHBoxLayout, QPushButton, QStackedWidget
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 2, 0, 0)
+        layout.setSpacing(4)
+        bar_host = QWidget(self)
+        bar_host.setObjectName("dualModeBar")
+        bar = QHBoxLayout(bar_host)
+        bar.setContentsMargins(6, 2, 6, 2)
+        bar.setSpacing(6)
+        self._btn_first = QPushButton(first_label, bar_host)
+        self._btn_second = QPushButton(second_label, bar_host)
+        self._btn_first.setCheckable(True)
+        self._btn_second.setCheckable(True)
+        bar.addWidget(self._btn_first)
+        bar.addWidget(self._btn_second)
+        bar.addStretch(1)
+        layout.addWidget(bar_host)
+        self._stack = QStackedWidget(self)
+        self._stack.addWidget(first_widget)
+        self._stack.addWidget(second_widget)
+        layout.addWidget(self._stack, 1)
+        self._btn_first.clicked.connect(lambda: self.show_mode(0))
+        self._btn_second.clicked.connect(lambda: self.show_mode(1))
+        self.show_mode(0)
+
+    def show_mode(self, index: int) -> None:
+        idx = 1 if index else 0
+        self._stack.setCurrentIndex(idx)
+        self._btn_first.setChecked(idx == 0)
+        self._btn_second.setChecked(idx == 1)
+
+
 class ContentWorkspace(QWidget):
     """内容工作区协调器。
 
@@ -200,11 +238,13 @@ class ContentWorkspace(QWidget):
         change_detection_mode: Optional[str] = None,
         archived_session=None,
         on_worktree_drafts_count: Optional[Callable[[], int]] = None,
+        on_lan_review: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._archived_session = archived_session
         self._on_worktree_drafts_count = on_worktree_drafts_count
+        self._on_lan_review = on_lan_review
         self._content_root = Path(content_root).resolve()
         self._state_dir = Path(state_dir).resolve()
         if project_root is None:
@@ -351,7 +391,7 @@ class ContentWorkspace(QWidget):
         panels_layout.addWidget(self._panels)
         # 索引就绪前的占位（「改动」已迁至独立左侧栏，不再占据底部工具面板）
         self._placeholder_tabs: Dict[str, QWidget] = {}
-        for name in ("搜索", "替换", "重命名/重编号", "格式检查", "问题", "图片", "评审"):
+        for name in ("搜索与替换", "问题与检查", "图片", "评审"):
             placeholder = QWidget(self.panels_host)
             self._panels.addTab(placeholder, name)
             self._placeholder_tabs[name] = placeholder
@@ -518,9 +558,7 @@ class ContentWorkspace(QWidget):
             # V3.6 36-D：后台搜索结果标注当前项目与本轮索引捕获身份。
             context_provider=self._search_context,
         )
-        self._panels.addTab(search, "搜索")
-        self._remove_placeholder("搜索")
-
+        self._search_panel = search
         replace = ReplacePanel(
             ReplaceService(self._index),
             self._writer,
@@ -534,8 +572,9 @@ class ContentWorkspace(QWidget):
             buffer_applier=self._apply_buffer_text,
         )
         self._replace_panel = replace
-        self._panels.addTab(replace, "替换")
-        self._remove_placeholder("替换")
+        self._search_replace_panel = _DualModePanel("全文搜索", search, "批量替换", replace, self)
+        self._panels.addTab(self._search_replace_panel, "搜索与替换")
+        self._remove_placeholder("搜索与替换")
 
         refactor = RefactorPanel(
             RefactorService(self._index),
@@ -546,7 +585,9 @@ class ContentWorkspace(QWidget):
             writable=self._writable,
         )
         refactor.set_files(self._index.all_files())
-        self._panels.addTab(refactor, "重命名/重编号")
+        # V3.0.6：低频重构面板移出底部常驻 Tab，改为按需对话框打开
+        self._refactor_panel = refactor
+        refactor.hide()
         self._remove_placeholder("重命名/重编号")
 
         lint = LintPanel(
@@ -570,18 +611,16 @@ class ContentWorkspace(QWidget):
             buffer_applier=self._apply_buffer_text,
         )
         self._lint_panel = lint
-        self._panels.addTab(lint, "格式检查")
-        self._remove_placeholder("格式检查")
-
         issues = IssuesPanel(
             on_open=self.open_file,
             on_status=self._on_status,
             # 通用单项目 documentType 固定为 general，不作为主要筛选维度（任务 6.3）。
             show_document_type=len(self._index.document_types) > 1,
         )
-        self._panels.addTab(issues, "问题")
-        self._remove_placeholder("问题")
         self._issues_panel = issues
+        self._quality_panel = _DualModePanel("格式检查", lint, "问题列表", issues, self)
+        self._panels.addTab(self._quality_panel, "问题与检查")
+        self._remove_placeholder("问题与检查")
 
         images = ImageAssetsPanel(
             self._index,
@@ -654,6 +693,7 @@ class ContentWorkspace(QWidget):
             index=self._index,
             project_paths=project_paths,
             on_open_file=self.open_file,
+            on_lan_review=self._on_lan_review,
             writable=self._writable,
             parent=self,
         )
@@ -907,10 +947,44 @@ class ContentWorkspace(QWidget):
         """返回当前激活的编辑器实例（供主窗口及命令面板调用）。"""
         return self.tabs_host.current_editor()
 
+    def open_refactor_dialog(self) -> None:
+        """V3.0.6：按需以对话框展示重命名/重编号重构面板。"""
+        panel = getattr(self, "_refactor_panel", None)
+        if panel is None:
+            return
+        from PySide6.QtWidgets import QDialog, QVBoxLayout
+        dlg = getattr(self, "_refactor_dialog", None)
+        if dlg is None:
+            dlg = QDialog(self)
+            dlg.setWindowTitle("重命名 / 重编号")
+            dlg.resize(680, 460)
+            lay = QVBoxLayout(dlg)
+            lay.setContentsMargins(8, 8, 8, 8)
+            panel.setParent(dlg)
+            panel.show()
+            lay.addWidget(panel)
+            self._refactor_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+
     def _select_panel(self, name: str) -> None:
+        if name == "重命名/重编号":
+            self.open_refactor_dialog()
+            return
+        target_tab = name
+        if name in ("搜索", "替换"):
+            target_tab = "搜索与替换"
+            dual = getattr(self, "_search_replace_panel", None)
+            if dual is not None:
+                dual.show_mode(0 if name == "搜索" else 1)
+        elif name in ("检查", "格式检查", "问题"):
+            target_tab = "问题与检查"
+            dual = getattr(self, "_quality_panel", None)
+            if dual is not None:
+                dual.show_mode(0 if name in ("检查", "格式检查") else 1)
         for index in range(self._panels.count()):
             tab_name = self._panels.tabText(index)
-            if tab_name == name or (name in ("检查", "格式检查") and tab_name in ("检查", "格式检查")):
+            if tab_name == target_tab or tab_name == name:
                 self._panels.setCurrentIndex(index)
                 return
 
@@ -1407,7 +1481,8 @@ class ContentWorkspace(QWidget):
                 ["git", "show", f"HEAD:{repo_rel_path.replace(chr(92), '/')}"],
                 cwd=str(self.git_worktree_root),
                 capture_output=True,
-                timeout=5,
+                timeout=2.5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if proc.returncode == 0:
                 raw = proc.stdout or b""
