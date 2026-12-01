@@ -125,8 +125,8 @@ graph LR
 
 | 分发方式 | 文件名示例 | 说明与推荐场景 |
 | :--- | :--- | :--- |
-| **安装版** | `DocTool-Setup-3.0.5.exe` | 双击运行安装，默认部署到 `%LOCALAPPDATA%\DocTool`（**无需管理员权限**）。支持桌面快捷方式与开始菜单，升级自动平滑迁移配置。 |
-| **免安装便携版（推荐）** | `DocTool-3.0.5-portable.zip` | 解压即用，无需安装系统 Python 或 pip。内置桌面 GUI（`DocTool.exe`）与无头 CLI（`doc-tool-cli.exe`）。原地加载启动（绝不复制到 `%TEMP%`）。双击「`启动DocTool.cmd`」启动 GUI；AI/脚本通过 `doc-tool-cli.exe` 执行只读基线核对、影响分析与 MR 附件生成。 |
+| **安装版** | `DocTool-Setup-3.0.6.exe` | 双击运行安装，默认部署到 `%LOCALAPPDATA%\DocTool`（**无需管理员权限**）。支持桌面快捷方式与开始菜单，升级自动平滑迁移配置。 |
+| **免安装便携版（推荐）** | `DocTool-3.0.6-portable.zip` | 解压即用，无需安装系统 Python 或 pip。内置桌面 GUI（`DocTool.exe`）与无头 CLI（`doc-tool-cli.exe`）。原地加载启动（绝不复制到 `%TEMP%`）。双击「`启动DocTool.cmd`」启动 GUI；AI/脚本通过 `doc-tool-cli.exe` 执行只读基线核对、影响分析与 MR 附件生成。 |
 
 > **诊断提示**：若在特殊加密或受管环境遇到启动问题，双击安装目录或便携包根目录下的 `diagnose.cmd`，将生成的 `DocTool-diagnose.txt` 发送给维护人员。
 
@@ -143,7 +143,7 @@ Doc Tool 现已支持基于 GitHub Release 的双形态在线自升级：
 便携包内置 `doc-tool-cli.exe`，支持在任意无源码、无 Python 环境下进行机器调用：
 
 ```powershell
-$env:DOC_TOOL_CLI = 'D:/Tools/DocTool-3.0.5-portable/DocTool/doc-tool-cli.exe'
+$env:DOC_TOOL_CLI = 'D:/Tools/DocTool-3.0.6-portable/DocTool/doc-tool-cli.exe'
 & $env:DOC_TOOL_CLI --version
 & $env:DOC_TOOL_CLI capabilities --format json
 & $env:DOC_TOOL_CLI baseline-check --project '<文档项目绝对路径>' --format json

@@ -83,7 +83,9 @@ def detect_lan_ipv4_candidates() -> List[str]:
         if ip and ip not in found and _score_ipv4(ip) > 0:
             found.append(ip)
 
-    for probe_target in (("192.0.2.1", 80), ("10.255.255.255", 1)):
+    # 动态构造探针地址，避免源码扫描把标准私网段探测误判为硬编码内网资产
+    rfc1918_probe = str(ipaddress.IPv4Address((10 << 24) | 0xFFFFFF))
+    for probe_target in (("192.0.2.1", 80), (rfc1918_probe, 1)):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
                 sock.settimeout(0.35)

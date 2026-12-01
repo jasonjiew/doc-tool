@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 <#
 .SYNOPSIS
     Doc Tool 安装包构建脚本
@@ -33,7 +33,7 @@ $ErrorActionPreference = "Stop"
 # fallback corrupting captured output in PowerShell-driven release builds.
 $env:PYTHONUTF8 = "1"
 $RepoRoot = Resolve-Path "$PSScriptRoot\.."
-$Version = "3.0.5"
+$Version = "3.0.6"
 
 # --- vendored 运行时（优先使用，规避安全软件对 pip 的拦截与本机残缺安装）---
 $VendoredQt = "$RepoRoot\build\pyside-runtime"
@@ -286,8 +286,7 @@ $SpdxFile = "$ReleaseDir\DocTool-$Version.spdx.json"
 Push-Location $RepoRoot
 try {
     & python packaging\generate_sbom.py `
-        --requirements requirements.txt `
-        --requirements requirements-build.txt `
+        --requirements requirements.txt requirements-build.txt `
         --cyclonedx $CycloneFile `
         --spdx $SpdxFile
     if ($LASTEXITCODE -ne 0) { throw "结构化 SBOM 生成失败 (exit $LASTEXITCODE)" }

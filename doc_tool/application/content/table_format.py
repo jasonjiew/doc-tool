@@ -218,7 +218,7 @@ def format_markdown_table(table_text_or_lines: Union[str, List[str]]) -> str:
 
 
 def tsv_to_markdown_table(raw_text: str) -> Optional[str]:
-    """将 Excel / WPS / 网页复制的 TSV 多列表格文本转为对齐的 Markdown 表格。
+    r"""将 Excel / WPS / 网页复制的 TSV 多列表格文本转为对齐的 Markdown 表格。
 
     仅在包含至少 2 行且至少 2 列制表符分隔数据时触发，避免误伤普通文本粘贴。
     单元格内换行自动转为 `<br>`，竖线自动转义为 `\|`。
