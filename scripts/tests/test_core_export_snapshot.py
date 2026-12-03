@@ -179,6 +179,198 @@ class SnapshotTests(_SharedProjectMixin, unittest.TestCase):
         chapter.write_text("磁盘后来改了。\n", encoding="utf-8")
         self.assertTrue(mark_source_updated(snapshot))
 
+    def test_mixed_standalone_index_and_subchapter_order_preserved_in_export(self):
+        """仅含 _index.md 的独立章节与含子节章节混排时，整份导出顺序不得乱序。"""
+        import re
+        import xml.etree.ElementTree as ET
+        from doc_tool.domain.manifest import ProjectManifest
+
+        content = self.project / "content" / "general"
+        for child in list(content.iterdir()):
+            if child.is_dir():
+                shutil.rmtree(child)
+            elif child.suffix == ".md":
+                child.unlink()
+        (content / "第1章 前言").mkdir(parents=True)
+        (content / "第1章 前言" / "_index.md").write_text("前言正文。\n", encoding="utf-8")
+        (content / "第2章 概述").mkdir(parents=True)
+        (content / "第2章 概述" / "_index.md").write_text("概述引文。\n", encoding="utf-8")
+        (content / "第2章 概述" / "2.1 背景.md").write_text("背景正文。\n", encoding="utf-8")
+        (content / "第3章 术语").mkdir(parents=True)
+        (content / "第3章 术语" / "_index.md").write_text("术语正文。\n", encoding="utf-8")
+        (content / "第10章 附录").mkdir(parents=True)
+        (content / "第10章 附录" / "_index.md").write_text("附录引文。\n", encoding="utf-8")
+        (content / "第10章 附录" / "10.1 详表.md").write_text("详表正文。\n", encoding="utf-8")
+        (content / "第11章 结语").mkdir(parents=True)
+        (content / "第11章 结语" / "_index.md").write_text("结语正文。\n", encoding="utf-8")
+
+        manifest = ProjectManifest.load(self.project)
+        manifest.chapters = []
+        manifest.save(self.project)
+
+        out_dir = self.work / "mixed-order-out"
+        req = ExportRequest(
+            project_root=str(self.project),
+            formats=[FORMAT_DOCX, FORMAT_HTML, FORMAT_SOURCE_ZIP],
+            source_mode=SOURCE_MODE_SAVED,
+            destination=str(out_dir),
+        )
+        report = run_project_export(req, skip_word_refresh=True)
+        snap_manifest = ProjectManifest.load(Path(report.snapshotWorkDir))
+        self.assertEqual(snap_manifest.chapters, [])
+
+        docx_res = report.result_for(FORMAT_DOCX)
+        self.assertTrue(docx_res and docx_res.usable, docx_res)
+        w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        h1_style = str((manifest.headingStyles or {}).get(1, "Heading1"))
+        with zipfile.ZipFile(docx_res.path) as z:
+            root = ET.fromstring(z.read("word/document.xml"))
+        h1_titles = []
+        for p_node in root.findall(f".//{w}p"):
+            ps = p_node.find(f"{w}pPr/{w}pStyle")
+            if ps is not None and ps.attrib.get(f"{w}val") == h1_style:
+                h1_titles.append("".join(t.text or "" for t in p_node.findall(f".//{w}t")).strip())
+        self.assertEqual(h1_titles, ["前言", "概述", "术语", "附录", "结语"])
+
+        html_res = report.result_for(FORMAT_HTML)
+        self.assertTrue(html_res and html_res.usable, html_res)
+        sections = re.findall(r'data-rel-path="([^"]+)"', Path(html_res.path).read_text(encoding="utf-8"))
+        self.assertEqual(
+            sections,
+            [
+                "第1章 前言/_index.md",
+                "第2章 概述/_index.md",
+                "第2章 概述/2.1 背景.md",
+                "第3章 术语/_index.md",
+                "第10章 附录/_index.md",
+                "第10章 附录/10.1 详表.md",
+                "第11章 结语/_index.md",
+            ],
+        )
+
+        zip_res = report.result_for(FORMAT_SOURCE_ZIP)
+        self.assertTrue(zip_res and zip_res.usable, zip_res)
+        with zipfile.ZipFile(zip_res.path) as z:
+            names = set(z.namelist())
+        for expected in (
+            "content/第1章 前言/_index.md",
+            "content/第3章 术语/_index.md",
+            "content/第11章 结语/_index.md",
+        ):
+            self.assertIn(expected, names)
+
+    def test_index_only_project_current_chapter_and_retry(self):
+        """全部章节均为 _index.md 时，发现、未保存统计、当前章范围与原轮补导出均正常。"""
+        from doc_tool.domain.manifest import ProjectManifest
+
+        content = self.project / "content" / "general"
+        for child in list(content.iterdir()):
+            if child.is_dir():
+                shutil.rmtree(child)
+            elif child.suffix == ".md":
+                child.unlink()
+        (content / "第1章 前言").mkdir(parents=True)
+        (content / "第1章 前言" / "_index.md").write_text("第一章唯一正文。\n", encoding="utf-8")
+        (content / "第2章 简介").mkdir(parents=True)
+        (content / "第2章 简介" / "_index.md").write_text("第二章唯一正文。\n", encoding="utf-8")
+        manifest = ProjectManifest.load(self.project)
+        manifest.chapters = []
+        manifest.save(self.project)
+
+        rels = [rel for rel, _ in discover_chapters(content)]
+        self.assertEqual(rels, ["第1章 前言/_index.md", "第2章 简介/_index.md"])
+        self.assertEqual(
+            count_unsaved(content, {"第1章 前言/_index.md": "改写未保存\n"}),
+            ["第1章 前言/_index.md"],
+        )
+
+        req = ExportRequest(
+            project_root=str(self.project),
+            formats=[FORMAT_DOCX, FORMAT_PDF],
+            scope=ExportScope(kind=SCOPE_CURRENT_CHAPTER, current="第1章 前言/_index.md"),
+            source_mode=SOURCE_MODE_SAVED,
+            destination=str(self.work / "idx-only-out"),
+        )
+        rep = run_project_export(req, skip_word_refresh=True)
+        with zipfile.ZipFile(rep.result_for(FORMAT_DOCX).path) as z:
+            doc_xml = z.read("word/document.xml").decode("utf-8", errors="replace")
+        self.assertIn("第一章唯一正文", doc_xml)
+        self.assertNotIn("第二章唯一正文", doc_xml)
+
+        retried = retry_export_formats(rep, [FORMAT_HTML], skip_word_refresh=True)
+        html_res = retried.result_for(FORMAT_HTML)
+        self.assertTrue(html_res and html_res.usable, retried.warnings)
+        self.assertIn("第一章唯一正文", Path(html_res.path).read_text(encoding="utf-8"))
+
+    def test_custom_manifest_chapters_order_and_parent_index_current_scope(self):
+        """显式 chapters 顺序在快照构建/HTML/选章列表保持一致；当前章为父 _index.md 不扩范围。"""
+        import re
+        import xml.etree.ElementTree as ET
+        from doc_tool.application.effective_snapshot import discover_export_chapters
+        from doc_tool.domain.manifest import ProjectManifest
+
+        content = self.project / "content" / "general"
+        (content / "第1章 引言" / "_index.md").write_text("引言父章节独有文本。\n", encoding="utf-8")
+        (content / "第2章 设计" / "_index.md").write_text("设计父章节独有文本。\n", encoding="utf-8")
+        child_text = (content / "第1章 引言" / "1.1 目的.md").read_text(encoding="utf-8").strip()
+        manifest = ProjectManifest.load(self.project)
+        manifest.chapters = ["第2章 设计/2.1 架构.md", "第1章 引言/1.1 目的.md"]
+        manifest.save(self.project)
+
+        selectable = [rel for rel, _ in discover_export_chapters(content, manifest=manifest)]
+        self.assertEqual(
+            selectable,
+            [
+                "第2章 设计/_index.md",
+                "第2章 设计/2.1 架构.md",
+                "第1章 引言/_index.md",
+                "第1章 引言/1.1 目的.md",
+            ],
+        )
+
+        rep = run_project_export(
+            ExportRequest(
+                project_root=str(self.project),
+                formats=[FORMAT_DOCX, FORMAT_HTML],
+                source_mode=SOURCE_MODE_SAVED,
+                destination=str(self.work / "reordered-out"),
+            ),
+            skip_word_refresh=True,
+        )
+        w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        h1_style = str((manifest.headingStyles or {}).get(1, "Heading1"))
+        with zipfile.ZipFile(rep.result_for(FORMAT_DOCX).path) as z:
+            root = ET.fromstring(z.read("word/document.xml"))
+        h1_titles = [
+            "".join(t.text or "" for t in p_node.findall(f".//{w}t")).strip()
+            for p_node in root.findall(f".//{w}p")
+            if p_node.find(f"{w}pPr/{w}pStyle") is not None
+            and p_node.find(f"{w}pPr/{w}pStyle").attrib.get(f"{w}val") == h1_style
+        ]
+        self.assertEqual(h1_titles, ["设计", "引言"])
+
+        sections = re.findall(
+            r'data-rel-path="([^"]+)"',
+            Path(rep.result_for(FORMAT_HTML).path).read_text(encoding="utf-8"),
+        )
+        self.assertEqual([s for s in sections if s != "_revision_record.md"], selectable)
+
+        parent_only = run_project_export(
+            ExportRequest(
+                project_root=str(self.project),
+                formats=[FORMAT_DOCX],
+                scope=ExportScope(kind=SCOPE_CURRENT_CHAPTER, current="第1章 引言/_index.md"),
+                source_mode=SOURCE_MODE_SAVED,
+                destination=str(self.work / "parent-idx-out"),
+            ),
+            skip_word_refresh=True,
+        )
+        with zipfile.ZipFile(parent_only.result_for(FORMAT_DOCX).path) as z:
+            body_text = z.read("word/document.xml").decode("utf-8", errors="replace")
+        self.assertIn("引言父章节独有文本", body_text)
+        self.assertNotIn("设计父章节独有文本", body_text)
+        if child_text:
+            self.assertNotIn(child_text, body_text)
 
     def test_capture_source_verification_on_read_bytes(self):
         """Task 12.3: 在用于导出的同一份读取字节上验证确认时来源。"""
@@ -255,6 +447,176 @@ class SnapshotTests(_SharedProjectMixin, unittest.TestCase):
             skip_word_refresh=True,
         )
         self.assertEqual(retried.captureId, succ_report.captureId, "原内容重试复用旧快照，不读新磁盘")
+
+    def test_cross_template_snapshot_preserves_source_numbering_and_validates_padded_headings(self):
+        """跨模板导出时快照保留源模板列表定义，并同步校验缺省深层标题映射。"""
+        import xml.etree.ElementTree as ET
+        from doc_tool.adapters.kernel import build_with_project, validate_with_project
+        from doc_tool.application.intake_contract import TEMPLATE_KIND_EXISTING, TemplateSelection
+        from doc_tool.domain.manifest import ProjectManifest
+        from doc_tool.domain.paths import ProjectPaths
+
+        manifest = ProjectManifest.load(self.project)
+        orig_tpl = self.project / manifest.relative_template_docx()
+        w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+        # 1. 为项目原模板注入 numId=18 列表定义（带源模板特有的 nsid/pStyle）
+        patched_orig_tpl = self.work / "orig-patched.docx"
+        with zipfile.ZipFile(orig_tpl, "r") as zin, zipfile.ZipFile(patched_orig_tpl, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename == "word/numbering.xml":
+                    nroot = ET.fromstring(data)
+                    ab = ET.Element(f"{w}abstractNum", {f"{w}abstractNumId": "39"})
+                    ET.SubElement(ab, f"{w}nsid", {f"{w}val": "70A40911"})
+                    lvl = ET.SubElement(ab, f"{w}lvl", {f"{w}ilvl": "0"})
+                    ET.SubElement(lvl, f"{w}start", {f"{w}val": "1"})
+                    ET.SubElement(lvl, f"{w}numFmt", {f"{w}val": "decimal"})
+                    ET.SubElement(lvl, f"{w}pStyle", {f"{w}val": "91"})
+                    ET.SubElement(lvl, f"{w}lvlText", {f"{w}val": "第%1条"})
+                    first_num = nroot.find(f"{w}num")
+                    if first_num is not None:
+                        nroot.insert(list(nroot).index(first_num), ab)
+                    else:
+                        nroot.append(ab)
+                    num_el = ET.SubElement(nroot, f"{w}num", {f"{w}numId": "18"})
+                    ET.SubElement(num_el, f"{w}abstractNumId", {f"{w}val": "39"})
+                    data = ET.tostring(nroot, xml_declaration=True, encoding="UTF-8")
+                zout.writestr(item.filename, data)
+        shutil.copy2(str(patched_orig_tpl), str(orig_tpl))
+
+        # 2. 章节加入 H6 标题与引用 numId=18 的复杂表格
+        table_path = self.project / manifest.relative_table_root() / "tbl_num18.xml"
+        table_path.parent.mkdir(parents=True, exist_ok=True)
+        table_path.write_text(
+            '<w:tbl xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:tr><w:tc><w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="18"/></w:numPr></w:pPr>'
+            '<w:r><w:t>复杂表格条款</w:t></w:r></w:p></w:tc></w:tr></w:tbl>',
+            encoding="utf-8",
+        )
+        rel = self._chapter_rel("第1章 引言/1.1 目的.md")
+        chapter = self.project / manifest.relative_content_root() / rel
+        chapter.write_text(
+            "### 子节详情\n\n#### 布局\n\n##### 概览\n\n###### 起始页\n\n<!-- TABLE:1:tbl_num18.xml -->\n",
+            encoding="utf-8",
+        )
+
+        # 3. 构造外部模板：仅定义 Heading 1..4（缺 H5/H6），且 numId=1 的 ilvl=5 为 none（且无 numId=18）
+        base_ext = self.work / "ext_base.docx"
+        ext_tpl = self.work / "ext_tpl.docx"
+        fixtures.build_docx(base_ext, [("h1", "占位章"), ("p", "占位正文")])
+        ext_styles = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '  <w:style w:type="paragraph" w:styleId="1" w:default="1"><w:name w:val="Normal"/></w:style>'
+            '  <w:style w:type="paragraph" w:styleId="2"><w:name w:val="heading 1"/>'
+            '    <w:pPr><w:pageBreakBefore/><w:numPr><w:numId w:val="1"/></w:numPr><w:outlineLvl w:val="0"/></w:pPr></w:style>'
+            '  <w:style w:type="paragraph" w:styleId="4"><w:name w:val="heading 2"/>'
+            '    <w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="2"/></w:numPr><w:outlineLvl w:val="1"/></w:pPr></w:style>'
+            '  <w:style w:type="paragraph" w:styleId="5"><w:name w:val="heading 3"/>'
+            '    <w:pPr><w:numPr><w:ilvl w:val="2"/><w:numId w:val="2"/></w:numPr><w:outlineLvl w:val="2"/></w:pPr></w:style>'
+            '  <w:style w:type="paragraph" w:styleId="6"><w:name w:val="heading 4"/>'
+            '    <w:link w:val="6Char"/><w:pPr><w:numPr><w:ilvl w:val="3"/><w:numId w:val="2"/></w:numPr><w:outlineLvl w:val="3"/></w:pPr></w:style>'
+            '  <w:style w:type="character" w:styleId="6Char"><w:name w:val="标题 4 Char"/></w:style>'
+            '</w:styles>'
+        ).encode("utf-8")
+        ext_numbering = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '  <w:abstractNum w:abstractNumId="0">'
+            '    <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:suff w:val="nothing"/><w:lvlText w:val="第%1章 "/></w:lvl>'
+            '    <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1.%2"/></w:lvl>'
+            '    <w:lvl w:ilvl="2"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1.%2.%3"/></w:lvl>'
+            '    <w:lvl w:ilvl="3"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1.%2.%3.%4"/><w:pPr><w:tabs><w:tab w:val="left" w:pos="1080"/></w:tabs><w:ind w:left="0"/></w:pPr></w:lvl>'
+            '    <w:lvl w:ilvl="4"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1.%2.%3.%4.%5"/><w:pPr><w:tabs><w:tab w:val="left" w:pos="1440"/></w:tabs><w:ind w:left="0"/></w:pPr></w:lvl>'
+            '    <w:lvl w:ilvl="5"><w:start w:val="1"/><w:numFmt w:val="none"/><w:suff w:val="nothing"/><w:lvlText w:val=""/><w:pPr><w:ind w:left="0"/></w:pPr></w:lvl>'
+            '  </w:abstractNum>'
+            '  <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>'
+            '  <w:num w:numId="2"><w:abstractNumId w:val="0"/></w:num>'
+            '</w:numbering>'
+        ).encode("utf-8")
+        with zipfile.ZipFile(base_ext, "r") as zin, zipfile.ZipFile(ext_tpl, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename == "word/document.xml":
+                    data = data.replace(b'w:val="Heading1"', b'w:val="2"')
+                elif item.filename == "word/styles.xml":
+                    data = ext_styles
+                elif item.filename == "word/numbering.xml":
+                    data = ext_numbering
+                zout.writestr(item.filename, data)
+        ext_sha_before = sha256_file(ext_tpl)
+
+        snapshot = capture_snapshot(
+            self.project,
+            source_mode=SOURCE_MODE_SAVED,
+            template_selection=TemplateSelection(
+                kind=TEMPLATE_KIND_EXISTING,
+                template_path=str(ext_tpl),
+                template_sha256=ext_sha_before,
+                template_name=ext_tpl.name,
+            ),
+        )
+        self.assertEqual(sha256_file(ext_tpl), ext_sha_before, "外部源模板文件不得被修改")
+        snap_root = Path(snapshot.workDir)
+        self.assertTrue((snap_root / ".source-numbering.xml").is_file())
+
+        snap_manifest = ProjectManifest.load(snap_root)
+        self.assertEqual(len(set(snap_manifest.headingStyles.values())), 6, snap_manifest.headingStyles)
+        self.assertEqual(snap_manifest.headingStyles.get(5), "Heading5")
+        self.assertEqual(snap_manifest.headingStyles.get(6), "Heading6")
+
+        snap_paths = ProjectPaths(snap_root)
+        built_docx = build_with_project(snap_manifest, snap_paths)
+        report_path = snap_root / "logs" / "cross-template-pre.md"
+        ok = validate_with_project(
+            snap_manifest,
+            snap_paths,
+            output_override=built_docx,
+            require_refreshed=False,
+            report_override=str(report_path),
+        )
+        self.assertTrue(ok, report_path.read_text(encoding="utf-8"))
+
+        with zipfile.ZipFile(built_docx) as zf:
+            out_doc = ET.fromstring(zf.read("word/document.xml"))
+            out_styles = ET.fromstring(zf.read("word/styles.xml"))
+            out_num = ET.fromstring(zf.read("word/numbering.xml"))
+
+        # 验证 H5/H6 段落均获得了真正独立的 Heading5 / Heading6 样式，未坍缩为 H4("6")
+        p_styles_by_text = {}
+        for p_node in out_doc.findall(f".//{w}body/{w}p"):
+            txt = "".join(t.text or "" for t in p_node.iter(f"{w}t")).strip()
+            ps = p_node.find(f"{w}pPr/{w}pStyle")
+            if txt and ps is not None:
+                p_styles_by_text[txt] = ps.get(f"{w}val")
+        self.assertEqual(p_styles_by_text.get("概览"), "Heading5")
+        self.assertEqual(p_styles_by_text.get("起始页"), "Heading6")
+
+        # 验证 styles.xml 与 numId=1 的 ilvl=5 已启用 6 级小数编号
+        st_by_id = {s.get(f"{w}styleId"): s for s in out_styles.findall(f"{w}style")}
+        self.assertEqual(st_by_id["Heading5"].find(f"{w}pPr/{w}outlineLvl").get(f"{w}val"), "4")
+        self.assertEqual(st_by_id["Heading6"].find(f"{w}pPr/{w}outlineLvl").get(f"{w}val"), "5")
+        self.assertIsNone(st_by_id["Heading5"].find(f"{w}link"))
+
+        num1 = next(n for n in out_num.findall(f"{w}num") if n.get(f"{w}numId") == "1")
+        abs0 = next(a for a in out_num.findall(f"{w}abstractNum") if a.get(f"{w}abstractNumId") == num1.find(f"{w}abstractNumId").get(f"{w}val"))
+        lvl5 = next(l for l in abs0.findall(f"{w}lvl") if l.get(f"{w}ilvl") == "5")
+        self.assertEqual(lvl5.find(f"{w}numFmt").get(f"{w}val"), "decimal")
+        self.assertEqual(lvl5.find(f"{w}lvlText").get(f"{w}val"), "%1.%2.%3.%4.%5.%6")
+        self.assertIsNone(lvl5.find(f"{w}suff"))
+        num18 = next(
+            (n for n in out_num.findall(f"{w}num") if n.get(f"{w}numId") == "18"),
+            None,
+        )
+        self.assertIsNotNone(num18)
+        abs18_id = num18.find(f"{w}abstractNumId").get(f"{w}val")
+        abs18 = next(
+            a for a in out_num.findall(f"{w}abstractNum") if a.get(f"{w}abstractNumId") == abs18_id
+        )
+        self.assertEqual(abs18.find(f"{w}lvl/{w}lvlText").get(f"{w}val"), "第%1条")
+        self.assertIsNone(abs18.find(f"{w}nsid"))
+        self.assertIsNone(abs18.find(f"{w}lvl/{w}pStyle"))
 
 
 class ExportTests(_SharedProjectMixin, unittest.TestCase):

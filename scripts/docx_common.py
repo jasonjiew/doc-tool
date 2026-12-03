@@ -621,7 +621,7 @@ def _validate_markdown(
         collected.append(entry)
         errors.append(format_location(entry))
 
-    with open(path, encoding="utf-8") as handle:
+    with open(path, encoding="utf-8-sig") as handle:
         lines = handle.read().splitlines()
 
     # 表格结构契约：元数据语法、元数据后是否紧跟表格。不阻断的结论

@@ -264,7 +264,8 @@ class DocxPackage:
 
         # Rebuild rather than overlay: old IDs can now identify unrelated styles.
         self.heading_styles = self._heading_style_map()
-        for level, template_id in heading_styles.items():
+        for level in sorted(heading_styles.keys(), key=lambda k: int(k), reverse=True):
+            template_id = heading_styles[level]
             for style_id in mapped_ids(template_id):
                 self.heading_styles[style_id] = int(level)
         body_ids = mapped_ids(body_style_id)
@@ -564,6 +565,41 @@ def _expected_table_xml(path: str, available_bookmarks: Optional[Iterable[str]] 
     return root
 
 
+def effective_heading_level(level: int, heading_styles: Optional[Dict]) -> int:
+    """将 Markdown/目录原始标题级别映射到输出 DOCX 实际可识别的标题级别。
+
+    当模板缺失深层标题样式、由 ``headingStyles`` 共享浅层 ``styleId``（如
+    H5/H6 共用 ``styleId="7"``）或触发 ``make_heading`` 回退时，构建侧只写出
+    共享的 ``pStyle``；``DocxPackage`` 按浅层优先识别其级别（与 Word 刷新后
+    样式语义一致）。预期事件侧使用同一映射，避免误报「层级不一致」。
+    """
+    lvl = int(level)
+    if not heading_styles:
+        return lvl
+    normalized: Dict[int, str] = {}
+    for raw_lvl, raw_sid in heading_styles.items():
+        sid = str(raw_sid or "").strip()
+        if not sid:
+            continue
+        try:
+            normalized[int(raw_lvl)] = sid
+        except (TypeError, ValueError):
+            continue
+    if not normalized:
+        return lvl
+    style_id = normalized.get(lvl)
+    if not style_id:
+        shallower = [k for k in normalized if k <= lvl]
+        if shallower:
+            style_id = normalized[max(shallower)]
+        else:
+            style_id = normalized[min(normalized)]
+    canonical: Dict[str, int] = {}
+    for k in sorted(normalized.keys(), reverse=True):
+        canonical[normalized[k]] = k
+    return canonical.get(style_id, lvl)
+
+
 def _expected_text(value: str, registry) -> str:
     """预期可见文本：与构建侧共享同一份交叉引用解析（编号/占位一致）。"""
     from doc_tool.domain.captions import resolve_inline_references
@@ -587,7 +623,7 @@ def expected_markdown_events(
 
 def _parse_blocks_for_validation(path: str):
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(path, encoding="utf-8-sig") as handle:
             text = handle.read()
     except (OSError, UnicodeError) as exc:
         raise AutomationError("Markdown 无法读取 {0}: {1}".format(path, exc))
@@ -619,10 +655,12 @@ def _document_for_expectation(path: str, config: Dict, depth: Optional[int] = No
             pass
     if prepared_text is None:
         try:
-            with open(path, encoding="utf-8") as handle:
+            with open(path, encoding="utf-8-sig") as handle:
                 prepared_text = handle.read()
         except (OSError, UnicodeError) as exc:
             raise AutomationError("Markdown 无法读取 {0}: {1}".format(path, exc))
+    if prepared_text.startswith("\ufeff"):
+        prepared_text = prepared_text.lstrip("\ufeff")
     if depth is not None and policy.auto_shift_inline_headings:
         prepared_text, _ = shift_inline_headings_for_depth(
             prepared_text, depth, enabled=True
@@ -652,7 +690,16 @@ def expected_events_for_document(
                 try:
                     apply_complex_table_proxy_edits(element, block.proxy_rows)
                 except ValueError:
-                    events.append(Event("T", normalize_matrix(block.proxy_rows), source))
+                    events.append(
+                        Event(
+                            "T",
+                            tuple(
+                                tuple(_expected_text(cell, registry) for cell in row)
+                                for row in block.proxy_rows
+                            ),
+                            source,
+                        )
+                    )
                     caption_event = _expected_caption_event(block, registry, source)
                     if caption_event is not None:
                         events.append(caption_event)
@@ -717,7 +764,14 @@ def expected_events_for_document(
             continue
         if block.kind == KIND_TABLE:
             events.append(
-                Event("T", normalize_matrix(tuple(tuple(row) for row in block.rows)), source)
+                Event(
+                    "T",
+                    tuple(
+                        tuple(_expected_text(cell, registry) for cell in row)
+                        for row in block.rows
+                    ),
+                    source,
+                )
             )
             caption_event = _expected_caption_event(block, registry, source)
             if caption_event is not None:
@@ -735,7 +789,8 @@ def expected_events_for_document(
             )
             continue
         if block.kind == KIND_HEADING:
-            events.append(Event("H", (block.level, _expected_text(block.text, registry)), source))
+            eff_level = effective_heading_level(block.level, config.get("headingStyles"))
+            events.append(Event("H", (eff_level, _expected_text(block.text, registry)), source))
             continue
         if block.kind == KIND_LIST_ITEM:
             level = str(min(8, block.level))
@@ -815,7 +870,8 @@ def expected_content_events(
         if is_headless and entry.depth == 1 and entry.title in ("正文", "01-正文"):
             pass
         else:
-            events.append(Event("H", (entry.depth, normalize_business_text(entry.title)), entry.path))
+            eff_depth = effective_heading_level(entry.depth, config.get("headingStyles"))
+            events.append(Event("H", (eff_depth, normalize_business_text(entry.title)), entry.path))
         if not markdown_path:
             continue
         document = by_path.get(markdown_path)
@@ -1486,7 +1542,10 @@ def word_semantic_preservation_errors(
     }
     if not defined_names.issubset(output_paragraph_names):
         errors["styles"].append("Word 刷新后配置的 Heading/正文段落样式缺失")
-    required_levels = set(config["headingStyles"])
+    dedup_required: Dict[str, int] = {}
+    for lvl in sorted(config["headingStyles"].keys(), key=lambda k: int(k), reverse=True):
+        dedup_required[str(config["headingStyles"][lvl])] = int(lvl)
+    required_levels = set(dedup_required.values())
     if config.get("customTemplate"):
         template_defined_levels = {lvl for lvl in template.heading_styles.values() if lvl}
         required_levels = required_levels & template_defined_levels if template_defined_levels else set()

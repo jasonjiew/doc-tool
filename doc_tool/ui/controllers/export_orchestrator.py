@@ -103,7 +103,7 @@ def collect_export_settings_context(
 
         project_heading_styles = dict(getattr(manifest, "headingStyles", {}) or {})
         project_body_style = getattr(manifest, "bodyStyle", "") or ""
-        template_path = summary.paths.template_docx
+        template_path = summary.paths.resolve(manifest.relative_template_docx())
         if template_path.exists():
             project_template_path = str(template_path)
             project_template_name = template_path.name
@@ -128,7 +128,12 @@ def collect_export_settings_context(
             content_root = summary.paths.resolve(
                 summary.manifest.relative_content_root()
             )
-            chapters = [rel for rel, _path in discover_chapters(content_root)]
+            chapters = [
+                rel
+                for rel, _path in discover_chapters(
+                    content_root, manifest=summary.manifest
+                )
+            ]
             selectable_chapters = [
                 rel
                 for rel, _path in discover_export_chapters(

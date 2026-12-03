@@ -484,7 +484,10 @@ def synthesize_static_toc_cache(document_root, config, chapter_entries, *, expre
                 labels[bookmark] = format_heading_with_number(
                     entry.title, entry.number, top_level_format=policy.top_level_format
                 )
-    styles = {str(style): int(level) for level, style in config["headingStyles"].items()}
+    styles = {
+        str(config["headingStyles"][level]): int(level)
+        for level in sorted(config["headingStyles"].keys(), key=lambda k: int(k), reverse=True)
+    }
     body = document_root.find(qn("body"))
     headings = []
     if body is not None:
@@ -919,7 +922,7 @@ class ExpressionManager:
         for _entry, path in entries:
             if not path:
                 continue
-            with open(path, encoding="utf-8") as handle:
+            with open(path, encoding="utf-8-sig") as handle:
                 lines = handle.read().splitlines()
             for line in lines:
                 match = definition.match(line.strip())
@@ -1126,6 +1129,125 @@ def _ensure_numbering_relationship(relationships) -> None:
     relationship.set("Target", "numbering.xml")
 
 
+def _lookup_source_numbering(source_numbering_root, num_id: int):
+    """在源模板 numbering.xml 中查找 ``num_id`` 对应的 ``(w:num, w:abstractNum)``。"""
+    if source_numbering_root is None:
+        return None, None
+    target = str(num_id)
+    source_num = next(
+        (node for node in source_numbering_root.findall(qn("num")) if node.get(qn("numId")) == target),
+        None,
+    )
+    if source_num is None:
+        return None, None
+    child = source_num.find(qn("abstractNumId"))
+    abs_id = (child.get(qn("val")) if child is not None else source_num.get(qn("abstractNumId"))) or ""
+    if not abs_id:
+        return None, None
+    source_abstract = next(
+        (
+            node
+            for node in source_numbering_root.findall(qn("abstractNum"))
+            if node.get(qn("abstractNumId")) == abs_id
+        ),
+        None,
+    )
+    if source_abstract is None:
+        return None, None
+    return source_num, source_abstract
+
+
+def _strip_lvl_cross_template_refs(lvl_elem) -> None:
+    """清除列表级别中绑定源模板样式或图片项目符号的引用。"""
+    for tag in (qn("pStyle"), qn("lvlPicBulletId")):
+        for child in list(lvl_elem.findall(tag)):
+            lvl_elem.remove(child)
+
+
+def _sanitize_copied_abstract_num(abstract_elem) -> None:
+    """清理跨模板复制的 ``w:abstractNum``：移除源模板标识、样式链接与图片项目符号。"""
+    for tag in (qn("nsid"), qn("tmpl"), qn("styleLink"), qn("numStyleLink")):
+        for child in list(abstract_elem.findall(tag)):
+            abstract_elem.remove(child)
+    for lvl in abstract_elem.findall(qn("lvl")):
+        _strip_lvl_cross_template_refs(lvl)
+
+
+def _sanitize_copied_num(num_elem, num_id: int, abstract_id: int) -> None:
+    """规范化跨模板复制的 ``w:num``：更新 numId/abstractNumId 并清理覆盖层级引用。"""
+    num_elem.set(qn("numId"), str(num_id))
+    num_elem.attrib.pop(qn("abstractNumId"), None)
+    abs_ref = num_elem.find(qn("abstractNumId"))
+    if abs_ref is None:
+        abs_ref = etree.Element(qn("abstractNumId"))
+        num_elem.insert(0, abs_ref)
+    abs_ref.set(qn("val"), str(abstract_id))
+    for override in num_elem.findall(qn("lvlOverride")):
+        lvl = override.find(qn("lvl"))
+        if lvl is not None:
+            _strip_lvl_cross_template_refs(lvl)
+
+
+def _positive_num_ids_in_element(element) -> List[int]:
+    """按文档出现顺序提取元素内全部正整数 ``w:numId`` 值（去重）。"""
+    if element is None:
+        return []
+    seen = set()
+    ordered: List[int] = []
+    for node in element.iter(qn("numId")):
+        raw = (node.get(qn("val")) or "").strip()
+        try:
+            nid = int(raw)
+        except ValueError:
+            continue
+        if nid <= 0 or nid in seen:
+            continue
+        seen.add(nid)
+        ordered.append(nid)
+    return ordered
+
+
+def _collect_reserved_num_ids(document_root, parsed_documents, table_root: str) -> List[int]:
+    """收集模板正文及全部复杂表格资源已使用的正整数 ``numId``，避免新列表撞号。"""
+    seen = set()
+    reserved: List[int] = []
+
+    def add_ids(ids: Iterable[int]) -> None:
+        for nid in ids:
+            if nid > 0 and nid not in seen:
+                seen.add(nid)
+                reserved.append(nid)
+
+    add_ids(_positive_num_ids_in_element(document_root))
+    for doc in parsed_documents or ():
+        for block in getattr(doc, "blocks", ()) or ():
+            if getattr(block, "kind", None) != KIND_COMPLEX_TABLE:
+                continue
+            filename = getattr(block, "filename", "") or ""
+            if not filename or not table_root:
+                continue
+            try:
+                table_path = resolve_resource(table_root, filename, "复杂表格")
+                with open(table_path, "rb") as handle:
+                    table_el = _parse_xml_safe(handle.read(), filename)
+            except Exception:
+                continue
+            add_ids(_positive_num_ids_in_element(table_el))
+    return reserved
+
+
+def _load_source_numbering_root(config: Dict):
+    """按配置路径安全加载跨模板导出保留的源模板 ``numbering.xml``（不存在或损坏返回 None）。"""
+    path = ((config or {}).get("paths") or {}).get("source_numbering") or ""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "rb") as handle:
+            return _parse_xml_safe(handle.read(), "source_numbering.xml")
+    except Exception:
+        return None
+
+
 class NumberingManager:
     """在模板 numbering.xml 后追加独立多级列表定义与实例。"""
 
@@ -1156,18 +1278,39 @@ class NumberingManager:
             or [0]
         ) + 1
 
-    def new_list(self, kind: str, start: int = 1) -> int:
+    def reserve_num_ids(self, num_ids: Iterable[int]) -> None:
+        """预留正整数 ``numId``，保证后续 ``new_list()`` 不与复杂表格等既有引用撞号。"""
+        for raw_id in num_ids:
+            try:
+                nid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if nid > 0 and nid >= self.next_num:
+                self.next_num = nid + 1
+
+    def _insert_abstract_num(self, abstract_elem) -> None:
+        # OOXML 模式要求 numbering.xml 内全部 abstractNum 先于全部 num（且在 numIdMacAtCleanup 之前）；
+        # 模板通常尾部已有 num，直接 append 会把新 abstractNum 插到 num 之后，被严格消费者拒绝。
+        anchor = self.root.find(qn("num"))
+        if anchor is None:
+            anchor = self.root.find(qn("numIdMacAtCleanup"))
+        if anchor is not None:
+            anchor.addprevious(abstract_elem)
+        else:
+            self.root.append(abstract_elem)
+
+    def _append_num_element(self, num_elem) -> None:
+        cleanup = self.root.find(qn("numIdMacAtCleanup"))
+        if cleanup is not None:
+            cleanup.addprevious(num_elem)
+        else:
+            self.root.append(num_elem)
+
+    def _append_default_abstract_num(self, kind: str, start: int = 1) -> int:
         abstract_id = self.next_abstract
         self.next_abstract += 1
-        # OOXML 模式要求 numbering.xml 内全部 abstractNum 先于全部 num；模板
-        # 通常尾部已有 num，直接 append 会把新 abstractNum 插到 num 之后，被
-        # 严格消费者（如 Open XML SDK）拒绝。把新定义插到第一个 num 之前。
         abstract = etree.Element(qn("abstractNum"))
-        first_num = self.root.find(qn("num"))
-        if first_num is not None:
-            first_num.addprevious(abstract)
-        else:
-            self.root.append(abstract)
+        self._insert_abstract_num(abstract)
         abstract.set(qn("abstractNumId"), str(abstract_id))
         etree.SubElement(abstract, qn("multiLevelType")).set(qn("val"), "multilevel")
         for level in range(9):
@@ -1181,12 +1324,56 @@ class NumberingManager:
             indent = etree.SubElement(ppr, qn("ind"))
             indent.set(qn("left"), str(720 * (level + 1)))
             indent.set(qn("hanging"), "360")
+        return abstract_id
+
+    def new_list(self, kind: str, start: int = 1) -> int:
+        abstract_id = self._append_default_abstract_num(kind, start=start)
         num_id = self.next_num
         self.next_num += 1
-        num = etree.SubElement(self.root, qn("num"))
+        num = etree.Element(qn("num"))
         num.set(qn("numId"), str(num_id))
         etree.SubElement(num, qn("abstractNumId")).set(qn("val"), str(abstract_id))
+        self._append_num_element(num)
         return num_id
+
+    def ensure_num(self, num_id: int, *, source_numbering_root=None) -> bool:
+        """确保指定的正整数 ``num_id`` 在 ``numbering.xml`` 中存在定义。
+
+        跨模板导出时复杂表格原样保留来自原文档的 ``<w:numId>``；若目标模板未
+        定义该编号，优先从源模板 ``numbering.xml`` 清洗复制对应定义，否则合成
+        默认十进制多级定义。已存在或 ``num_id <= 0`` 时不做改动并返回 ``False``。
+        """
+        if num_id <= 0 or self.has_num(num_id):
+            return False
+        source_num, source_abstract = _lookup_source_numbering(source_numbering_root, num_id)
+        if source_num is not None and source_abstract is not None:
+            copied_abstract = copy.deepcopy(source_abstract)
+            _sanitize_copied_abstract_num(copied_abstract)
+            if copied_abstract.find(qn("lvl")) is not None:
+                abstract_id = self.next_abstract
+                self.next_abstract += 1
+                copied_abstract.set(qn("abstractNumId"), str(abstract_id))
+                self._insert_abstract_num(copied_abstract)
+                copied_num = copy.deepcopy(source_num)
+                _sanitize_copied_num(copied_num, num_id, abstract_id)
+                self._append_num_element(copied_num)
+                self.next_num = max(self.next_num, num_id + 1)
+                return True
+        abstract_id = self._append_default_abstract_num("decimal", start=1)
+        num = etree.Element(qn("num"))
+        num.set(qn("numId"), str(num_id))
+        etree.SubElement(num, qn("abstractNumId")).set(qn("val"), str(abstract_id))
+        self._append_num_element(num)
+        self.next_num = max(self.next_num, num_id + 1)
+        return True
+
+    def ensure_document_num_ids(self, document_root, *, source_numbering_root=None) -> List[int]:
+        """扫描文档正文中全部 ``w:numId`` 引用，补齐缺失定义并返回补齐的 numId 列表。"""
+        repaired: List[int] = []
+        for nid in _positive_num_ids_in_element(document_root):
+            if self.ensure_num(nid, source_numbering_root=source_numbering_root):
+                repaired.append(nid)
+        return repaired
 
     def has_num(self, num_id: int) -> bool:
         """``numbering.xml`` 里是否定义了该 ``w:num``（编号实例）。
@@ -1252,10 +1439,91 @@ def make_heading(
     return paragraph
 
 
-def _append_cell_text(cell, text: str) -> None:
+_DEFAULT_MD_TABLE_EXTRA: Dict[str, str] = {
+    "bd": "single:auto:4:0",
+    "lay": "fixed",
+    "cm": "60,108,60,108",
+    "va": "center",
+    "cs": "0",
+}
+
+
+def resolve_default_table_style(styles_root, preferred: str = "") -> str:
+    """Pick the template's grid table styleId for unannotated Markdown tables."""
+    if styles_root is None:
+        return ""
+    available: List[Tuple[str, str, bool, bool]] = []
+    style_ids = set()
+    for style in styles_root.findall(qn("style")):
+        if style.get(qn("type")) != "table":
+            continue
+        style_id = (style.get(qn("styleId")) or "").strip()
+        if not style_id:
+            continue
+        style_ids.add(style_id)
+        name_node = style.find(qn("name"))
+        name = ((name_node.get(qn("val")) if name_node is not None else "") or "").strip()
+        is_default = (style.get(qn("default")) or "").lower() in ("1", "true", "on")
+        borders = style.find("./" + qn("tblPr") + "/" + qn("tblBorders"))
+        has_borders = False
+        if borders is not None:
+            for edge in borders:
+                val = (edge.get(qn("val")) or "").lower()
+                if val and val not in ("none", "nil"):
+                    has_borders = True
+                    break
+        available.append((style_id, name, has_borders, is_default))
+    if preferred and preferred in style_ids:
+        return preferred
+    for style_id, name, _has_borders, _is_default in available:
+        if name.casefold() in ("table grid", "网格型", "网格型表格") or style_id.casefold() in ("tablegrid", "table-grid"):
+            return style_id
+    for style_id, _name, has_borders, is_default in available:
+        if not is_default and has_borders:
+            return style_id
+    return ""
+
+
+def _append_cell_text(
+    cell,
+    text: str,
+    *,
+    expressions=None,
+    source_path: str = "",
+    line_no: int = 0,
+    is_header: bool = False,
+    clean_para_style: bool = False,
+) -> None:
     paragraph = etree.SubElement(cell, qn("p"))
-    run = etree.SubElement(paragraph, qn("r"))
-    append_text(run, text)
+    if clean_para_style:
+        ppr = etree.SubElement(paragraph, qn("pPr"))
+        spacing = etree.SubElement(ppr, qn("spacing"))
+        spacing.set(qn("before"), "0")
+        spacing.set(qn("after"), "0")
+        ind = etree.SubElement(ppr, qn("ind"))
+        ind.set(qn("firstLine"), "0")
+        ind.set(qn("left"), "0")
+        ind.set(qn("right"), "0")
+        etree.SubElement(ppr, qn("jc")).set(qn("val"), "left")
+    if text:
+        for kind, value in reference_segments(text):
+            if kind == "ref":
+                bookmark, _number_text, cached = value
+                for run in shared.make_reference_runs(bookmark, cached):
+                    paragraph.append(run)
+                continue
+            append_inline(paragraph, value, expressions, source_path, line_no)
+    if is_header:
+        for run in paragraph.iter(qn("r")):
+            rpr = run.find(qn("rPr"))
+            if rpr is None:
+                rpr = etree.Element(qn("rPr"))
+                run.insert(0, rpr)
+            if rpr.find(qn("b")) is None:
+                etree.SubElement(rpr, qn("b"))
+            if rpr.find(qn("bCs")) is None:
+                etree.SubElement(rpr, qn("bCs"))
+            _normalize_rpr_order(rpr)
 
 
 def make_table_from_md(
@@ -1267,6 +1535,12 @@ def make_table_from_md(
     row_height: Optional[int] = None,
     extra: Optional[Dict[str, str]] = None,
     available_width: Optional[int] = None,
+    *,
+    expressions=None,
+    source_path: str = "",
+    line_no: int = 0,
+    style_header: bool = False,
+    clean_cell_paragraphs: bool = False,
 ):
     if not rows:
         raise AutomationError("Markdown 表格没有数据行")
@@ -1362,12 +1636,18 @@ def make_table_from_md(
                 etree.SubElement(row_properties, qn("tblHeader"))
             if row_index in no_split_rows:
                 etree.SubElement(row_properties, qn("cantSplit"))
+        is_header_row = style_header and row_index == 0
         for column_index, value in enumerate(values):
             cell = etree.SubElement(row, qn("tc"))
             cell_properties = etree.SubElement(cell, qn("tcPr"))
             cell_width = etree.SubElement(cell_properties, qn("tcW"))
             cell_width.set(qn("w"), str(widths[column_index]))
             cell_width.set(qn("type"), "dxa")
+            if is_header_row:
+                shading = etree.SubElement(cell_properties, qn("shd"))
+                shading.set(qn("val"), "clear")
+                shading.set(qn("color"), "auto")
+                shading.set(qn("fill"), "F2F2F2")
             if tc_margin_values:
                 cell_margins = etree.SubElement(cell_properties, qn("tcMar"))
                 for tag, margin in zip(("top", "left", "bottom", "right"), tc_margin_values):
@@ -1376,7 +1656,15 @@ def make_table_from_md(
                     edge.set(qn("type"), "dxa")
             if vertical_align:
                 etree.SubElement(cell_properties, qn("vAlign")).set(qn("val"), vertical_align)
-            _append_cell_text(cell, value)
+            _append_cell_text(
+                cell,
+                value,
+                expressions=expressions,
+                source_path=source_path,
+                line_no=line_no,
+                is_header=is_header_row,
+                clean_para_style=clean_cell_paragraphs,
+            )
     return table
 
 
@@ -2004,6 +2292,11 @@ def update_cover(root, config: Dict, *, strict: bool = False) -> None:
         for row in table.findall(qn("tr")):
             cells = row.findall(qn("tc"))
             texts = [_cell_text(cell).rstrip("：:").strip() for cell in cells]
+            if any(
+                texts[i] in expected and texts[i + 1] in expected
+                for i in range(len(texts) - 1)
+            ):
+                continue
             for index, label in enumerate(texts[:-1]):
                 if label not in expected:
                     continue
@@ -2167,7 +2460,7 @@ def _find_revision_record_table(body):
 def _parse_revision_markdown(file_path, return_header=False):
     """Parse revision record markdown table, return data rows."""
     from docx_common import parse_markdown_table
-    with open(file_path, encoding="utf-8") as f:
+    with open(file_path, encoding="utf-8-sig") as f:
         lines = f.read().splitlines()
     table_lines = []
     in_table = False
@@ -2726,7 +3019,7 @@ def _render_heading_block(block, insert_before, config, numbering, expressions) 
             config["headingStyles"],
             block.text,
             block.level,
-            num_id=_heading_num_id(numbering),
+            num_id=_heading_num_id(numbering, config),
             list_level=max(0, block.level - 1),
             expressions=expressions,
             bookmark_key=os.path.abspath(block.path) + "#" + block.text,
@@ -2822,13 +3115,29 @@ def _render_image_block(
 
 
 def _render_table_block(
-    block, insert_before, config, registry=None, available_width: Optional[int] = None
+    block,
+    insert_before,
+    config,
+    registry=None,
+    available_width: Optional[int] = None,
+    *,
+    expressions=None,
+    source_path: str = "",
 ) -> int:
     """普通表格：复用元数据与集团内核参数，按所在节版心限宽。"""
     if not block.rows:
         return 0
-    meta = block.meta or (None, None, "dxa", None, None, {})
-    style_id, col_widths, width_type, table_width, row_height, extra = meta
+    if block.meta is not None:
+        style_id, col_widths, width_type, table_width, row_height, extra = block.meta
+        extra_dict = _table_extra_from_meta(extra)
+        style_header = False
+        clean_cell_paragraphs = False
+    else:
+        style_id = config.get("defaultTableStyle") or None
+        col_widths, width_type, table_width, row_height = None, "dxa", None, None
+        extra_dict = dict(_DEFAULT_MD_TABLE_EXTRA)
+        style_header = len(block.rows) > 1
+        clean_cell_paragraphs = True
     table = make_table_from_md(
         block.rows,
         style_id,
@@ -2836,8 +3145,13 @@ def _render_table_block(
         width_type,
         table_width,
         row_height,
-        _table_extra_from_meta(extra),
+        extra_dict,
         available_width=available_width,
+        expressions=expressions,
+        source_path=source_path or getattr(block.location, "path", ""),
+        line_no=getattr(block.location, "start_line", 0),
+        style_header=style_header,
+        clean_cell_paragraphs=clean_cell_paragraphs,
     )
     insert_element(insert_before, table)
     inserted = 1
@@ -2852,7 +3166,16 @@ def _render_table_block(
 
 
 def _render_complex_table_block(
-    block, insert_before, items, relationships, config, registry=None
+    block,
+    insert_before,
+    items,
+    relationships,
+    config,
+    registry=None,
+    *,
+    expressions=None,
+    source_path: str = "",
+    available_width: Optional[int] = None,
 ) -> int:
     """复杂表格：复用原始 XML 与既有关系校验，不改写原表。"""
     filename = block.filename
@@ -2898,8 +3221,18 @@ def _render_complex_table_block(
             logging.getLogger(__name__).warning("复杂表格代理应用编辑失败（%s），降级为普通 Word 表格", exc)
             table_element = make_table_from_md(
                 block.proxy_rows,
-                None, None, "dxa", None, None,
-                _table_extra_from_meta({}),
+                config.get("defaultTableStyle") or None,
+                None,
+                "dxa",
+                None,
+                None,
+                dict(_DEFAULT_MD_TABLE_EXTRA),
+                available_width=available_width,
+                expressions=expressions,
+                source_path=source_path or getattr(block.location, "path", ""),
+                line_no=getattr(block.location, "start_line", 0),
+                style_header=len(block.proxy_rows) > 1,
+                clean_cell_paragraphs=True,
             )
     insert_element(insert_before, table_element)
     inserted = 1
@@ -3047,12 +3380,22 @@ def process_parsed_document(
                     config,
                     registry=registry,
                     available_width=available_width,
+                    expressions=expressions,
+                    source_path=path,
                 )
                 table_count += 1
                 continue
             if block.kind == KIND_COMPLEX_TABLE:
                 inserted += _render_complex_table_block(
-                    block, insert_before, items, relationships, config, registry=registry
+                    block,
+                    insert_before,
+                    items,
+                    relationships,
+                    config,
+                    registry=registry,
+                    expressions=expressions,
+                    source_path=path,
+                    available_width=available_width,
                 )
                 table_count += 1
                 continue
@@ -3121,7 +3464,7 @@ def process_markdown(
     避免同一种 Markdown 在多个入口得到不同块语义。
     """
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(path, encoding="utf-8-sig") as handle:
             text = handle.read()
     except (OSError, UnicodeError) as exc:
         raise AutomationError("Markdown 无法读取 {0}: {1}".format(path, exc))
@@ -3259,7 +3602,7 @@ def build(
             continue
         absolute = os.path.abspath(markdown_path)
         expressions.register_bookmark(absolute)
-        with open(markdown_path, encoding="utf-8") as handle:
+        with open(markdown_path, encoding="utf-8-sig") as handle:
             markdown_text = handle.read()
         # 书签只登记围栏外的标题：代码示例里的 `# 注释` 不是章节标题，
         # 登记成书签会让同号锚点指向错误位置。
@@ -3338,7 +3681,7 @@ def build(
             markdown_text = item.read_prepared_text()
         else:
             try:
-                with open(markdown_path, encoding="utf-8") as handle:
+                with open(markdown_path, encoding="utf-8-sig") as handle:
                     markdown_text = handle.read()
             except (OSError, UnicodeError) as exc:
                 raise AutomationError(
@@ -3381,12 +3724,27 @@ def build(
     landscape_prototype = _template_landscape_prototype(body, primary_sect_pr)
     bodies_by_path = {document.path: document for document in parsed_documents}
     if parsed_documents:
+        styles_root = _parse_xml_safe(items["word/styles.xml"], "word/styles.xml")
         caption_style = resolve_caption_style(
-            _parse_xml_safe(items["word/styles.xml"], "word/styles.xml"),
+            styles_root,
             str(config.get("captionStyle") or ""),
         )
         if caption_style:
             config["captionStyle"] = caption_style
+        default_table_style = resolve_default_table_style(
+            styles_root,
+            str(config.get("defaultTableStyle") or ""),
+        )
+        if default_table_style:
+            config["defaultTableStyle"] = default_table_style
+
+    numbering.reserve_num_ids(
+        _collect_reserved_num_ids(
+            document_root,
+            parsed_documents,
+            (config.get("paths") or {}).get("table_root", ""),
+        )
+    )
 
     inserted = 0
     images = 0
@@ -3460,6 +3818,14 @@ def build(
             document_root, config, chapter_entries, expressions=expressions
         )
     set_update_fields(items, document_root)
+    repaired_nums = numbering.ensure_document_num_ids(
+        document_root,
+        source_numbering_root=_load_source_numbering_root(config),
+    )
+    if repaired_nums:
+        print("[{0}] 补齐缺失列表编号定义 {1} 个（numId: {2}）".format(
+            doc_type, len(repaired_nums), ", ".join(str(nid) for nid in repaired_nums)
+        ))
     numbering.save()
     expressions.save_footnotes()
     config["_expressionWarnings"] = list(expressions.warnings)

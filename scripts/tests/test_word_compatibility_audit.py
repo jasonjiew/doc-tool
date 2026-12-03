@@ -635,5 +635,222 @@ class TestEndToEndShiftedHeadingsImport(unittest.TestCase):
         self.assertTrue(result.success)
 
 
+class TestBomAndMarkdownTableStylingRegression(unittest.TestCase):
+    """回归测试：UTF-8 BOM 剥离、无元数据表格默认网格样式、单元格行内 Markdown 与校验对齐。"""
+
+    def _setup_build_project(self, root: Path, styles_xml: str = ""):  # helper
+        project = root / "proj"
+        content_dir = project / "content"
+        (project / "assets" / "tables").mkdir(parents=True)
+        (project / "template").mkdir(parents=True)
+        (project / "output").mkdir(parents=True)
+        (project / "analysis").mkdir(parents=True)
+        content_dir.mkdir(parents=True)
+        if not styles_xml:
+            styles_xml = (
+                f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                f'<w:styles xmlns:w="{W_NS}">\n'
+                f'  <w:style w:type="paragraph" w:styleId="1" w:default="1"><w:name w:val="Normal"/><w:pPr><w:spacing w:before="60"/><w:jc w:val="both"/></w:pPr></w:style>\n'
+                f'  <w:style w:type="paragraph" w:styleId="2"><w:name w:val="heading 1"/></w:style>\n'
+                f'  <w:style w:type="paragraph" w:styleId="4"><w:name w:val="heading 2"/></w:style>\n'
+                f'  <w:style w:type="paragraph" w:styleId="5"><w:name w:val="heading 3"/></w:style>\n'
+                f'  <w:style w:type="table" w:default="1" w:styleId="17"><w:name w:val="Normal Table"/></w:style>\n'
+                f'  <w:style w:type="table" w:styleId="18"><w:name w:val="Table Grid"/><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:tblBorders></w:tblPr></w:style>\n'
+                f'</w:styles>'
+            )
+        template_path = _make_minimal_docx(project / "template" / "template.docx", "", styles_xml)
+        output_path = project / "output" / "out.docx"
+        config = {
+            "documentType": "general",
+            "documentNo": "T-001",
+            "documentName": "回归测试",
+            "documentVersion": "1.0",
+            "_base": str(project),
+            "paths": {
+                "template": str(template_path),
+                "content_root": str(content_dir),
+                "asset_root": str(project / "assets"),
+                "table_root": str(project / "assets" / "tables"),
+                "revision_record": str(content_dir / "_revision_record.md"),
+                "output": str(output_path),
+            },
+            "headingStyles": {1: "2", 2: "4", 3: "5"},
+            "bodyStyle": "1",
+            "is_headless": False,
+            "allow_missing_headings": True,
+        }
+        return project, content_dir, output_path, config
+
+    def test_bom_prefixed_markdown_preserves_tables_comments_lists_and_headings(self):
+        from build_docx import build
+        from doc_tool.application.prepared_source import prepare_markdown
+        from doc_tool.domain.blocks import (
+            KIND_HEADING,
+            KIND_LIST_ITEM,
+            KIND_PARAGRAPH,
+            KIND_TABLE,
+            parse_blocks,
+            parse_blocks_file,
+        )
+        from validate_docx import validate
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project, content_dir, output_path, config = self._setup_build_project(root)
+            ch1 = content_dir / "1 引言"
+            ch1.mkdir()
+            f_tbl = ch1 / "1.1 表格.md"
+            f_cmt = ch1 / "1.2 注释.md"
+            f_lst = ch1 / "1.3 列表.md"
+            f_hd = ch1 / "1.4 标题.md"
+            f_tbl.write_bytes("\ufeff| 资料 | 用途 |\n| --- | --- |\n| A | B |\n".encode("utf-8"))
+            f_cmt.write_bytes("\ufeff<!-- P:first=420 -->\n首行缩进段落。\n".encode("utf-8"))
+            f_lst.write_bytes("\ufeff- 列表首项\n".encode("utf-8"))
+            f_hd.write_bytes("\ufeff## 行内标题\n正文。\n".encode("utf-8"))
+
+            self.assertEqual(parse_blocks_file(str(f_tbl)).blocks[0].kind, KIND_TABLE)
+            self.assertEqual(parse_blocks_file(str(f_tbl)).blocks[0].rows[0], ["资料", "用途"])
+            self.assertEqual(parse_blocks("\ufeff<!-- P:first=420 -->\n正文。").blocks[0].paragraph_format, "first=420")
+            self.assertEqual(parse_blocks_file(str(f_lst)).blocks[0].kind, KIND_LIST_ITEM)
+            self.assertEqual(parse_blocks_file(str(f_hd)).blocks[0].kind, KIND_HEADING)
+
+            prep = prepare_markdown(str(f_tbl), cache_root=root / "cache", render_mermaid=False)
+            self.assertFalse(prep.prepared_text.startswith("\ufeff"))
+
+            build(config=config)
+            report_path = project / "analysis" / "general-validation.md"
+            self.assertTrue(validate(config=config, require_refreshed=False, report_override=str(report_path)))
+            report_text = report_path.read_text(encoding="utf-8")
+            self.assertIn("WARN: 0", report_text)
+            self.assertIn("FAIL: 0", report_text)
+
+            with zipfile.ZipFile(output_path) as zf:
+                doc_xml = zf.read("word/document.xml").decode("utf-8")
+            self.assertNotIn("\ufeff", doc_xml)
+            self.assertNotIn("<!--", doc_xml)
+            doc_root = etree.fromstring(doc_xml.encode("utf-8"))
+            body_tbls = doc_root.findall(f".//{W}body/{W}tbl")
+            self.assertEqual(len(body_tbls), 1)
+            r0 = ["".join(t.text or "" for t in tc.iter(f"{W}t")) for tc in body_tbls[0].findall(f"{W}tr")[0].findall(f"{W}tc")]
+            self.assertEqual(r0, ["资料", "用途"])
+            # 1.2 注释生效为 firstLine=420
+            self.assertTrue(any(ind.get(f"{W}firstLine") == "420" for ind in doc_root.iter(f"{W}ind")))
+            # 1.3 列表生效为 numPr
+            self.assertTrue(any(
+                p.find(f"{W}pPr/{W}numPr") is not None and "".join(t.text or "" for t in p.iter(f"{W}t")) == "列表首项"
+                for p in doc_root.iter(f"{W}p")
+            ))
+
+    def test_unannotated_table_default_styling_vs_table_meta(self):
+        from build_docx import build
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project, content_dir, output_path, config = self._setup_build_project(root)
+            ch1 = content_dir / "1 表格样式"
+            ch1.mkdir()
+            (ch1 / "1.1 对比.md").write_text(
+                "| 列A | 列B |\n| --- | --- |\n| 1 | 2 |\n\n"
+                "<!-- TBL:style=NormalTable type=dxa tw=2400 cols=1200,1200 -->\n"
+                "| 保留A | 保留B |\n| --- | --- |\n| 3 | 4 |\n",
+                encoding="utf-8",
+            )
+            build(config=config)
+            with zipfile.ZipFile(output_path) as zf:
+                doc_root = etree.fromstring(zf.read("word/document.xml"))
+            tbls = doc_root.findall(f".//{W}body/{W}tbl")
+            self.assertEqual(len(tbls), 2)
+
+            # 表 1（无 TABLE_META）：自动套用 Table Grid(18) + 边框 + fixed + 边距 + 表头底纹/加粗 + 干净段落
+            plain_tbl = tbls[0]
+            tbl_pr = plain_tbl.find(f"{W}tblPr")
+            self.assertEqual(tbl_pr.find(f"{W}tblStyle").get(f"{W}val"), "18")
+            self.assertIsNotNone(tbl_pr.find(f"{W}tblBorders"))
+            self.assertEqual(tbl_pr.find(f"{W}tblLayout").get(f"{W}type"), "fixed")
+            self.assertIsNotNone(tbl_pr.find(f"{W}tblCellMar"))
+            rows = plain_tbl.findall(f"{W}tr")
+            self.assertIsNotNone(rows[0].find(f"{W}trPr/{W}cantSplit"))
+            self.assertEqual(rows[0].find(f"{W}tc/{W}tcPr/{W}shd").get(f"{W}fill"), "F2F2F2")
+            self.assertIsNotNone(rows[0].find(f".//{W}rPr/{W}b"))
+            cell_ppr = rows[1].find(f"{W}tc/{W}p/{W}pPr")
+            self.assertIsNotNone(cell_ppr)
+            self.assertEqual(cell_ppr.find(f"{W}spacing").get(f"{W}before"), "0")
+            self.assertEqual(cell_ppr.find(f"{W}ind").get(f"{W}firstLine"), "0")
+            self.assertEqual(cell_ppr.find(f"{W}jc").get(f"{W}val"), "left")
+
+            # 表 2（带 TABLE_META）：保持显式元数据，不强加默认底纹与强制边框
+            meta_tbl = tbls[1]
+            meta_pr = meta_tbl.find(f"{W}tblPr")
+            self.assertEqual(meta_pr.find(f"{W}tblStyle").get(f"{W}val"), "NormalTable")
+            self.assertIsNone(meta_pr.find(f"{W}tblBorders"))
+            self.assertIsNone(meta_tbl.findall(f"{W}tr")[0].find(f"{W}tc/{W}tcPr/{W}shd"))
+
+        # 无 Table Grid 样式的模板：不引用不存在的 tblStyle，但仍写显式 tblBorders + fixed
+        with tempfile.TemporaryDirectory() as directory2:
+            root2 = Path(directory2)
+            no_grid_styles = (
+                f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                f'<w:styles xmlns:w="{W_NS}">\n'
+                f'  <w:style w:type="paragraph" w:styleId="1" w:default="1"><w:name w:val="Normal"/></w:style>\n'
+                f'  <w:style w:type="paragraph" w:styleId="2"><w:name w:val="heading 1"/></w:style>\n'
+                f'  <w:style w:type="paragraph" w:styleId="4"><w:name w:val="heading 2"/></w:style>\n'
+                f'  <w:style w:type="table" w:default="1" w:styleId="NormalTable"><w:name w:val="Normal Table"/></w:style>\n'
+                f'</w:styles>'
+            )
+            _proj2, content_dir2, output_path2, config2 = self._setup_build_project(root2, styles_xml=no_grid_styles)
+            ch2 = content_dir2 / "1 章节"
+            ch2.mkdir()
+            (ch2 / "1.1 表.md").write_text("| H1 | H2 |\n| --- | --- |\n| a | b |\n", encoding="utf-8")
+            build(config=config2)
+            with zipfile.ZipFile(output_path2) as zf:
+                doc_root2 = etree.fromstring(zf.read("word/document.xml"))
+            tbl_pr2 = doc_root2.find(f".//{W}body/{W}tbl/{W}tblPr")
+            self.assertIsNone(tbl_pr2.find(f"{W}tblStyle"))
+            self.assertIsNotNone(tbl_pr2.find(f"{W}tblBorders"))
+            self.assertEqual(tbl_pr2.find(f"{W}tblLayout").get(f"{W}type"), "fixed")
+
+    def test_table_cell_inline_markdown_and_validator_parity(self):
+        from build_docx import build
+        from validate_docx import validate
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project, content_dir, output_path, config = self._setup_build_project(root)
+            ch1 = content_dir / "1 引用"
+            ch1.mkdir()
+            (ch1 / "1.1 单元格格式.md").write_text(
+                "| 项目 | 说明 |\n| --- | --- |\n"
+                "| `hcp-boot-ui` | **加粗** 与 ~~删除线~~，见 [国家标准信息](https://example.com/std) |\n",
+                encoding="utf-8",
+            )
+            build(config=config)
+            report_path = project / "analysis" / "general-validation.md"
+            self.assertTrue(validate(config=config, require_refreshed=False, report_override=str(report_path)))
+            report_text = report_path.read_text(encoding="utf-8")
+            self.assertIn("WARN: 0", report_text)
+            self.assertIn("FAIL: 0", report_text)
+
+            with zipfile.ZipFile(output_path) as zf:
+                doc_root = etree.fromstring(zf.read("word/document.xml"))
+                rels_root = etree.fromstring(zf.read("word/_rels/document.xml.rels"))
+            tbl = doc_root.find(f".//{W}body/{W}tbl")
+            all_t = "".join(t.text or "" for t in tbl.iter(f"{W}t"))
+            self.assertNotIn("`", all_t)
+            self.assertNotIn("](", all_t)
+            self.assertNotIn("**", all_t)
+            self.assertNotIn("~~", all_t)
+            self.assertTrue(any(f.get(f"{W}ascii") == "Consolas" for f in tbl.iter(f"{W}rFonts")))
+            data_row = tbl.findall(f"{W}tr")[1]
+            self.assertIsNotNone(data_row.find(f".//{W}rPr/{W}b"))
+            self.assertIsNotNone(data_row.find(f".//{W}rPr/{W}strike"))
+            hlink = data_row.find(f".//{W}hyperlink")
+            self.assertIsNotNone(hlink)
+            rid = hlink.get(f"{R}id")
+            self.assertTrue(any(
+                rel.get("Id") == rid and rel.get("TargetMode") == "External" and rel.get("Target") == "https://example.com/std"
+                for rel in rels_root
+            ))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

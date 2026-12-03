@@ -203,6 +203,69 @@ class ExportDocumentFieldsTests(unittest.TestCase):
         self.assertEqual(Path(result.path).name, "OLD-001 原轮(4.2).docx")
         self.assertEqual(inspect_document_properties(result.path)["custom:项目"]["value"], "原轮项目")
 
+    def test_update_cover_preserves_related_docs_multicolumn_header_row(self):
+        from scripts.build_docx import update_cover
+
+        root = etree.fromstring(
+            f'''<w:document xmlns:w="{W[1:-1]}"><w:body><w:tbl>
+                <w:tr><w:tc><w:p><w:r><w:t>文件类型</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>开发文档</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>文件编号</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>OLD</w:t></w:r></w:p></w:tc></w:tr>
+                <w:tr><w:tc><w:p><w:r><w:t>密等级</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>机密</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>版本号</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>0.9</w:t></w:r></w:p></w:tc></w:tr>
+                <w:tr><w:tc><w:p><w:r><w:t>页数</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>1</w:t></w:r></w:p></w:tc></w:tr>
+                <w:tr><w:tc><w:p><w:r><w:t>相关文档</w:t></w:r></w:p></w:tc></w:tr>
+                <w:tr><w:tc><w:p><w:r><w:t>文件编号</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>文件名称</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>版本</w:t></w:r></w:p></w:tc></w:tr>
+                <w:tr><w:tc><w:p><w:r><w:t>YM-001</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>参考SRS</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>1.0</w:t></w:r></w:p></w:tc></w:tr>
+            </w:tbl></w:body></w:document>'''.encode("utf-8")
+        )
+        update_cover(root, {"documentNo": "NEW-002", "documentName": "新设计说明书", "documentVersion": "2.0"})
+        rows = [
+            ["".join(t.text or "" for t in tc.iter(W + "t")).strip() for tc in tr.findall(W + "tc")]
+            for tr in root.findall(f".//{W}tbl/{W}tr")
+        ]
+        self.assertEqual(rows[0], ["文件类型", "开发文档", "文件编号", "NEW-002"])
+        self.assertEqual(rows[1], ["密等级", "机密", "版本号", "2.0"])
+        self.assertEqual(rows[4], ["文件编号", "文件名称", "版本"])
+        self.assertEqual(rows[5], ["YM-001", "参考SRS", "1.0"])
+
+    def test_cli_inspect_and_property_uses_manifest_template_and_app_prefix(self):
+        import contextlib
+        import io
+        import json
+        from doc_tool import cli
+        from doc_tool.application.export.document_properties import apply_document_properties
+
+        custom_tpl = self.project / "custom-tpl" / "tpl.docx"
+        custom_tpl.parent.mkdir()
+        shutil.copy2(self.template, custom_tpl)
+        apply_document_properties(custom_tpl, {"app:Company": "新测试公司", "custom:自定义项": "自定义值"})
+        self.manifest.paths["templateDocx"] = "custom-tpl/tpl.docx"
+        self.manifest.save(self.project)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli.main(["export", "--project", str(self.project), "--inspect-properties", "--output", "json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["properties"]["app:Company"]["value"], "新测试公司")
+        self.assertEqual(payload["properties"]["custom:自定义项"]["value"], "自定义值")
+
+        cli_out = self.work / "cli-out"
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc2 = cli.main([
+                "export", "--project", str(self.project),
+                "--destination", str(cli_out),
+                "--no-refresh",
+                "--output", "json",
+                "-D", "Company=命令行公司",
+                "-D", "app:Manager=张经理",
+            ])
+        self.assertEqual(rc2, 0)
+        report_json = json.loads(buf2.getvalue())
+        out_docx = next(r["path"] for r in report_json["results"] if r["format"] == "docx")
+        out_props = inspect_document_properties(out_docx)
+        self.assertEqual(out_props["app:Company"]["value"], "命令行公司")
+        self.assertEqual(out_props["app:Manager"]["value"], "张经理")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

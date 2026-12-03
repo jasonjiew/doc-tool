@@ -142,7 +142,7 @@ class PreparedSource:
         """读取预处理后的文本；不可读时回退到已保存的文本。"""
         if self.prepared_path and self.prepared_path != self.source_path:
             try:
-                with open(self.prepared_path, encoding="utf-8") as handle:
+                with open(self.prepared_path, encoding="utf-8-sig") as handle:
                     return handle.read()
             except (OSError, UnicodeError):
                 return self.prepared_text
@@ -451,7 +451,7 @@ def prepare_markdown(
     cache_dir = Path(cache_root) if cache_root else default_cache_root()
     if text is None:
         try:
-            with open(path, encoding="utf-8") as handle:
+            with open(path, encoding="utf-8-sig") as handle:
                 text = handle.read()
         except (OSError, UnicodeError) as exc:
             prepared = PreparedSource(source_path=path)
@@ -464,6 +464,8 @@ def prepare_markdown(
                 }
             )
             return prepared
+    if text.startswith("\ufeff"):
+        text = text.lstrip("\ufeff")
 
     if resolver is not None:
         try:

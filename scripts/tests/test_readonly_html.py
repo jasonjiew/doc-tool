@@ -52,4 +52,31 @@ class HtmlPreviewTests(unittest.TestCase):
                 with self.assertRaises(OSError): export_readonly_html(content, assets, root / 'output')
             self.assertFalse(list((root / 'output/preview').glob('.tmp-*')))
 
+    def test_directory_index_sorted_before_child_sections(self):
+        import re
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            content = root / 'content'
+            (content / '第1章 概述').mkdir(parents=True)
+            (content / '第1章 概述' / '_index.md').write_text('# 概述', encoding='utf-8')
+            (content / '第1章 概述' / '1.1 背景.md').write_text('## 背景', encoding='utf-8')
+            (content / '第2章 说明').mkdir(parents=True)
+            (content / '第2章 说明' / '_index.md').write_text('# 说明', encoding='utf-8')
+            (content / '第10章 附录').mkdir(parents=True)
+            (content / '第10章 附录' / '_index.md').write_text('# 附录', encoding='utf-8')
+            assets = root / 'assets'
+            assets.mkdir()
+            result = export_readonly_html(content, assets, root / 'output', '1.0')
+            html_text = (result.directory / 'index.html').read_text(encoding='utf-8')
+            sections = re.findall(r'data-rel-path="([^"]+)"', html_text)
+            self.assertEqual(
+                sections,
+                [
+                    '第1章 概述/_index.md',
+                    '第1章 概述/1.1 背景.md',
+                    '第2章 说明/_index.md',
+                    '第10章 附录/_index.md',
+                ],
+            )
+
 if __name__ == '__main__': unittest.main()

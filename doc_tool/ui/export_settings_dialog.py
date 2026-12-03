@@ -238,6 +238,7 @@ class ExportSettingsDialog(QDialog):
         self._property_info = dict(document_properties or {})
         self._property_entries = {}
         self._custom_keys_added = set()
+        self._edited_property_keys = set()
         self._has_document_fields = (document_name is not None) or bool(self._property_info)
         self._initial_document_no = str(document_no or "").strip()
         self._initial_document_name = str(document_name or "").strip()
@@ -245,6 +246,11 @@ class ExportSettingsDialog(QDialog):
         self._current_document_version = str(document_version or "")
         self._saved_document_version = str(saved_document_version or document_version or "")
         self._version_edited = False
+        self._document_no_edited = False
+        self._document_name_edited = False
+        self._last_synced_document_no = self._initial_document_no
+        self._last_synced_document_name = self._initial_document_name
+        self._last_synced_document_version = self._current_document_version
 
         self._project_template_path = str(project_template_path or "")
         self._project_template_name = str(project_template_name or "") or (
@@ -612,6 +618,8 @@ class ExportSettingsDialog(QDialog):
             for label, entry in (("文件编号", self._document_no), ("文件名称", self._document_name), ("版本", self._document_version)):
                 form.addRow(label, entry)
                 entry.textChanged.connect(self._refresh_summary)
+            self._document_no.textEdited.connect(self._mark_document_no_edited)
+            self._document_name.textEdited.connect(self._mark_document_name_edited)
             self._document_version.textEdited.connect(self._mark_version_edited)
             prop_layout.addLayout(form)
 
@@ -1127,7 +1135,12 @@ class ExportSettingsDialog(QDialog):
 
     # --- 小工具 ---
 
-    def _rebuild_property_groups(self) -> None:
+    def _rebuild_property_groups(
+        self,
+        *,
+        old_info: Optional[Dict[str, dict]] = None,
+        reset_values: bool = False,
+    ) -> None:
         """根据 self._property_info 分类构建/刷新业务自定义属性、内置标准属性与其他元数据。"""
         if not hasattr(self, "_properties_container_layout"):
             return
@@ -1137,7 +1150,16 @@ class ExportSettingsDialog(QDialog):
             if widget is not None:
                 widget.deleteLater()
 
-        previous_values = {k: entry.text() for k, entry in self._property_entries.items()}
+        if reset_values:
+            previous_values = {}
+        else:
+            baseline_info = self._property_info if old_info is None else old_info
+            previous_values = {}
+            for k, entry in self._property_entries.items():
+                text = entry.text()
+                old_val = str((baseline_info or {}).get(k, {}).get("value") or "")
+                if k in self._edited_property_keys or k in self._custom_keys_added or text != old_val:
+                    previous_values[k] = text
         self._property_entries.clear()
 
         custom_items = {}
@@ -1228,6 +1250,7 @@ class ExportSettingsDialog(QDialog):
         init_val = previous_values.get(key, str(info.get("value") or ""))
         entry = QLineEdit(init_val, parent_widget)
         entry.setReadOnly(not info.get("editable", True))
+        entry.textEdited.connect(lambda _text, k=key: self._edited_property_keys.add(k))
         entry.textChanged.connect(self._refresh_summary)
 
         raw_label = str(info.get("label") or key)
@@ -1267,6 +1290,7 @@ class ExportSettingsDialog(QDialog):
     def _on_remove_custom_property(self, key: str) -> None:
         if key in self._custom_keys_added:
             self._custom_keys_added.remove(key)
+        self._edited_property_keys.discard(key)
         if key in self._property_info:
             del self._property_info[key]
         if key in self._property_entries:
@@ -1283,6 +1307,7 @@ class ExportSettingsDialog(QDialog):
                 self._property_entries[key].setFocus()
                 return
             self._custom_keys_added.add(key)
+            self._edited_property_keys.add(key)
             self._property_info[key] = {
                 "label": prop_name,
                 "value": "",
@@ -1510,14 +1535,26 @@ class ExportSettingsDialog(QDialog):
         self._sync_template_controls()
         self._refresh_summary()
 
-    def _sync_properties_for_active_template(self, *, quiet: bool = False) -> None:
+    def _sync_properties_for_active_template(
+        self, *, quiet: bool = False, force_reset: bool = False
+    ) -> None:
         tpl_path = self._active_template_file()
         if not self._has_document_fields or tpl_path is None or not tpl_path.is_file():
             return
-        from doc_tool.application.export.document_properties import inspect_document_properties
+        from doc_tool.application.export.document_properties import (
+            inspect_document_properties,
+            read_template_reserved_properties,
+        )
 
         try:
+            old_info = dict(self._property_info)
+            if force_reset:
+                self._edited_property_keys = set(self._custom_keys_added)
+                self._document_no_edited = False
+                self._document_name_edited = False
+                self._version_edited = False
             new_info = inspect_document_properties(tpl_path)
+            reserved = read_template_reserved_properties(tpl_path)
             for k in list(self._custom_keys_added):
                 if k not in new_info:
                     val = self._property_entries[k].text() if k in self._property_entries else ""
@@ -1529,11 +1566,53 @@ class ExportSettingsDialog(QDialog):
                         "category": "custom",
                     }
             self._property_info = new_info
-            self._rebuild_property_groups()
-            if not quiet and hasattr(self, "_prop_sync_status"):
-                self._prop_sync_status.setText(
-                    "已从当前所选模板重新扫描：检测到 {0} 个属性与域代码".format(len(self._property_info))
+            self._rebuild_property_groups(old_info=old_info, reset_values=force_reset)
+
+            tpl_no = (reserved.get("文档编号") or reserved.get("文件编号") or "").strip()
+            tpl_name = (reserved.get("文件名称") or reserved.get("文档名称") or "").strip()
+            tpl_ver = (reserved.get("版本") or reserved.get("版本号") or "").strip()
+            is_proj_default = bool(
+                self._active_template is None or self._active_template.is_project_default
+            )
+            default_ver = (
+                self._saved_document_version
+                if self.source_mode() == SOURCE_MODE_SAVED
+                else self._current_document_version
+            )
+            if is_proj_default and not force_reset:
+                target_no = self._initial_document_no
+                target_name = self._initial_document_name
+                target_ver = default_ver
+            else:
+                target_no = tpl_no or (self._initial_document_no if is_proj_default else "")
+                target_name = tpl_name or (self._initial_document_name if is_proj_default else "")
+                target_ver = tpl_ver or (default_ver if is_proj_default else "")
+
+            for widget, edited_flag, last_attr, target_val in (
+                (self._document_no, self._document_no_edited, "_last_synced_document_no", target_no),
+                (self._document_name, self._document_name_edited, "_last_synced_document_name", target_name),
+                (self._document_version, self._version_edited, "_last_synced_document_version", target_ver),
+            ):
+                if widget is None:
+                    continue
+                user_edited = edited_flag or (
+                    widget.text().strip() != getattr(self, last_attr)
                 )
+                if (force_reset or not user_edited) and target_val:
+                    widget.setText(target_val)
+                    setattr(self, last_attr, target_val)
+
+            if not quiet and hasattr(self, "_prop_sync_status"):
+                msg = (
+                    "已重新扫描底模（{0}）：共检测到 {1} 个属性与域代码".format(
+                        tpl_path.name, len(self._property_info)
+                    )
+                    if force_reset
+                    else "已从当前所选模板重新扫描（{0}）：检测到 {1} 个属性与域代码".format(
+                        tpl_path.name, len(self._property_info)
+                    )
+                )
+                self._prop_sync_status.setText(msg)
                 self._prop_sync_status.setVisible(True)
         except Exception as exc:
             if not quiet and hasattr(self, "_prop_sync_status"):
@@ -2023,28 +2102,15 @@ class ExportSettingsDialog(QDialog):
 
     def _on_sync_from_template(self) -> None:
         tpl_path = self._active_template_file()
-        if tpl_path is None:
+        if tpl_path is None or not tpl_path.is_file():
             if not self._project_root:
                 self._prop_sync_status.setText("未指定项目目录且未选择外部模板，无法重新扫描")
             else:
                 self._prop_sync_status.setText("当前模板文件不存在，无法重新扫描底模")
             self._prop_sync_status.setVisible(True)
             return
-        from doc_tool.application.export.document_properties import inspect_document_properties
-        try:
-            new_info = inspect_document_properties(tpl_path)
-            for k in list(self._custom_keys_added):
-                if k not in new_info:
-                    val = self._property_entries[k].text() if k in self._property_entries else ""
-                    new_info[k] = {"label": k.removeprefix("custom:"), "value": val, "type": "lpwstr", "editable": True, "category": "custom"}
-            self._property_info = new_info
-            self._rebuild_property_groups()
-            self._prop_sync_status.setText("已重新扫描底模（{0}）：共检测到 {1} 个属性与域代码".format(tpl_path.name, len(self._property_info)))
-            self._prop_sync_status.setVisible(True)
-            self._refresh_summary()
-        except Exception as exc:
-            self._prop_sync_status.setText("重新扫描底模失败：" + str(exc))
-            self._prop_sync_status.setVisible(True)
+        self._sync_properties_for_active_template(quiet=False, force_reset=True)
+        self._refresh_summary()
 
     def _on_sync_from_project(self) -> None:
         if not self._project_root:
@@ -2067,14 +2133,17 @@ class ExportSettingsDialog(QDialog):
 
             if manifest.documentNo and hasattr(self, "_document_no") and self._document_no is not None:
                 self._document_no.setText(manifest.documentNo)
+                self._document_no_edited = True
             if manifest.documentName and hasattr(self, "_document_name") and self._document_name is not None:
                 self._document_name.setText(manifest.documentName)
+                self._document_name_edited = True
             if (rev_ver or manifest.documentVersion) and hasattr(self, "_document_version") and self._document_version is not None:
                 self._document_version.setText(rev_ver or manifest.documentVersion)
                 self._mark_version_edited(rev_ver or manifest.documentVersion)
 
             if "core:title" in self._property_entries and manifest.documentName:
                 self._property_entries["core:title"].setText(manifest.documentName)
+                self._edited_property_keys.add("core:title")
 
             self._prop_sync_status.setText("已从项目资料带入编号、名称与修订记录")
             self._prop_sync_status.setVisible(True)
@@ -2190,14 +2259,28 @@ class ExportSettingsDialog(QDialog):
         )
         self._refresh_summary()
 
+    def _mark_document_no_edited(self, _text: str = "") -> None:
+        self._document_no_edited = True
+
+    def _mark_document_name_edited(self, _text: str = "") -> None:
+        self._document_name_edited = True
+
     def _mark_version_edited(self, _text: str) -> None:
         self._version_edited = True
 
     def _on_source_changed(self, *_args) -> None:
-        if self._has_document_fields and hasattr(self, "_document_version") and not self._version_edited:
-            self._document_version.setText(
-                self._saved_document_version if self.source_mode() == SOURCE_MODE_SAVED else self._current_document_version
+        if self._has_document_fields and hasattr(self, "_document_version") and self._document_version is not None and not self._version_edited:
+            is_proj_default = bool(
+                self._active_template is None or self._active_template.is_project_default
             )
+            if is_proj_default and self._document_version.text().strip() == self._last_synced_document_version:
+                next_ver = (
+                    self._saved_document_version
+                    if self.source_mode() == SOURCE_MODE_SAVED
+                    else self._current_document_version
+                )
+                self._document_version.setText(next_ver)
+                self._last_synced_document_version = next_ver
         self._refresh_summary()
 
     # --- 状态 ---
@@ -2240,7 +2323,20 @@ class ExportSettingsDialog(QDialog):
             output_name=self._name_entry.text().strip(),
             document_no=self._document_no.text().strip() if self._has_document_fields and self._document_no.text().strip() != self._initial_document_no else None,
             document_name=self._document_name.text().strip() if self._has_document_fields and self._document_name.text().strip() != self._initial_document_name else None,
-            document_version=self._document_version.text().strip() if self._has_document_fields and self._version_edited else None,
+            document_version=(
+                self._document_version.text().strip()
+                if self._has_document_fields
+                and (
+                    self._version_edited
+                    or self._document_version.text().strip()
+                    != (
+                        self._saved_document_version
+                        if self.source_mode() == SOURCE_MODE_SAVED
+                        else self._current_document_version
+                    )
+                )
+                else None
+            ),
             document_properties={key: entry.text() for key, entry in self._property_entries.items()
                                  if (key not in self._property_info or self._property_info[key].get("editable", True))
                                  and entry.text() != str(self._property_info.get(key, {}).get("value") or "")},
@@ -2606,8 +2702,10 @@ class ExportSettingsDialog(QDialog):
         if self._has_document_fields:
             if request.document_no is not None:
                 self._document_no.setText(request.document_no)
+                self._document_no_edited = True
             if request.document_name is not None:
                 self._document_name.setText(request.document_name)
+                self._document_name_edited = True
             if request.document_version is not None:
                 self._document_version.setText(request.document_version)
                 self._version_edited = True
@@ -2628,6 +2726,7 @@ class ExportSettingsDialog(QDialog):
             for key, value in (request.document_properties or {}).items():
                 if key in self._property_entries and (key not in self._property_info or self._property_info[key].get("editable", True)):
                     self._property_entries[key].setText(value)
+                    self._edited_property_keys.add(key)
             if hasattr(self, "_other_properties_toggle") and self._other_properties_toggle is not None:
                 if any(k in (request.document_properties or {}) for k in getattr(self, "_other_keys", [])):
                     self._other_properties_toggle.setChecked(True)

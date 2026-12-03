@@ -290,6 +290,9 @@ def config_from_project(
     custom_template = _has_custom_export_template(paths)
     if custom_template:
         config["customTemplate"] = True
+    source_numbering = paths.root / ".source-numbering.xml"
+    if source_numbering.is_file():
+        config["paths"]["source_numbering"] = str(source_numbering)
     # 源 DOCX 存在且未切换外部/生成模板时作为基线，供 validate --baseline 使用。
     source_docx = paths.resolve(manifest.relative_source_docx())
     if not custom_template and source_docx.exists():

@@ -5322,17 +5322,12 @@ class MainWindow(QMainWindow):
             manifest = self._project_summary.manifest
             content_root = proj_root / manifest.relative_content_root()
             from doc_tool.application.effective_snapshot import (
-                discover_chapters,
-                discover_export_chapters,
+                discover_scope_chapters,
                 _select_chapters,
             )
-            from doc_tool.application.intake_contract import SCOPE_CHAPTERS, ExportScope
+            from doc_tool.application.intake_contract import ExportScope
             eff_scope = request.scope or ExportScope()
-            chapters = (
-                discover_export_chapters(content_root, manifest=manifest)
-                if eff_scope.kind == SCOPE_CHAPTERS
-                else discover_chapters(content_root)
-            )
+            chapters = discover_scope_chapters(content_root, eff_scope, manifest=manifest)
             selected, _ = _select_chapters(chapters, eff_scope)
             pool = [rel for rel, _ in selected]
 

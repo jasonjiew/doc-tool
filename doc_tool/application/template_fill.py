@@ -748,6 +748,28 @@ def fill_markdown_with_template(
                 on_warning,
             )
 
+        if (
+            not heading_style_map
+            and styles.raw_heading_styles
+            and any(
+                lvl not in styles.raw_heading_styles
+                for lvl in range(1, HEADING_LEVEL_MAX + 1)
+            )
+        ):
+            from doc_tool.application.export_template import ensure_template_heading_styles
+
+            if build_template == template:
+                enriched = workspace / "enriched-template.docx"
+                shutil.copy2(str(template), str(enriched))
+                build_template = enriched
+            ensured_headings, synthesized_levels = ensure_template_heading_styles(
+                build_template,
+                heading_styles=dict(heading_styles),
+                body_style=styles.body_style,
+            )
+            if synthesized_levels:
+                heading_styles = dict(ensured_headings)
+
         for source in md_paths:
             try:
                 text = read_markdown_text(source)

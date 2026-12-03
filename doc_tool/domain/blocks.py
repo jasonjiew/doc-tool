@@ -454,6 +454,8 @@ def parse_blocks(text: str, path: str = "") -> ParsedDocument:
     Returns:
         ``ParsedDocument``；解析不抛异常，无法识别的行降级为段落。
     """
+    if text.startswith("\ufeff"):
+        text = text.lstrip("\ufeff")
     lines = text.split("\n")
     document = ParsedDocument(path=path)
     index = 0
@@ -888,7 +890,7 @@ def parse_blocks(text: str, path: str = "") -> ParsedDocument:
 def parse_blocks_file(path: str) -> ParsedDocument:
     """读取并解析 Markdown 文件；不可读时返回带提醒的空结果。"""
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(path, encoding="utf-8-sig") as handle:
             text = handle.read()
     except (OSError, UnicodeError) as exc:
         document = ParsedDocument(path=path)

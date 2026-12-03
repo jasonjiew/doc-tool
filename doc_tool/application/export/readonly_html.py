@@ -22,6 +22,23 @@ class HtmlSnapshot:
     warnings: list
 
 
+def _ordered_html_files(content_root: Path):
+    """按文档阅读顺序（_index.md 先于同目录子节，并尊重 project.yml 的 chapters）排列。"""
+    from doc_tool.application.effective_snapshot import _sort_chapters_with_manifest
+
+    files = ContentIndexService(content_root).discover_files()
+    manifest = None
+    manifest_file = content_root.parent / "project.yml"
+    if manifest_file.is_file():
+        try:
+            from doc_tool.domain.manifest import ProjectManifest
+
+            manifest = ProjectManifest.load(content_root.parent)
+        except Exception:  # noqa: BLE001 - 非项目目录或清单异常时回退自然序
+            manifest = None
+    return _sort_chapters_with_manifest(files, manifest=manifest)
+
+
 def export_readonly_html(content_root, assets_root, output_dir, version='', *, rel_path=None,
                          omitted_unsaved=(), cancel_token=None, text_resolver=None,
                          document_assets=False):
@@ -31,7 +48,7 @@ def export_readonly_html(content_root, assets_root, output_dir, version='', *, r
     destination = _resolve_inside(preview_root, stamp)
     staging = _resolve_inside(preview_root, '.tmp-' + stamp)
     chapters, sources, warnings = [], [], []
-    files = [(rel_path, _resolve_inside(content_root, rel_path))] if rel_path else ContentIndexService(content_root).discover_files()
+    files = [(rel_path, _resolve_inside(content_root, rel_path))] if rel_path else _ordered_html_files(content_root)
     try:
         for rel, path in files:
             if cancel_token: cancel_token.check_cancel()

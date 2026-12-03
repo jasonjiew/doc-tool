@@ -343,7 +343,7 @@ def read_export_index(path) -> Optional[ExportReport]:
 
 
 #: 单项目出稿/正式化的 Word 探测超时（慢机器兜底；批量队列仍用默认 10 s）。
-CORE_WORD_PROBE_SECONDS = 30.0
+CORE_WORD_PROBE_SECONDS = 60.0
 
 
 def _word_refresh_readiness() -> Tuple[bool, str]:
@@ -356,6 +356,7 @@ def _word_refresh_readiness() -> Tuple[bool, str]:
     try:
         from doc_tool.application.word_check import (
             check_word_available,
+            is_ms_word_registered,
             is_wps_replacing_word,
         )
 
@@ -363,8 +364,12 @@ def _word_refresh_readiness() -> Tuple[bool, str]:
         # 直接按“无 Word”走静态目录/待刷新，避免快速导出绕过对话框默认值。
         if is_wps_replacing_word():
             return False, "WPS 接管了 Word.Application（注册表 CLSID 不是 Microsoft Word）"
+        # 本机注册表明确指向存在的 WINWORD.EXE 时跳过空启 Word 预检，由后续
+        # refresh_fields（120s 启动预算 + 取消 + 待刷新兜底）一次拉起，避免双启开销与偶发冷启动超时。
+        need_dispatch = not is_ms_word_registered()
         report = check_word_available(
-            dispatch_timeout_seconds=CORE_WORD_PROBE_SECONDS
+            dispatch_check=need_dispatch,
+            dispatch_timeout_seconds=CORE_WORD_PROBE_SECONDS,
         )
         if report.available:
             return True, ""
@@ -1419,14 +1424,10 @@ def _snapshot_from_prior(prior: ExportReport, request: ExportRequest) -> Optiona
         headingStyles=dict(work_manifest.headingStyles or {}),
         bodyStyle=work_manifest.bodyStyle or "",
     )
-    from doc_tool.application.effective_snapshot import discover_chapters, discover_export_chapters
+    from doc_tool.application.effective_snapshot import discover_scope_chapters
 
     content_root = work / "content"
-    items = (
-        discover_export_chapters(content_root, manifest=work_manifest)
-        if prior.scope.kind == SCOPE_CHAPTERS
-        else discover_chapters(content_root)
-    )
+    items = discover_scope_chapters(content_root, prior.scope, manifest=work_manifest)
     for rel_path, path in items:
         snapshot.chapters.append(_chapter_stub(rel_path, path))
     return snapshot if snapshot.chapters else None

@@ -165,6 +165,126 @@ class DocumentPropertiesSyncTests(unittest.TestCase):
         self.assertIn("已重新扫描底模", dialog._prop_sync_status.text())
         dialog.deleteLater()
 
+    def _build_template_with_props(self, path: Path, *, reserved: dict, props: dict) -> Path:
+        shutil.copyfile(self.base_template, path)
+        with zipfile.ZipFile(path) as archive:
+            items = {name: archive.read(name) for name in archive.namelist()}
+        custom_root = etree.Element(CUSTOM + "Properties", nsmap={None: CUSTOM[1:-1], "vt": VT[1:-1]})
+        pid = 2
+        for k, v in reserved.items():
+            prop = etree.SubElement(custom_root, CUSTOM + "property", {
+                "fmtid": "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}",
+                "pid": str(pid),
+                "name": k,
+            })
+            pid += 1
+            etree.SubElement(prop, VT + "lpwstr").text = v
+        items["docProps/custom.xml"] = etree.tostring(
+            custom_root, xml_declaration=True, encoding="UTF-8", standalone=True
+        )
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, data in items.items():
+                archive.writestr(name, data)
+        if props:
+            apply_document_properties(path, props)
+        return path
+
+    def test_switch_template_syncs_reserved_and_shared_properties_without_leaking_old_values(self):
+        from doc_tool.application.intake_contract import TEMPLATE_KIND_PROJECT
+
+        tpl_a = self._build_template_with_props(
+            self.work / "tpl_a.docx",
+            reserved={"文档编号": "OLD-001", "文件名称": "旧文档", "版本": "1.0"},
+            props={
+                "core:creator": "旧作者",
+                "app:Company": "旧公司",
+                "custom:项目": "旧项目",
+                "custom:旧独有": "A",
+            },
+        )
+        tpl_b = self._build_template_with_props(
+            self.work / "tpl_b.docx",
+            reserved={"文件编号": "NEW-002", "文件名称": "新模板文档", "版本": "2.0"},
+            props={
+                "core:creator": "新作者",
+                "app:Company": "新公司",
+                "custom:项目": "新项目",
+                "custom:产品代码": "6633",
+            },
+        )
+        dialog = ExportSettingsDialog(
+            project_root=str(self.work),
+            document_no="OLD-001",
+            document_name="旧文档",
+            document_version="1.0",
+            document_properties=inspect_document_properties(tpl_a),
+            project_template_path=str(tpl_a),
+            project_template_name="tpl_a.docx",
+        )
+        self.assertTrue(dialog.select_existing_template(str(tpl_b)))
+        self.assertEqual(dialog._document_no.text(), "NEW-002")
+        self.assertEqual(dialog._document_name.text(), "新模板文档")
+        self.assertEqual(dialog._document_version.text(), "2.0")
+        self.assertEqual(dialog._property_entries["core:creator"].text(), "新作者")
+        self.assertEqual(dialog._property_entries["app:Company"].text(), "新公司")
+        self.assertEqual(dialog._property_entries["custom:项目"].text(), "新项目")
+        self.assertEqual(dialog._property_entries["custom:产品代码"].text(), "6633")
+        self.assertNotIn("custom:旧独有", dialog._property_entries)
+
+        req = dialog.request()
+        self.assertEqual(req.document_no, "NEW-002")
+        self.assertEqual(req.document_name, "新模板文档")
+        self.assertEqual(req.document_version, "2.0")
+        self.assertEqual(req.document_properties, {})
+
+        # 模拟用户手工编辑部分字段后切回项目模板：保留手工修改，未改项回退至原模板
+        dialog._property_entries["custom:项目"].setText("手工项目")
+        dialog._property_entries["core:creator"].setText("手工作者")
+        dialog._property_entries["core:creator"].textEdited.emit("手工作者")
+        idx = dialog._template_mode_combo.findData(TEMPLATE_KIND_PROJECT)
+        self.assertGreaterEqual(idx, 0)
+        dialog._template_mode_combo.setCurrentIndex(idx)
+        self.assertEqual(dialog._property_entries["custom:项目"].text(), "手工项目")
+        self.assertEqual(dialog._property_entries["core:creator"].text(), "手工作者")
+        self.assertEqual(dialog._property_entries["app:Company"].text(), "旧公司")
+        self.assertEqual(dialog._document_no.text(), "OLD-001")
+        self.assertEqual(dialog._document_name.text(), "旧文档")
+        self.assertEqual(dialog._document_version.text(), "1.0")
+
+        # 点击「重新扫描底模」：强制重置所有项为当前模板的真实值
+        dialog._on_sync_from_template()
+        self.assertEqual(dialog._property_entries["custom:项目"].text(), "旧项目")
+        self.assertEqual(dialog._property_entries["core:creator"].text(), "旧作者")
+        self.assertEqual(dialog.request().document_properties, {})
+        dialog.deleteLater()
+
+    def test_switch_to_template_without_reserved_props_keeps_project_fields(self):
+        tpl_a = self._build_template_with_props(
+            self.work / "tpl_a_res.docx",
+            reserved={"文档编号": "OLD-001", "文件名称": "旧文档", "版本": "1.0"},
+            props={"core:creator": "旧作者"},
+        )
+        tpl_blank = self._build_template_with_props(
+            self.work / "tpl_blank.docx",
+            reserved={},
+            props={"core:creator": "新作者"},
+        )
+        dialog = ExportSettingsDialog(
+            project_root=str(self.work),
+            document_no="OLD-001",
+            document_name="旧文档",
+            document_version="1.0",
+            document_properties=inspect_document_properties(tpl_a),
+            project_template_path=str(tpl_a),
+            project_template_name="tpl_a_res.docx",
+        )
+        self.assertTrue(dialog.select_existing_template(str(tpl_blank)))
+        self.assertEqual(dialog._document_no.text(), "OLD-001")
+        self.assertEqual(dialog._document_name.text(), "旧文档")
+        self.assertEqual(dialog._document_version.text(), "1.0")
+        self.assertEqual(dialog._property_entries["core:creator"].text(), "新作者")
+        dialog.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -21,7 +21,7 @@ stages:
   - release
 
 variables:
-  APP_VERSION: "3.0.6"
+  APP_VERSION: "3.0.7"
   PYTHON_VERSION: "3.13"
   COVERAGE_MIN: "60"
 

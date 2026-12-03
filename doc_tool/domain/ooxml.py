@@ -16,11 +16,12 @@ XML 部件，消除各链路独立的包读取/解析实现，保证安全参数
 
 from __future__ import annotations
 
+import copy
 import re
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 from lxml import etree
 
@@ -535,6 +536,431 @@ def parse_heading_styles(styles_xml: bytes) -> Dict[str, int]:
     return {candidate.style_id: candidate.level for candidate in heading_style_candidates(root)}
 
 
+def _insert_ordered_child(
+    parent,
+    child,
+    *,
+    after_tags: Tuple[str, ...] = (),
+    before_tags: Tuple[str, ...] = (),
+) -> None:
+    """按 OOXML Schema 顺序将 ``child`` 插入 ``parent``。"""
+    if before_tags:
+        before_set = set(before_tags)
+        for idx, existing in enumerate(parent):
+            if existing.tag in before_set:
+                parent.insert(idx, child)
+                return
+    if after_tags:
+        after_set = set(after_tags)
+        last_idx = -1
+        for idx, existing in enumerate(parent):
+            if existing.tag in after_set:
+                last_idx = idx
+        if last_idx >= 0:
+            parent.insert(last_idx + 1, child)
+            return
+    parent.append(child)
+
+
+def _pick_heading_style_id(level: int, used_casefold: set) -> str:
+    """为缺失标题级别生成不与 ``styles.xml`` 现有任意 ``styleId``（大小写不敏感）撞号的 ID。"""
+    candidates = ["Heading{0}".format(level), "DocHeading{0}".format(level)]
+    for cand in candidates:
+        if cand.casefold() not in used_casefold:
+            return cand
+    idx = 2
+    while True:
+        cand = "DocHeading{0}_{1}".format(level, idx)
+        if cand.casefold() not in used_casefold:
+            return cand
+        idx += 1
+
+
+def _clone_heading_style(
+    donor_elem,
+    new_sid: str,
+    level: int,
+    body_style: str,
+    has_body_style: bool,
+):
+    """克隆相近级别标题样式并规范化为内置 ``heading {level}`` 段落样式。"""
+    elem = copy.deepcopy(donor_elem)
+    elem.set(_qn("type"), "paragraph")
+    elem.set(_qn("styleId"), new_sid)
+    elem.attrib.pop(_qn("default"), None)
+    elem.attrib.pop(_qn("customStyle"), None)
+
+    name_el = elem.find(_qn("name"))
+    if name_el is None:
+        name_el = etree.Element(_qn("name"))
+        elem.insert(0, name_el)
+    name_el.set(_qn("val"), "heading {0}".format(level))
+
+    for tag in (
+        _qn("link"),
+        _qn("rsid"),
+        _qn("semiHidden"),
+        _qn("unhideWhenUsed"),
+        _qn("aliases"),
+    ):
+        for child in list(elem.findall(tag)):
+            elem.remove(child)
+
+    if has_body_style and body_style:
+        next_el = elem.find(_qn("next"))
+        if next_el is None:
+            next_el = etree.Element(_qn("next"))
+            _insert_ordered_child(
+                elem,
+                next_el,
+                after_tags=(_qn("basedOn"), _qn("name")),
+                before_tags=(
+                    _qn("autoRedefine"),
+                    _qn("hidden"),
+                    _qn("uiPriority"),
+                    _qn("qFormat"),
+                    _qn("locked"),
+                    _qn("pPr"),
+                    _qn("rPr"),
+                ),
+            )
+        next_el.set(_qn("val"), body_style)
+
+    if elem.find(_qn("qFormat")) is None:
+        _insert_ordered_child(
+            elem,
+            etree.Element(_qn("qFormat")),
+            before_tags=(
+                _qn("locked"),
+                _qn("personal"),
+                _qn("personalCompose"),
+                _qn("personalReply"),
+                _qn("pPr"),
+                _qn("rPr"),
+                _qn("tblPr"),
+                _qn("trPr"),
+                _qn("tcPr"),
+                _qn("tblStylePr"),
+            ),
+        )
+
+    ppr = elem.find(_qn("pPr"))
+    if ppr is None:
+        ppr = etree.Element(_qn("pPr"))
+        _insert_ordered_child(
+            elem,
+            ppr,
+            before_tags=(
+                _qn("rPr"),
+                _qn("tblPr"),
+                _qn("trPr"),
+                _qn("tcPr"),
+                _qn("tblStylePr"),
+            ),
+        )
+    if level > 1:
+        for pb in list(ppr.findall(_qn("pageBreakBefore"))):
+            ppr.remove(pb)
+
+    otl = ppr.find(_qn("outlineLvl"))
+    if otl is None:
+        otl = etree.Element(_qn("outlineLvl"))
+        _insert_ordered_child(
+            ppr,
+            otl,
+            before_tags=(
+                _qn("divId"),
+                _qn("cnfStyle"),
+                _qn("rPr"),
+                _qn("sectPr"),
+                _qn("pPrChange"),
+            ),
+        )
+    otl.set(_qn("val"), str(level - 1))
+
+    num_pr = ppr.find(_qn("numPr"))
+    if num_pr is not None:
+        ilvl_el = num_pr.find(_qn("ilvl"))
+        if ilvl_el is None:
+            ilvl_el = etree.Element(_qn("ilvl"))
+            num_pr.insert(0, ilvl_el)
+        ilvl_el.set(_qn("val"), str(level - 1))
+
+    return elem
+
+
+def _lvl_attr(lvl_elem, child_tag: str) -> str:
+    node = lvl_elem.find(_qn(child_tag)) if lvl_elem is not None else None
+    return ((node.get(_qn("val")) if node is not None else "") or "").strip()
+
+
+def _upgrade_heading_numbering(
+    numbering_xml: Optional[bytes], synthesized_levels: List[int]
+) -> Optional[bytes]:
+    """为新补齐的深层标题启用 ``numId=1`` 中被置为 ``none`` 的多级小数编号。"""
+    if not numbering_xml or not synthesized_levels:
+        return numbering_xml
+    nroot = parse_xml_safe(numbering_xml, "word/numbering.xml")
+    num1 = next(
+        (n for n in nroot.findall(_qn("num")) if n.get(_qn("numId")) == "1"),
+        None,
+    )
+    if num1 is None:
+        return numbering_xml
+    abs_ref = num1.find(_qn("abstractNumId"))
+    abs_id = (
+        abs_ref.get(_qn("val")) if abs_ref is not None else num1.get(_qn("abstractNumId"))
+    ) or ""
+    if not abs_id:
+        return numbering_xml
+    abstract = next(
+        (
+            a
+            for a in nroot.findall(_qn("abstractNum"))
+            if a.get(_qn("abstractNumId")) == abs_id
+        ),
+        None,
+    )
+    if abstract is None:
+        return numbering_xml
+
+    lvls_by_ilvl: Dict[int, etree._Element] = {}
+    for lvl_el in abstract.findall(_qn("lvl")):
+        try:
+            ilvl = int(lvl_el.get(_qn("ilvl"), ""))
+        except (TypeError, ValueError):
+            continue
+        lvls_by_ilvl[ilvl] = lvl_el
+
+    lvl1 = lvls_by_ilvl.get(1)
+    if lvl1 is None:
+        return numbering_xml
+    if (
+        _lvl_attr(lvl1, "numFmt") != "decimal"
+        or "%1" not in _lvl_attr(lvl1, "lvlText")
+        or "%2" not in _lvl_attr(lvl1, "lvlText")
+    ):
+        return numbering_xml
+
+    changed = False
+    for lvl in sorted(synthesized_levels):
+        if lvl < 2:
+            continue
+        ilvl = lvl - 1
+        prev_el = lvls_by_ilvl.get(ilvl - 1)
+        if prev_el is None:
+            continue
+        if _lvl_attr(prev_el, "numFmt") != "decimal" or "%1" not in _lvl_attr(prev_el, "lvlText"):
+            continue
+        cur_el = lvls_by_ilvl.get(ilvl)
+        cur_fmt = _lvl_attr(cur_el, "numFmt")
+        cur_txt = _lvl_attr(cur_el, "lvlText")
+        if cur_el is not None and cur_fmt not in ("", "none") and cur_txt != "":
+            continue
+
+        expected_txt = ".".join("%{0}".format(i) for i in range(1, lvl + 1))
+        if cur_el is None:
+            cur_el = copy.deepcopy(prev_el)
+            cur_el.set(_qn("ilvl"), str(ilvl))
+            for ps in list(cur_el.findall(_qn("pStyle"))):
+                cur_el.remove(ps)
+            abstract.insert(list(abstract).index(prev_el) + 1, cur_el)
+
+        start_el = cur_el.find(_qn("start"))
+        if start_el is None:
+            start_el = etree.Element(_qn("start"))
+            cur_el.insert(0, start_el)
+        start_el.set(_qn("val"), "1")
+
+        fmt_el = cur_el.find(_qn("numFmt"))
+        if fmt_el is None:
+            fmt_el = etree.Element(_qn("numFmt"))
+            _insert_ordered_child(
+                cur_el,
+                fmt_el,
+                after_tags=(_qn("start"),),
+                before_tags=(
+                    _qn("lvlRestart"),
+                    _qn("pStyle"),
+                    _qn("isLgl"),
+                    _qn("suff"),
+                    _qn("lvlText"),
+                    _qn("lvlPicBulletId"),
+                    _qn("lvlJc"),
+                    _qn("pPr"),
+                    _qn("rPr"),
+                ),
+            )
+        fmt_el.set(_qn("val"), "decimal")
+
+        prev_suff = prev_el.find(_qn("suff"))
+        for old_suff in list(cur_el.findall(_qn("suff"))):
+            cur_el.remove(old_suff)
+        if prev_suff is not None:
+            _insert_ordered_child(
+                cur_el,
+                copy.deepcopy(prev_suff),
+                before_tags=(
+                    _qn("lvlText"),
+                    _qn("lvlPicBulletId"),
+                    _qn("lvlJc"),
+                    _qn("pPr"),
+                    _qn("rPr"),
+                    _qn("legacy"),
+                ),
+            )
+
+        txt_el = cur_el.find(_qn("lvlText"))
+        if txt_el is None:
+            txt_el = etree.Element(_qn("lvlText"))
+            _insert_ordered_child(
+                cur_el,
+                txt_el,
+                before_tags=(
+                    _qn("lvlPicBulletId"),
+                    _qn("lvlJc"),
+                    _qn("pPr"),
+                    _qn("rPr"),
+                    _qn("legacy"),
+                ),
+            )
+        txt_el.set(_qn("val"), expected_txt)
+
+        prev_tabs = prev_el.find("./" + _qn("pPr") + "/" + _qn("tabs"))
+        if prev_tabs is not None:
+            cur_ppr = cur_el.find(_qn("pPr"))
+            if cur_ppr is None:
+                cur_ppr = etree.Element(_qn("pPr"))
+                _insert_ordered_child(
+                    cur_el, cur_ppr, before_tags=(_qn("rPr"), _qn("legacy"))
+                )
+            if cur_ppr.find(_qn("tabs")) is None:
+                new_tabs = copy.deepcopy(prev_tabs)
+                for tab in new_tabs.findall(_qn("tab")):
+                    raw_pos = (tab.get(_qn("pos")) or "").strip()
+                    try:
+                        tab.set(_qn("pos"), str(int(raw_pos) + 360))
+                    except ValueError:
+                        pass
+                _insert_ordered_child(
+                    cur_ppr,
+                    new_tabs,
+                    before_tags=(
+                        _qn("suppressAutoHyphens"),
+                        _qn("kinsoku"),
+                        _qn("wordWrap"),
+                        _qn("overflowPunct"),
+                        _qn("topLinePunct"),
+                        _qn("autoSpaceDE"),
+                        _qn("autoSpaceDN"),
+                        _qn("bidi"),
+                        _qn("adjustRightInd"),
+                        _qn("snapToGrid"),
+                        _qn("spacing"),
+                        _qn("ind"),
+                        _qn("contextualSpacing"),
+                        _qn("mirrorIndents"),
+                        _qn("suppressOverlap"),
+                        _qn("jc"),
+                        _qn("textDirection"),
+                        _qn("textAlignment"),
+                        _qn("textboxTightWrap"),
+                        _qn("outlineLvl"),
+                        _qn("divId"),
+                        _qn("cnfStyle"),
+                        _qn("rPr"),
+                        _qn("sectPr"),
+                        _qn("pPrChange"),
+                    ),
+                )
+
+        lvls_by_ilvl[ilvl] = cur_el
+        changed = True
+
+    if not changed:
+        return numbering_xml
+    return etree.tostring(nroot, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def ensure_heading_styles_xml(
+    styles_xml: bytes,
+    heading_styles: Optional[Dict[int, str]] = None,
+    *,
+    numbering_xml: Optional[bytes] = None,
+    body_style: str = "",
+    max_level: int = HEADING_LEVEL_MAX,
+) -> Tuple[bytes, Optional[bytes], Dict[int, str], List[int]]:
+    """补齐模板 ``styles.xml`` 中缺失的内置标题样式及对应多级编号。
+
+    许多 Word 模板仅在文档实际用到 1~4 级时才物化 ``heading 1``~``heading 4``，
+    5/6 级只留在 ``latentStyles`` 中。此前回退映射到 ``heading 4`` 会导致导出
+    Word 里 5/6 级标题全部变成 4 级。本函数克隆相邻已定义标题样式生成真正
+    独立的 ``heading {N}``（``outlineLvl = N - 1``），并在 ``numId=1`` 为
+    多级点号标题列表时启用被置 ``none`` 的层级编号。
+    """
+    if not styles_xml:
+        return styles_xml, numbering_xml, dict(heading_styles or {}), []
+    styles_root = parse_xml_safe(styles_xml, "word/styles.xml")
+    all_style_ids_cf = set()
+    para_style_elems: Dict[str, etree._Element] = {}
+    for style in styles_root.findall(_qn("style")):
+        sid = (style.get(_qn("styleId")) or "").strip()
+        if not sid:
+            continue
+        all_style_ids_cf.add(sid.casefold())
+        if style.get(_qn("type")) == "paragraph":
+            para_style_elems[sid] = style
+
+    defined: Dict[int, str] = {
+        lvl: sid
+        for lvl, sid in resolve_heading_styles(styles_root).items()
+        if HEADING_LEVEL_MIN <= lvl <= max_level and sid in para_style_elems
+    }
+    if heading_styles:
+        used_sids = set(defined.values())
+        for raw_lvl in sorted(heading_styles.keys(), key=lambda k: int(k)):
+            try:
+                lvl = int(raw_lvl)
+            except (TypeError, ValueError):
+                continue
+            sid = str(heading_styles[raw_lvl] or "").strip()
+            if not (HEADING_LEVEL_MIN <= lvl <= max_level) or not sid:
+                continue
+            if lvl not in defined and sid in para_style_elems and sid not in used_sids:
+                defined[lvl] = sid
+                used_sids.add(sid)
+
+    if not defined:
+        return styles_xml, numbering_xml, dict(heading_styles or {}), []
+
+    missing = [lvl for lvl in range(HEADING_LEVEL_MIN, max_level + 1) if lvl not in defined]
+    if not missing:
+        return styles_xml, numbering_xml, dict(sorted(defined.items())), []
+
+    has_body_style = bool(body_style and body_style in para_style_elems)
+    synthesized: List[int] = []
+    for lvl in missing:
+        shallower = [k for k in defined if k < lvl]
+        deeper = [k for k in defined if k > lvl]
+        donor_lvl = max(shallower) if shallower else min(deeper)
+        donor_elem = para_style_elems[defined[donor_lvl]]
+        new_sid = _pick_heading_style_id(lvl, all_style_ids_cf)
+        new_elem = _clone_heading_style(
+            donor_elem, new_sid, lvl, body_style, has_body_style
+        )
+        styles_root.append(new_elem)
+        defined[lvl] = new_sid
+        para_style_elems[new_sid] = new_elem
+        all_style_ids_cf.add(new_sid.casefold())
+        synthesized.append(lvl)
+
+    new_styles_xml = etree.tostring(
+        styles_root, xml_declaration=True, encoding="UTF-8", standalone=True
+    )
+    new_numbering_xml = _upgrade_heading_numbering(numbering_xml, synthesized)
+    return new_styles_xml, new_numbering_xml, dict(sorted(defined.items())), synthesized
+
+
 # 兼容性别名：旧调用方按 ``OOXMLSecurityError`` 或 ``is_*`` 辅助使用。
 __all__ = [
     "infer_heading_level_from_style_id",
@@ -549,6 +975,7 @@ __all__ = [
     "parse_heading_styles",
     "resolve_heading_styles",
     "resolve_heading_styles_from_xml",
+    "ensure_heading_styles_xml",
     "read_docx_package",
     "parse_xml_safe",
     "is_xml_part",

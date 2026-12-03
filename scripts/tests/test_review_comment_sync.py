@@ -126,7 +126,8 @@ class TestReviewCommentSyncAndContracts(unittest.TestCase):
             parse_offline_comments_json('{"comments": "not-a-list"}')
 
     def test_v306_ux_slimming_and_asset_contracts(self) -> None:
-        self.assertEqual(APP_VERSION, "3.0.6")
+        ver_parts = tuple(int(part) for part in APP_VERSION.split(".")[:3])
+        self.assertGreaterEqual(ver_parts, (3, 0, 6))
 
         pb_src = (REPO_ROOT / "doc_tool" / "ui" / "project_bar.py").read_text(encoding="utf-8")
         self.assertNotIn("【开发诊断】", pb_src)

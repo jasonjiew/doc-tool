@@ -21,12 +21,32 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import queue
+import re
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Callable, List, Optional
+
+logger = logging.getLogger("doc_tool.word_check")
+_LAST_DISPATCH_DETAIL = threading.local()
+
+
+def _set_dispatch_detail(kind: str, detail: str = "") -> None:
+    """记录最近一次 COM 探测失败分类（按线程隔离）。"""
+    _LAST_DISPATCH_DETAIL.kind = str(kind or "")
+    _LAST_DISPATCH_DETAIL.detail = str(detail or "")
+
+
+def _get_dispatch_detail() -> tuple:
+    """读取最近一次 COM 探测失败分类 ``(kind, detail)``。"""
+    return (
+        str(getattr(_LAST_DISPATCH_DETAIL, "kind", "") or ""),
+        str(getattr(_LAST_DISPATCH_DETAIL, "detail", "") or ""),
+    )
 
 
 @dataclass
@@ -93,6 +113,59 @@ def is_wps_replacing_word(clsid: Optional[str] = None) -> bool:
     if not value:
         return False
     return value != MS_WORD_CLSID.upper()
+
+
+def _parse_local_server_exe(command: Optional[str]) -> Optional[str]:
+    """从注册表 ``LocalServer32`` 命令串中提取可执行文件路径。"""
+    text = str(command or "").strip()
+    if not text:
+        return None
+    quoted = re.match(r'^"([^"]+?\.exe)"(?:\s|$)', text, re.IGNORECASE)
+    if quoted:
+        return os.path.expandvars(quoted.group(1).strip())
+    unquoted = re.match(r'^([^\r\n]+?\.exe)(?:\s|$)', text, re.IGNORECASE)
+    if unquoted:
+        return os.path.expandvars(unquoted.group(1).strip().strip('"'))
+    return None
+
+
+def word_local_server_path(clsid: Optional[str] = None) -> Optional[str]:
+    """读取 Microsoft Word COM ``LocalServer32`` 指向的可执行文件路径。"""
+    if os.name != "nt":
+        return None
+    target = str(clsid or MS_WORD_CLSID).strip()
+    if not target:
+        return None
+    try:
+        import winreg
+
+        subkey = r"CLSID\{0}\LocalServer32".format(target)
+        for access in (winreg.KEY_READ, winreg.KEY_READ | winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, subkey, 0, access) as key:
+                    value, _ = winreg.QueryValueEx(key, "")
+                exe = _parse_local_server_exe(str(value or ""))
+                if exe:
+                    return exe
+            except OSError:
+                continue
+        return None
+    except Exception:  # noqa: BLE001 - 注册表不可读按未知处理
+        return None
+
+
+def is_ms_word_registered(
+    clsid: Optional[str] = None,
+    local_server: Optional[str] = None,
+) -> bool:
+    """检查 ``Word.Application`` 是否已准确注册为可执行的 Microsoft Word。"""
+    actual_clsid = (clsid if clsid is not None else word_progid_clsid()) or ""
+    if str(actual_clsid).strip().upper() != MS_WORD_CLSID.upper():
+        return False
+    exe = local_server if local_server is not None else word_local_server_path(MS_WORD_CLSID)
+    if not exe:
+        return False
+    return os.path.isfile(str(exe))
 
 
 def check_pywin32() -> bool:
@@ -233,39 +306,160 @@ def _extract_word_pid(word, pids_before: Optional[set] = None) -> Optional[int]:
     return None
 
 
-def _dispatch_check_worker(result_queue) -> None:
-    """子进程内执行 Word DispatchEx，确保父进程可以施加真实超时。"""
+def _has_visible_top_level_window(pid: int) -> Optional[bool]:
+    """判断指定进程是否拥有可见顶层窗口；无法判断时返回 ``None``。"""
+    try:
+        import win32gui
+        import win32process
+    except Exception:  # noqa: BLE001 - 缺少 pywin32 按未知处理
+        return None
+
+    found: list = []
+
+    def _visit(hwnd, _param):
+        try:
+            if not win32gui.IsWindowVisible(hwnd):
+                return True
+            _thread_id, owner = win32process.GetWindowThreadProcessId(hwnd)
+            if int(owner) == int(pid):
+                found.append(hwnd)
+                return False
+        except Exception:  # noqa: BLE001
+            return True
+        return True
+
+    try:
+        win32gui.EnumWindows(_visit, None)
+    except Exception:  # noqa: BLE001
+        return None
+    return bool(found)
+
+
+def _sweep_new_word_pids(baseline_pids: set, known_pid: Optional[int] = None) -> int:
+    """清理本次探测新增的孤儿 Word 进程（绝不误杀用户手动打开的 Word）。"""
+    killed: set = set()
+    spared: set = set()
+    for _round in range(5):
+        new_pids = _get_winword_pids() - baseline_pids - killed - spared
+        if not new_pids:
+            if _round == 0:
+                # 冷启动迟到进程可能晚于子进程被杀时出现，短等一轮确认。
+                time.sleep(0.5)
+                continue
+            break
+        for _pid in sorted(new_pids):
+            if _pid != known_pid and _has_visible_top_level_window(_pid) is True:
+                spared.add(_pid)
+                continue
+            _kill_process_tree(_pid)
+            killed.add(_pid)
+        time.sleep(0.5)
+    return len(killed)
+
+
+def _configure_probe_word(word) -> None:
+    """把探针启动的 Word 实例设为静默无事件模式，减少退出阻塞。"""
+    word.Visible = False
+    word.DisplayAlerts = 0
+    for attr, val in (
+        ("ScreenUpdating", False),
+        ("EnableEvents", False),
+        ("AutomationSecurity", 3),
+    ):
+        try:
+            setattr(word, attr, val)
+        except Exception:
+            pass
+
+
+def _run_dispatch_probe(
+    on_pid: Optional[Callable[[int], None]] = None,
+    on_ready: Optional[Callable[[str], None]] = None,
+) -> tuple:
+    """执行一次 Word ``DispatchEx`` 探测并尽量安静退出。
+
+    Returns:
+        ``(success, ready, version, error)`` 四元组。``ready`` 在成功拿到
+        ``Word.Application`` 并读取版本后立即置为 ``True``，防止 ``Quit()``
+        被外部加载项或文档恢复卡住时误判为未安装 Word。
+    """
     word = None
     word_pid = None
+    ready = False
+    version = ""
+    com_initialized = False
     try:
+        try:
+            import pythoncom
+
+            pythoncom.CoInitialize()
+            com_initialized = True
+        except Exception:
+            pass
         import win32com.client
 
         pids_before = _get_winword_pids()
         word = win32com.client.DispatchEx("Word.Application")
         word_pid = _extract_word_pid(word, pids_before)
-        if word_pid:
-            result_queue.put(("pid", word_pid))
-        word.Visible = False
-        word.DisplayAlerts = 0
-        try:
-            word.AutomationSecurity = 3
-        except Exception:
-            pass
+        if word_pid and on_pid is not None:
+            on_pid(int(word_pid))
+
+        _configure_probe_word(word)
         try:
             version = str(word.Version)
         except Exception:
             version = ""
+        ready = True
+        if on_ready is not None:
+            on_ready(version)
+
+        try:
+            word.NormalTemplate.Saved = True
+        except Exception:
+            pass
         word.Quit(SaveChanges=False)
         word = None
-        result_queue.put(("result", True, version))
-    except Exception:
-        result_queue.put(("result", False, ""))
+        return True, True, version, ""
+    except Exception as exc:  # noqa: BLE001 - 探测异常按失败返回，由上层诊断
+        detail = "{0}: {1}".format(type(exc).__name__, str(exc)[:200])
+        return False, ready, version, detail
     finally:
         if word is not None:
+            try:
+                word.NormalTemplate.Saved = True
+            except Exception:
+                pass
             try:
                 word.Quit(SaveChanges=False)
             except Exception:
                 _kill_process_tree(word_pid)
+        if com_initialized:
+            try:
+                import pythoncom
+
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+
+
+def _dispatch_check_worker(result_queue) -> None:
+    """子进程内执行 Word DispatchEx，确保父进程可以施加真实超时。"""
+
+    def _on_pid(pid: int) -> None:
+        result_queue.put(("pid", pid))
+
+    def _on_ready(version: str) -> None:
+        # 拿到版本即报告就绪，后续 Quit 卡住不误判为未安装 Word。
+        result_queue.put(("ready", True, version))
+
+    success, _ready, version, detail = _run_dispatch_probe(
+        on_pid=_on_pid,
+        on_ready=_on_ready,
+    )
+    if success:
+        result_queue.put(("result", True, version))
+    else:
+        result_queue.put(("result", False, version, detail))
 
 
 def _dispatch_check_threaded(timeout_seconds: float = 10.0) -> tuple:
@@ -274,54 +468,30 @@ def _dispatch_check_threaded(timeout_seconds: float = 10.0) -> tuple:
     用于 PyInstaller 冻结环境（排除了 multiprocessing 避免触发安全软件拦截）
     或系统限制 spawn 子进程时的轻量物理探针，同样施加真实超时并负责清理。
     """
-    import threading
-
-    res = {"success": False, "version": ""}
+    _set_dispatch_detail("", "")
+    baseline_pids = _get_winword_pids()
+    res = {"success": False, "ready": False, "version": "", "error": ""}
     holder = {"pid": None}
 
+    def _on_pid(pid: int) -> None:
+        holder["pid"] = pid
+
+    def _on_ready(version: str) -> None:
+        res["ready"] = True
+        res["version"] = str(version)
+
     def _worker() -> None:
-        word = None
-        try:
-            try:
-                import pythoncom
-
-                pythoncom.CoInitialize()
-            except Exception:
-                pass
-            import win32com.client
-
-            pids_before = _get_winword_pids()
-            word = win32com.client.DispatchEx("Word.Application")
-            word_pid = _extract_word_pid(word, pids_before)
-            holder["pid"] = word_pid
-
-            word.Visible = False
-            word.DisplayAlerts = 0
-            try:
-                word.AutomationSecurity = 3
-            except Exception:
-                pass
-            try:
-                res["version"] = str(word.Version)
-            except Exception:
-                res["version"] = ""
-            word.Quit(SaveChanges=False)
-            word = None
-            res["success"] = True
-        except Exception:
-            res["success"] = False
-        finally:
-            if word is not None:
-                try:
-                    word.Quit(SaveChanges=False)
-                except Exception:
-                    _kill_process_tree(holder.get("pid"))
-            try:
-                import pythoncom
-
-                pythoncom.CoUninitialize()
-            except Exception:
-                pass
+        success, ready, version, detail = _run_dispatch_probe(
+            on_pid=_on_pid,
+            on_ready=_on_ready,
+        )
+        res["success"] = bool(success)
+        if ready:
+            res["ready"] = True
+        if version:
+            res["version"] = str(version)
+        if detail:
+            res["error"] = str(detail)
 
     thread = threading.Thread(
         target=_worker, name="doc-tool-word-check-thread", daemon=True
@@ -332,9 +502,57 @@ def _dispatch_check_threaded(timeout_seconds: float = 10.0) -> tuple:
     if thread.is_alive():
         _kill_process_tree(holder.get("pid"))
         thread.join(2.0)
+        _sweep_new_word_pids(baseline_pids, known_pid=holder.get("pid"))
+        if res["ready"]:
+            logger.warning(
+                "Word COM 线程探针已就绪但退出超时（version=%s）",
+                res["version"],
+            )
+            return True, str(res["version"])
+        _set_dispatch_detail(
+            "timeout",
+            "Word COM 探测超过 {0:.0f} 秒未响应".format(timeout_seconds),
+        )
+        logger.warning("Word COM 线程探针超时（timeout=%.1fs）", timeout_seconds)
         return False, ""
 
-    return bool(res["success"]), str(res["version"])
+    _sweep_new_word_pids(baseline_pids, known_pid=holder.get("pid"))
+    if res["success"]:
+        return True, str(res["version"])
+    if res["ready"]:
+        logger.warning(
+            "Word COM 线程探针已就绪但退出异常（version=%s, detail=%s）",
+            res["version"],
+            res["error"],
+        )
+        return True, str(res["version"])
+    if res["error"]:
+        _set_dispatch_detail("com_error", res["error"])
+        logger.warning("Word COM 线程探针失败: %s", res["error"])
+    return False, ""
+
+
+def _parse_worker_messages(
+    messages: list,
+    *,
+    word_pid: Optional[int] = None,
+    ready_version: Optional[str] = None,
+    final_result: Optional[tuple] = None,
+) -> tuple:
+    for message in messages:
+        if not message:
+            continue
+        kind = message[0]
+        if kind == "pid" and len(message) > 1 and message[1]:
+            word_pid = int(message[1])
+        elif kind == "ready":
+            ready_version = str(message[2]) if len(message) > 2 else ""
+        elif kind == "result":
+            ok = bool(message[1]) if len(message) > 1 else False
+            ver = str(message[2]) if len(message) > 2 else ""
+            err = str(message[3]) if len(message) > 3 else ""
+            final_result = (ok, ver, err)
+    return word_pid, ready_version, final_result
 
 
 def check_word_dispatchable(timeout_seconds: float = 10.0) -> tuple:
@@ -344,6 +562,7 @@ def check_word_dispatchable(timeout_seconds: float = 10.0) -> tuple:
         (success: bool, version: str)：成功启动并退出时返回 (True, 版本字符串)；
         失败时返回 (False, "")。
     """
+    _set_dispatch_detail("", "")
     if not check_pywin32():
         return False, ""
 
@@ -368,63 +587,110 @@ def check_word_dispatchable(timeout_seconds: float = 10.0) -> tuple:
     # 否则每次探测超时都会在系统里留下一个孤儿 WINWORD。
     baseline_pids = _get_winword_pids()
     word_pid = None
-    try:
-        process.start()
-        process.join(timeout_seconds)
-        messages = []
-        # multiprocessing.Queue may still be flushing just after the child
-        # exits.  Keep the wait bounded, but do not let get_nowait() turn that
-        # small race into a false negative.
-        queue_wait = 0.05 if process.is_alive() else 0.2
+    ready_version = None
+    final_result = None
+
+    def _drain_queue(initial_wait: float) -> list:
+        drained = []
+        wait = initial_wait
         while True:
             try:
-                messages.append(result_queue.get(timeout=queue_wait))
-                queue_wait = 0.01
+                drained.append(result_queue.get(timeout=wait))
+                wait = 0.01
             except (queue.Empty, EOFError):
                 # 子进程被强杀/崩溃导致管道关闭时 get 抛 EOFError，与超时同等
                 # 视为"无更多消息"，不能让异常穿透 check_word_available 破坏
                 # run_pipeline 的不抛异常契约。
                 break
-        for message in messages:
-            if message and message[0] == "pid":
-                word_pid = int(message[1])
+        return drained
 
-        def _sweep_new_word() -> int:
-            """清理本次探测**新增**的 Word 进程（绝不动用户已打开的 Word）。
-
-            冷启动时 Word 进程的创建**可能晚于子进程被杀的时刻**（实测：杀完立刻
-            清扫仍会漏掉 3 个），因此这里等待并重复清扫若干轮，直到不再出现新增
-            进程或达到上限。返回最终清理掉的进程数。
-            """
-            killed: set = set()
-            for _round in range(5):
-                new_pids = _get_winword_pids() - baseline_pids - killed
-                if not new_pids:
-                    if _round == 0:
-                        # 首轮就没有新增，仍给一次短等待，避免创建更晚时漏掉。
-                        time.sleep(0.5)
-                        continue
-                    break
-                for _pid in sorted(new_pids):
-                    _kill_process_tree(_pid)
-                    killed.add(_pid)
-                time.sleep(0.5)
-            return len(killed)
+    try:
+        process.start()
+        process.join(timeout_seconds)
+        # multiprocessing.Queue may still be flushing just after the child
+        # exits.  Keep the wait bounded, but do not let get_nowait() turn that
+        # small race into a false negative.
+        messages = _drain_queue(0.05 if process.is_alive() else 0.2)
+        word_pid, ready_version, final_result = _parse_worker_messages(
+            messages,
+            word_pid=word_pid,
+            ready_version=ready_version,
+            final_result=final_result,
+        )
 
         if process.is_alive():
             # 超时：子进程来不及 Quit，按本次专用进程归属强杀（含其 Word 子进程）。
             _kill_process_tree(word_pid)
             _kill_process_tree(process.pid)
             process.join(2)
+            extra = _drain_queue(0.05)
+            if extra:
+                word_pid, ready_version, final_result = _parse_worker_messages(
+                    extra,
+                    word_pid=word_pid,
+                    ready_version=ready_version,
+                    final_result=final_result,
+                )
+            _sweep_new_word_pids(baseline_pids, known_pid=word_pid)
+            if final_result is not None and final_result[0]:
+                return True, str(final_result[1] or ready_version or "")
+            if ready_version is not None:
+                logger.warning(
+                    "Word COM 子进程探针已就绪但退出超时（pid=%s, version=%s）",
+                    word_pid,
+                    ready_version,
+                )
+                return True, str(ready_version)
+            _set_dispatch_detail(
+                "timeout",
+                "Word COM 探测超过 {0:.0f} 秒未响应".format(timeout_seconds),
+            )
+            logger.warning(
+                "Word COM 子进程探针超时（timeout=%.1fs, pid=%s）",
+                timeout_seconds,
+                word_pid,
+            )
+            return False, ""
+
+        exitcode = getattr(process, "exitcode", 0)
+        if not messages and exitcode not in (0, None):
+            # spawn 启动本身失败（如 <stdin> 或受限环境）时自动回退线程探针。
+            _sweep_new_word_pids(baseline_pids, known_pid=word_pid)
+            logger.warning(
+                "Word COM 探测子进程异常退出（exitcode=%s），回退到线程探针",
+                exitcode,
+            )
+            return _dispatch_check_threaded(timeout_seconds)
 
         # worker 的 Quit 是异步的：成功路径同样可能短暂残留本次探测的 Word 进程，
         # 因此无论成败都只清扫「本次探测新增」的进程（baseline 内的用户 Word 绝不动）。
-        for message in reversed(messages):
-            if message and message[0] == "result":
-                success_now = bool(message[1])
-                _sweep_new_word()
-                return success_now, str(message[2])
-        _sweep_new_word()
+        _sweep_new_word_pids(baseline_pids, known_pid=word_pid)
+        if final_result is not None:
+            success_now, ver_now, err_detail = final_result
+            if success_now:
+                return True, str(ver_now)
+            if ready_version is not None:
+                logger.warning(
+                    "Word COM 子进程探针已就绪但退出异常（version=%s, detail=%s）",
+                    ready_version,
+                    err_detail,
+                )
+                return True, str(ready_version)
+            if err_detail:
+                _set_dispatch_detail("com_error", err_detail)
+                logger.warning("Word COM 子进程探针失败: %s", err_detail)
+            return False, ""
+        if ready_version is not None:
+            logger.warning(
+                "Word COM 子进程探针已就绪但未收到退出确认（version=%s）",
+                ready_version,
+            )
+            return True, str(ready_version)
+        _set_dispatch_detail(
+            "worker_crash",
+            "探测子进程未返回结果（exitcode={0}）".format(exitcode),
+        )
+        logger.warning("Word COM 探测子进程未返回结果（exitcode=%s）", exitcode)
         return False, ""
     except (OSError, RuntimeError):
         if process.is_alive():
@@ -433,6 +699,32 @@ def check_word_dispatchable(timeout_seconds: float = 10.0) -> tuple:
         return _dispatch_check_threaded(timeout_seconds)
     finally:
         result_queue.close()
+
+
+def _format_dispatch_failure_reason(
+    detail_kind: str,
+    detail_msg: str,
+    clsid: Optional[str],
+    timeout_seconds: float,
+) -> str:
+    is_ms_clsid = bool(clsid) and str(clsid).strip().upper() == MS_WORD_CLSID.upper()
+    if detail_kind == "timeout" and is_ms_clsid:
+        return (
+            "Word COM 启动探测超时（{0:.0f} 秒内未响应，可能受冷启动、安全/加密插件或"
+            " Word 文档恢复影响）；建议重试导出，或手动打开一次 Word 清理恢复面板。".format(
+                timeout_seconds
+            )
+        )
+    if detail_kind == "com_error" and detail_msg:
+        return "Word COM 启动失败（{0}），请确认 Microsoft Word 可正常启动。".format(
+            detail_msg
+        )
+    if detail_kind == "timeout":
+        return (
+            "Word COM 启动探测超时（{0:.0f} 秒内未响应），"
+            "请确认 Microsoft Word 已正确安装且未弹窗阻塞。".format(timeout_seconds)
+        )
+    return "Word COM 启动失败，请确认 Microsoft Word 已正确安装。"
 
 
 def check_word_available(
@@ -478,27 +770,54 @@ def check_word_available(
         deadline = time.monotonic() + dispatch_timeout_seconds
         success = False
         version = ""
-        first_attempt = True
-        while time.monotonic() < deadline:
+        attempts = 0
+        last_kind = ""
+        last_detail = ""
+        while time.monotonic() < deadline and attempts < 2:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             # 冷启动时首次 Word COM Dispatch 实测可能耗时 5～50+ 秒
-            # （analysis/v40/probe_word2.py）：**首次尝试必须独占剩余预算**，
-            # 否则每次都在冷启动未完成时被杀进程重来，整条重试链必然全失败。
-            budget = remaining if first_attempt else max(1.0, remaining / 2.0)
-            first_attempt = False
+            # （analysis/v40/probe_word2.py）：短预算下首次尝试独占全部预算；
+            # 若总预算充足（> 50s），首次封顶 45s 以便偶发超时后仍可立刻重试。
+            budget = (
+                min(remaining, 45.0)
+                if (attempts == 0 and remaining > 50.0)
+                else remaining
+            )
+            attempts += 1
             success, version = check_word_dispatchable(
                 timeout_seconds=max(1.0, budget)
             )
             if success:
+                _set_dispatch_detail("", "")
+                break
+            k, d = _get_dispatch_detail()
+            if k:
+                last_kind, last_detail = k, d
+            if attempts >= 2 or time.monotonic() >= deadline:
                 break
             # 首次失败不立即返回，给一次重试机会（COM 启动竞争）
             time.sleep(0.2)
         report.version = version
         report.word_dispatchable = bool(success)
         if not success:
-            reasons.append("Word COM 启动失败，请确认 Microsoft Word 已正确安装。")
+            detail_kind, detail_msg = _get_dispatch_detail()
+            if not detail_kind and last_kind:
+                detail_kind, detail_msg = last_kind, last_detail
+            clsid = word_progid_clsid()
+            logger.warning(
+                "Word 可用性探测失败: kind=%s clsid=%s timeout=%.1fs detail=%s",
+                detail_kind or "unknown",
+                clsid or "",
+                dispatch_timeout_seconds,
+                detail_msg,
+            )
+            reasons.append(
+                _format_dispatch_failure_reason(
+                    detail_kind, detail_msg, clsid, dispatch_timeout_seconds
+                )
+            )
     else:
         # 静态检查模式或前置条件不满足：不实际启动 Word
         report.word_dispatchable = False

@@ -985,8 +985,10 @@ def _project_export_command(args) -> int:
 
         manifest = ProjectManifest.load(project)
         paths = ProjectPaths(project)
-        reserved_props = read_template_reserved_properties(paths.template_docx) if paths.template_docx.is_file() else {}
-        props = inspect_document_properties(paths.template_docx) if paths.template_docx.is_file() else {}
+        arg_tpl = (getattr(args, "template", None) or "").strip()
+        tpl_path = Path(arg_tpl) if arg_tpl else paths.resolve(manifest.relative_template_docx())
+        reserved_props = read_template_reserved_properties(tpl_path) if tpl_path.is_file() else {}
+        props = inspect_document_properties(tpl_path) if tpl_path.is_file() else {}
         rev_md = paths.resolve(manifest.relative_content_root()) / "_revision_record.md"
         rev_ver = document_version_from_record(rev_md) if rev_md.is_file() else None
 
@@ -1017,18 +1019,22 @@ def _project_export_command(args) -> int:
 
     _m = ProjectManifest.load(project)
     _p = ProjectPaths(project)
-    available_props = inspect_document_properties(_p.template_docx) if _p.template_docx.is_file() else {}
+    _arg_tpl = (getattr(args, "template", None) or "").strip()
+    _tpl_path = Path(_arg_tpl) if _arg_tpl else _p.resolve(_m.relative_template_docx())
+    available_props = inspect_document_properties(_tpl_path) if _tpl_path.is_file() else {}
 
     for item in (getattr(args, "properties", []) or []):
         if "=" in item:
             key, val = item.split("=", 1)
             key = key.strip()
             val = val.strip()
-            if not key.startswith("custom:") and not key.startswith("core:"):
+            if not key.startswith(("custom:", "core:", "app:")):
                 if ("custom:" + key) in available_props:
                     key = "custom:" + key
                 elif ("core:" + key) in available_props:
                     key = "core:" + key
+                elif ("app:" + key) in available_props:
+                    key = "app:" + key
                 else:
                     # 尝试按 label 匹配
                     matched_key = None

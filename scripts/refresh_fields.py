@@ -405,6 +405,10 @@ def refresh_worker(
         if word is not None:
             _report_stage(STAGE_QUIT, "退出 Word")
             try:
+                word.NormalTemplate.Saved = True
+            except Exception:
+                pass
+            try:
                 word.Quit(SaveChanges=False)
             except Exception:
                 _kill_process_tree(word_pid)

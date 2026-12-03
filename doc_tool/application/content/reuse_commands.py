@@ -111,16 +111,15 @@ class ProjectReuseContext:
 def discover_chapters(content_root) -> List[str]:
     """按相对路径扫描章节 Markdown，跳过项目内部文件。
 
-    与 ``effective_snapshot``/``reimport`` 同一口径跳过 ``_revision_record.md``
-    这类下划线前缀的内部 Markdown（修订记录不是章节），避免解析报告把内部文件
-    当成待解析正文。
+    与 ``effective_snapshot`` 同一口径跳过 ``_revision_record.md`` 等下划线内部文件
+    及同时拥有子节的父目录 ``_index.md``；仅含 ``_index.md`` 的独立章节目录仍会纳入。
     """
     root = Path(content_root)
     if not root.is_dir():
         return []
     from doc_tool.domain.content_index import path_natural_sort_key
 
-    found: List[str] = []
+    candidates: List[str] = []
     for path in sorted(
         root.rglob("*.md"), key=lambda item: path_natural_sort_key(item.as_posix())
     ):
@@ -131,9 +130,24 @@ def discover_chapters(content_root) -> List[str]:
         if any(part.startswith(".") for part in parts):
             continue
         name = parts[-1]
-        if name.startswith("_") or name.startswith("~$"):
+        if name.startswith("~$"):
             continue
-        found.append(relative)
+        if name.startswith("_") and name.lower() != "_index.md":
+            continue
+        candidates.append(relative)
+
+    found: List[str] = []
+    for relative in candidates:
+        if Path(relative).name.lower() != "_index.md":
+            found.append(relative)
+            continue
+        parent = Path(relative).parent.as_posix()
+        has_children = any(
+            other != relative and (True if parent == "." else other.startswith(parent + "/"))
+            for other in candidates
+        )
+        if not has_children:
+            found.append(relative)
     return found
 
 

@@ -215,38 +215,14 @@ def _export_chapter_sort_key(rel_path: str):
     return tuple(key_parts)
 
 
-def discover_chapters(
-    content_root: Path,
-    *,
-    include_indexes: bool = False,
-) -> List[Tuple[str, Path]]:
-    """按项目既有顺序列出章节文件（相对 contentRoot 的 POSIX 路径）。
-
-    默认忽略 ``_index.md``（兼容既有调用方）；设置 ``include_indexes=True`` 时
-    纳入父章节 ``_index.md`` 并保证其排在同目录子节之前。
-    """
-    from doc_tool.application.content.index import ContentIndexService
-
-    service = ContentIndexService(Path(content_root))
-    found: List[Tuple[str, Path]] = []
-    ignored = {"_revision_record.md", "_meta.yml"} if include_indexes else _IGNORED_FILES
-    for rel_path, path in service.discover_files():
-        if Path(rel_path).name in ignored:
-            continue
-        if Path(rel_path).suffix.lower() != ".md":
-            continue
-        found.append((rel_path, Path(path)))
-    if include_indexes:
-        found.sort(key=lambda item: _export_chapter_sort_key(item[0]))
-    return found
-
-
 def _declared_chapter_rank(rel_path: str, declared: Sequence[str]) -> Optional[int]:
     if not declared:
         return None
     norm_rel = str(rel_path or "").replace("\\", "/").strip("/")
     no_ext = norm_rel[:-3] if norm_rel.lower().endswith(".md") else norm_rel
     first_seg = no_ext.split("/", 1)[0]
+    is_index = Path(norm_rel).name.lower() == "_index.md"
+    parent_dir = norm_rel.rsplit("/", 1)[0] if "/" in norm_rel else ""
     for idx, raw in enumerate(declared):
         decl = str(raw or "").replace("\\", "/").strip().strip("/")
         if not decl:
@@ -258,18 +234,26 @@ def _declared_chapter_rank(rel_path: str, declared: Sequence[str]) -> Optional[i
             return idx
         if "/" not in decl and first_seg == decl_no_ext:
             return idx
+    if is_index and parent_dir:
+        # 父章节 _index.md 本身未单独列入 chapters，但其目录或子节已在清单声明时，
+        # 让它归属到所属章节最前方，避免在导出选择列表中落到末尾。
+        for idx, raw in enumerate(declared):
+            decl = str(raw or "").replace("\\", "/").strip().strip("/")
+            if not decl:
+                continue
+            decl_no_ext = decl[:-3] if decl.lower().endswith(".md") else decl
+            if decl_no_ext == parent_dir or decl_no_ext.startswith(parent_dir + "/"):
+                return idx
     return None
 
 
-def discover_export_chapters(
-    content_root: Path,
-    *,
+def _sort_chapters_with_manifest(
+    items: List[Tuple[str, Path]],
     manifest: Optional[ProjectManifest] = None,
 ) -> List[Tuple[str, Path]]:
-    """列出可勾选导出的章节（含独立父章节 ``_index.md``），并尊重清单章节顺序。"""
-    items = discover_chapters(content_root, include_indexes=True)
     declared = list(getattr(manifest, "chapters", None) or [])
     if not declared:
+        items.sort(key=lambda item: _export_chapter_sort_key(item[0]))
         return items
     max_rank = len(declared)
     items.sort(
@@ -285,13 +269,97 @@ def discover_export_chapters(
     return items
 
 
+def discover_chapters(
+    content_root: Path,
+    *,
+    include_indexes: bool = False,
+    manifest: Optional[ProjectManifest] = None,
+) -> List[Tuple[str, Path]]:
+    """按项目既有顺序列出章节文件（相对 contentRoot 的 POSIX 路径）。
+
+    默认忽略同时拥有子节文件的父目录 ``_index.md``（兼容既有调用方）；
+    对于仅含 ``_index.md``（无任何子节文件）的独立章节目录仍会纳入，避免整章被漏掉。
+    设置 ``include_indexes=True`` 时纳入全部 ``_index.md`` 并保证其排在同目录子节之前。
+    """
+    from doc_tool.application.content.index import ContentIndexService
+
+    service = ContentIndexService(Path(content_root))
+    ignored_base = {"_revision_record.md", "_meta.yml"}
+    candidates: List[Tuple[str, Path]] = []
+    for rel_path, path in service.discover_files():
+        if Path(rel_path).name in ignored_base:
+            continue
+        if Path(rel_path).suffix.lower() != ".md":
+            continue
+        candidates.append((rel_path, Path(path)))
+
+    if include_indexes:
+        found = candidates
+    else:
+        all_rels = [rel for rel, _ in candidates]
+        found = []
+        for rel_path, path in candidates:
+            if Path(rel_path).name.lower() != "_index.md":
+                found.append((rel_path, path))
+                continue
+            parent = Path(rel_path).parent.as_posix()
+            has_children = any(
+                other != rel_path and (True if parent == "." else other.startswith(parent + "/"))
+                for other in all_rels
+            )
+            if not has_children:
+                found.append((rel_path, path))
+
+    return _sort_chapters_with_manifest(found, manifest=manifest)
+
+
+def discover_export_chapters(
+    content_root: Path,
+    *,
+    manifest: Optional[ProjectManifest] = None,
+) -> List[Tuple[str, Path]]:
+    """列出可勾选导出的章节（含独立父章节 ``_index.md``），并尊重清单章节顺序。"""
+    return discover_chapters(content_root, include_indexes=True, manifest=manifest)
+
+
+def discover_scope_chapters(
+    content_root: Path,
+    scope: Optional[ExportScope] = None,
+    *,
+    manifest: Optional[ProjectManifest] = None,
+) -> List[Tuple[str, Path]]:
+    """按导出范围类型列出候选章节。
+
+    - ``SCOPE_CHAPTERS``：纳入全部可勾选章节（含全部 ``_index.md``）；
+    - ``SCOPE_CURRENT_CHAPTER``：默认使用常规章节清单；当当前章本身是父目录的
+      ``_index.md``（且存在同级子节）时回退全量导出清单，避免因未命中而静默回退整份；
+    - ``SCOPE_PROJECT``：返回常规章节（含仅含 ``_index.md`` 的独立章节），并按清单顺序排列。
+    """
+    effective_scope = scope or ExportScope()
+    if effective_scope.kind == SCOPE_CHAPTERS:
+        return discover_export_chapters(content_root, manifest=manifest)
+    chapters = discover_chapters(content_root, manifest=manifest)
+    if effective_scope.kind == SCOPE_CURRENT_CHAPTER and effective_scope.current:
+        if not any(rel == effective_scope.current for rel, _ in chapters):
+            export_chapters = discover_export_chapters(content_root, manifest=manifest)
+            if any(rel == effective_scope.current for rel, _ in export_chapters):
+                return export_chapters
+    return chapters
+
+
 def count_unsaved(content_root: Path, buffer_texts: Dict[str, str]) -> List[str]:
     """返回与磁盘内容不一致的章节相对路径（不写回、不清脏）。"""
     unsaved: List[str] = []
-    paths = discover_chapters(content_root) + [
+    seen = set()
+    paths: List[Tuple[str, Path]] = []
+    for rel_path, path in discover_chapters(content_root) + [
         (path.relative_to(content_root).as_posix(), path)
         for path in sorted(content_root.rglob("_index.md"))
-    ]
+    ]:
+        if rel_path in seen:
+            continue
+        seen.add(rel_path)
+        paths.append((rel_path, path))
     for rel_path, path in paths:
         text = (buffer_texts or {}).get(rel_path)
         if text is None:
@@ -625,10 +693,7 @@ def capture_snapshot(
     if variant_id:
         variant_texts = _variant_texts(project_root, variant_id, snapshot, manifest)
 
-    if effective_scope.kind == SCOPE_CHAPTERS:
-        chapters = discover_export_chapters(content_root, manifest=manifest)
-    else:
-        chapters = discover_chapters(content_root)
+    chapters = discover_scope_chapters(content_root, effective_scope, manifest=manifest)
     selected, omitted = _select_chapters(chapters, effective_scope)
     snapshot.omittedChapters = omitted
 
@@ -830,6 +895,21 @@ def _hash_resources(
     return hashes, missing
 
 
+def _extract_source_numbering(candidates: Sequence[Path]) -> Optional[bytes]:
+    """从项目原模板或源 DOCX 提取 ``word/numbering.xml``，供跨模板导出补齐列表定义。"""
+    from doc_tool.domain.ooxml import OOXMLSecurityError, read_docx_package
+
+    for candidate in candidates:
+        if not candidate or not candidate.is_file():
+            continue
+        try:
+            with read_docx_package(candidate) as pkg:
+                return pkg.read("word/numbering.xml")
+        except (OSError, KeyError, OOXMLSecurityError):
+            continue
+    return None
+
+
 def _file_hash(path: Path) -> str:
     from doc_tool.application.intake_contract import sha256_file
 
@@ -961,6 +1041,34 @@ def _materialize(
                 shutil.copy2(str(chosen_tpl), str(target_tpl))
         else:
             shutil.copy2(str(chosen_tpl), str(target_tpl))
+        try:
+            from doc_tool.application.export_template import ensure_template_heading_styles
+
+            ensured_headings, synthesized_levels = ensure_template_heading_styles(
+                target_tpl,
+                heading_styles=dict(snapshot.headingStyles or manifest.headingStyles or {}),
+                body_style=snapshot.bodyStyle or manifest.bodyStyle or "",
+            )
+            if synthesized_levels:
+                snapshot.headingStyles = dict(ensured_headings)
+                snapshot.templateSelection.heading_styles = dict(ensured_headings)
+                note = "模板未定义 {0} 级标题样式，已按相近标题格式自动补齐内置标题样式。".format(
+                    "、".join(str(lvl) for lvl in synthesized_levels)
+                )
+                snapshot.styleAdjustments = [
+                    item for item in snapshot.styleAdjustments
+                    if "缺失层级沿用相邻标题样式" not in item
+                ]
+                if note not in snapshot.styleAdjustments:
+                    snapshot.styleAdjustments.append(note)
+                snapshot.warnings = [
+                    item for item in snapshot.warnings
+                    if "缺失层级沿用相邻标题样式" not in item
+                ]
+                if note not in snapshot.warnings:
+                    snapshot.warnings.append(note)
+        except Exception:  # noqa: BLE001 - 兼容极简测试占位模板文件
+            pass
     if snapshot.templateSelection.is_project_default:
         source_docx = paths.resolve(manifest.relative_source_docx())
         try:
@@ -975,13 +1083,23 @@ def _materialize(
             encoding="utf-8",
             newline="\n",
         )
+        source_numbering = _extract_source_numbering(
+            [
+                paths.resolve(manifest.relative_template_docx()),
+                paths.resolve(manifest.relative_source_docx()),
+            ]
+        )
+        if source_numbering:
+            (root / ".source-numbering.xml").write_bytes(source_numbering)
 
     merge_policy = dict(getattr(manifest, "mergePolicy", {}) or {})
     if snapshot.scope.kind != SCOPE_PROJECT:
         # 勾选部分章节或当前章时按原编号结构树构建与校验，避免因跳过前置章节报序号断层。
         merge_policy["renumberMode"] = "preserve"
 
-    # 快照清单：章节顺序固定为本次范围，源项目清单不被修改。
+    # 快照清单：保持源清单的章节顺序声明；不能把仅含非 _index.md 子节的
+    # snapshot.chapters 写入 chapters，否则仅含 _index.md 的独立章节在构建时会
+    # 失去 chapterOrder 匹配而被全部推到文末。
     snapshot_manifest = ProjectManifest(
         documentType=manifest.documentType,
         documentNo=manifest.documentNo,
@@ -1000,7 +1118,7 @@ def _materialize(
         headingStyles=dict(snapshot.headingStyles or manifest.headingStyles or {}),
         bodyStyle=snapshot.bodyStyle or manifest.bodyStyle,
         documentKind=manifest.documentKind,
-        chapters=[item.rel_path for item in snapshot.chapters],
+        chapters=list(getattr(manifest, "chapters", None) or []),
         variables=dict(manifest.variables or {}),
         standardPack=dict(manifest.standardPack or {}),
         qualitySource=manifest.qualitySource,
@@ -1104,6 +1222,6 @@ def mark_source_updated(snapshot: EffectiveSnapshot) -> bool:
 
 __all__ = [
     "SNAPSHOT_PARSE_VERSION", "SnapshotChapter", "EffectiveSnapshot",
-    "discover_chapters", "discover_export_chapters", "count_unsaved", "collect_resource_paths",
+    "discover_chapters", "discover_export_chapters", "discover_scope_chapters", "count_unsaved", "collect_resource_paths",
     "capture_snapshot", "snapshot_cache_key", "refresh_assets", "mark_source_updated",
 ]

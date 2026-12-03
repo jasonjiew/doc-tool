@@ -646,7 +646,7 @@ def run_pipeline(
         if not report.available and word_available is not True:
             # 首次探测失败可能是临时占用/慢启动：用更长超时重试一次再判定不可用。
             retry_state.append(True)
-            report = check_word_available(dispatch_check=True, dispatch_timeout_seconds=30.0)
+            report = check_word_available(dispatch_check=True, dispatch_timeout_seconds=60.0)
         if not report.available:
             err = WordNotAvailableError(
                 user_message="Microsoft Word 不可用：{0}".format(

@@ -20,6 +20,7 @@ import posixpath
 import re
 import shutil
 import tempfile
+import zipfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
@@ -45,6 +46,7 @@ from doc_tool.application.template_sample import TemplateChangePlan, plan_templa
 from doc_tool.domain.cancellation import CancellationToken
 from doc_tool.domain.ooxml import (
     OOXMLSecurityError,
+    ensure_heading_styles_xml,
     parse_xml_safe,
     read_docx_package,
     resolve_heading_styles_from_xml,
@@ -634,6 +636,7 @@ def generate_derived_template(
         cancel_token.check_cancel()
 
     try:
+        ensure_template_heading_styles(target, body_style=meta.body_style)
         tpl_styles, verify_warnings = verify_generated_template(target)
     except Exception:
         target.unlink(missing_ok=True)
@@ -698,6 +701,63 @@ def save_derived_template(
         tmp_path.unlink(missing_ok=True)
         raise
     return dst.resolve()
+
+
+def ensure_template_heading_styles(
+    template_docx: Union[str, Path],
+    heading_styles: Optional[Dict[int, str]] = None,
+    *,
+    body_style: str = "",
+    max_level: int = 6,
+) -> Tuple[Dict[int, str], List[int]]:
+    """原子补齐模板 ``.docx`` 中缺失的深层标题样式及 ``numId=1`` 多级编号。"""
+    tpl = Path(template_docx)
+    with read_docx_package(tpl) as package:
+        names = set(package.names)
+        if "word/styles.xml" not in names:
+            return dict(heading_styles or {}), []
+        styles_xml = package.read("word/styles.xml")
+        numbering_xml = (
+            package.read("word/numbering.xml") if "word/numbering.xml" in names else None
+        )
+    new_styles, new_numbering, resolved, synthesized = ensure_heading_styles_xml(
+        styles_xml,
+        heading_styles,
+        numbering_xml=numbering_xml,
+        body_style=body_style,
+        max_level=max_level,
+    )
+    if not synthesized:
+        return resolved, []
+
+    replacements: Dict[str, bytes] = {"word/styles.xml": new_styles}
+    if new_numbering is not None and new_numbering != numbering_xml:
+        replacements["word/numbering.xml"] = new_numbering
+
+    tmp_handle = tempfile.NamedTemporaryFile(
+        prefix=".ensure-headings-",
+        suffix=".docx",
+        dir=str(tpl.parent),
+        delete=False,
+    )
+    tmp_path = Path(tmp_handle.name)
+    tmp_handle.close()
+    try:
+        with zipfile.ZipFile(str(tpl), "r") as zin, zipfile.ZipFile(
+            str(tmp_path), "w", zipfile.ZIP_DEFLATED
+        ) as zout:
+            for item in zin.infolist():
+                data = replacements.get(item.filename)
+                if data is None:
+                    data = zin.read(item.filename)
+                info = zipfile.ZipInfo(item.filename, date_time=item.date_time)
+                info.compress_type = item.compress_type or zipfile.ZIP_DEFLATED
+                zout.writestr(info, data)
+        os.replace(str(tmp_path), str(tpl))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return resolved, synthesized
 
 
 def analyze_template_style_compatibility(
