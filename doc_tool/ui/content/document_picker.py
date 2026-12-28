@@ -130,7 +130,7 @@ class DocumentPicker(SearchablePickerPopup):
         favorites = tuple(self._favorites)
         self.set_loading(True, "正在查找文档…")
         app = QApplication.instance()
-        worker = AsyncOperationWorker(_scan_documents, favorites, parent=app)
+        worker = AsyncOperationWorker(_scan_documents, favorites, parent=None)
         worker.sig_finished.connect(
             lambda choices: self._receive(generation, choices),
             Qt.ConnectionType.QueuedConnection,
@@ -139,7 +139,8 @@ class DocumentPicker(SearchablePickerPopup):
             lambda failure: self._receive(generation, None, str(failure)),
             Qt.ConnectionType.QueuedConnection,
         )
-        app.aboutToQuit.connect(worker.wait)
+        if app is not None:
+            app.aboutToQuit.connect(worker.wait)
         worker.finished.connect(worker.deleteLater)
         worker.start()
 

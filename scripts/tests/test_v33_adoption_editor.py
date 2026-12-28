@@ -64,6 +64,11 @@ class AdoptionEditorChainTests(unittest.TestCase):
         )
         window._project_summary = summary
         window._init_content_workspace(summary)
+        ws = window._content_workspace
+        ws._runner.join(10)
+        ws._poll_index()
+        self._app.processEvents()
+        self.assertTrue(ws.is_index_ready(), "后台索引应在超时前完成以解锁写权限")
         self.assertTrue(window._open_chapter_in_workspace(self.rel), "应能打开章节")
         return window
 

@@ -2650,10 +2650,11 @@ class MainWindow(QMainWindow):
             show_notice(None)
 
         app = QApplication.instance()
-        worker = AsyncOperationWorker(check, parent=app)
+        worker = AsyncOperationWorker(check, parent=None)
         worker.sig_finished.connect(show_notice, Qt.ConnectionType.QueuedConnection)
         worker.sig_error.connect(failed, Qt.ConnectionType.QueuedConnection)
-        app.aboutToQuit.connect(worker.wait)
+        if app is not None:
+            app.aboutToQuit.connect(worker.wait)
         worker.finished.connect(worker.deleteLater)
         worker.start()
 
@@ -2766,10 +2767,11 @@ class MainWindow(QMainWindow):
                 present(result)
             return
         app = QApplication.instance()
-        worker = AsyncOperationWorker(load, parent=app)
+        worker = AsyncOperationWorker(load, parent=None)
         worker.sig_finished.connect(present, Qt.ConnectionType.QueuedConnection)
         worker.sig_error.connect(failed, Qt.ConnectionType.QueuedConnection)
-        app.aboutToQuit.connect(worker.wait)
+        if app is not None:
+            app.aboutToQuit.connect(worker.wait)
         worker.finished.connect(worker.deleteLater)
         worker.start()
 
@@ -5014,6 +5016,11 @@ class MainWindow(QMainWindow):
                             break
             if editor is None:
                 continue
+            if hasattr(editor, "is_writable") and not editor.is_writable():
+                self._show_status_message(
+                    "正在建立索引或当前章节只读，暂不写入助手采纳结果：{0}".format(rel_path)
+                )
+                continue
             target = getattr(editor, "_editor", None) or editor
             if target is None or not hasattr(target, "textCursor"):
                 continue
@@ -5078,11 +5085,15 @@ class MainWindow(QMainWindow):
         workspace = getattr(self, "_content_workspace", None)
         tabs = getattr(workspace, "tabs_host", None)
         filled = False
+        skipped_readonly = False
         if tabs is not None:
             for rel_path in list(getattr(tabs, "open_rel_paths", lambda: [])()):
                 if not str(rel_path).endswith("_revision_record.md"):
                     continue
                 editor = tabs.editor_for(rel_path)
+                if editor is not None and hasattr(editor, "is_writable") and not editor.is_writable():
+                    skipped_readonly = True
+                    continue
                 target = getattr(editor, "_editor", None)
                 if target is None:
                     continue
@@ -5109,7 +5120,10 @@ class MainWindow(QMainWindow):
                     clipboard.setText(text)
             except Exception:  # noqa: BLE001 - 剪贴板不可用时仍给出文本
                 pass
-            self._show_status_message("修订记录未打开：摘要候选已复制到剪贴板，可粘贴后核对")
+            if skipped_readonly:
+                self._show_status_message("正在建立索引或修订记录只读：摘要候选已复制到剪贴板，可稍后粘贴")
+            else:
+                self._show_status_message("修订记录未打开：摘要候选已复制到剪贴板，可粘贴后核对")
 
     # --- CORE-F：统一出稿入口与结果直接动作 ---
 
@@ -7316,7 +7330,7 @@ class MainWindow(QMainWindow):
 
                 generation = self._branch_ui_generation
                 app = QApplication.instance()
-                worker = AsyncOperationWorker(ws._vcs.branches, parent=app)
+                worker = AsyncOperationWorker(ws._vcs.branches, parent=None)
 
                 def apply_result(result):
                     if (not self._closed and self._content_workspace is ws
@@ -7325,7 +7339,8 @@ class MainWindow(QMainWindow):
 
                 worker.sig_finished.connect(apply_result, Qt.ConnectionType.QueuedConnection)
                 worker.sig_error.connect(lambda exc: apply_result(([], str(exc))), Qt.ConnectionType.QueuedConnection)
-                app.aboutToQuit.connect(worker.wait)
+                if app is not None:
+                    app.aboutToQuit.connect(worker.wait)
                 worker.finished.connect(worker.deleteLater)
                 worker.start()
                 return
@@ -7452,10 +7467,11 @@ class MainWindow(QMainWindow):
                 self._update_git_branch_ui(branches)
 
         app = QApplication.instance()
-        worker = AsyncOperationWorker(read_branches, parent=app)
+        worker = AsyncOperationWorker(read_branches, parent=None)
         worker.sig_finished.connect(update_picker, Qt.ConnectionType.QueuedConnection)
         worker.sig_error.connect(lambda exc: update_picker((None, str(exc))), Qt.ConnectionType.QueuedConnection)
-        app.aboutToQuit.connect(worker.wait)
+        if app is not None:
+            app.aboutToQuit.connect(worker.wait)
         worker.finished.connect(worker.deleteLater)
         worker.start()
 

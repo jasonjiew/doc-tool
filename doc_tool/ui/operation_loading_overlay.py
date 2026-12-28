@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import atexit
 import time
 from typing import Any, Callable, Optional, TypeVar
 
@@ -51,6 +52,20 @@ T = TypeVar("T")
 _ACTIVE_WORKERS: set["AsyncOperationWorker"] = set()
 
 
+def _wait_active_workers(timeout_ms: int = 10000) -> None:
+    """退出前等待仍在运行的后台 QThread，避免 Qt 销毁运行中线程时崩溃。"""
+    for worker in list(_ACTIVE_WORKERS):
+        try:
+            if worker.isRunning():
+                worker.wait(timeout_ms)
+        except RuntimeError:
+            pass
+        _ACTIVE_WORKERS.discard(worker)
+
+
+atexit.register(_wait_active_workers)
+
+
 class AsyncOperationWorker(QThread):
     """通用后台异步操作工作线程。
 
@@ -73,6 +88,18 @@ class AsyncOperationWorker(QThread):
         self._task_fn = task_fn
         self._args = args
         self._kwargs = kwargs
+        self.finished.connect(self._untrack_worker)
+
+    def _untrack_worker(self) -> None:
+        _ACTIVE_WORKERS.discard(self)
+
+    def start(self, priority: QThread.Priority = QThread.Priority.InheritPriority) -> None:
+        _ACTIVE_WORKERS.add(self)
+        try:
+            super().start(priority)
+        except Exception:
+            _ACTIVE_WORKERS.discard(self)
+            raise
 
     def emit_progress(self, percent: int, text: str = "") -> None:
         """供 task_fn 回调发射进度。"""
