@@ -25,9 +25,9 @@
 - **发布门禁修复**：修正 `scripts/tests/test_review_comment_sync.py` 中 URL 拼接触发 `scan_leaks.py` 凭据启发式误报的问题，恢复净化公开源码导出扫描（`export_public_source.py --scan`）通过；
 - **渲染与比较边界**：修复 `reading.js` 多段提示块跨 `</p><p>` 误合并、`markRange` 空父元素保护与可选 `spans` 兜底及 `.reading-insert` 解包后节点归一化；修复 `document_review.py` 行内代码与缩进代码块中的注释误剥离，以及 Windows 路径 `.resolve()` 比较一致性；
 - **网页评审与批注一致性**：修复 `review_web.html` 中已解决批注标签未定义 CSS 变量 `--ok`（改为 `--success`）、跨快照轮询先改评论再拉 manifest 的状态错位、空 `comment_id` 误去重与初始折叠状态；修复 `comment_sync.py` 读取磁盘文件未剥离 UTF-8 BOM 导致哈希误报变更；加固 `lan_server.py` 拒绝布尔 `true` 绕过 `snapshot_version` 校验；
-- **桌面窗口与多窗口并发**：修复 `change_reader.py` 多章删除时恢复当前查看章节仍停留删除提示视图及 `jump` 状态残留；修复 `main_window.py` `changeEvent` 访问未初始化 `_project_summary` 的 `AttributeError`；修复 `project_service.py` `_save_recent_projects` 固定临时文件名导致多窗口/并发写入竞态（改为 PID + UUID 独立临时文件）。
+- **桌面窗口与多窗口并发**：修复 `change_reader.py` 多章删除时恢复当前查看章节仍停留删除提示视图及 `jump` 状态残留；修复 `main_window.py` `changeEvent` 访问未初始化 `_project_summary` 及 `_persist_workspace_session()` / `_on_theme_changed()` 轻量工作区桩对象属性访问异常；修复 `project_service.py` `_save_recent_projects` 固定临时文件名导致多窗口/并发写入竞态（改为 PID + UUID 独立临时文件）。
 
 ## 三、测试与工程验证
 
 - 在 `test_vcs_changes.py`、`test_review_comment_sync.py`、`test_markdown_fidelity_semantics.py`、`test_lan_review_server.py` 补充针对性回归用例；
-- 完成 28 个受影响及关联测试套件回归全部通过（覆盖渲染保真、改动比较、桌面阅读与编辑、多窗口隔离、局域网网页评审、批注同步、Word 文档域与品牌/打包一致性），`release_gate.py --public`、`export_public_source.py --scan`、`scan_leaks.py --strict`、`openspec validate --strict` 与 `git diff --check` 均通过。
+- 同步 `test_content_operations.py`（等待后台首轮基线完成）与 `test_gui_services.py`（精简首页文案与卡片标签断言），完成全部受影响及关联测试套件回归通过（覆盖渲染保真、改动比较、桌面阅读与编辑、多窗口隔离、局域网网页评审、批注同步、Word 文档域与品牌/打包一致性），`release_gate.py --public`、`export_public_source.py --scan`、`scan_leaks.py --strict`、`openspec validate --strict` 与 `git diff --check` 均通过。

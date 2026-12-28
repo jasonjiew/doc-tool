@@ -97,11 +97,10 @@ def generate_release_notes(
 
     lines.extend([
         "## 本版变更",
-        "- 稳定性与发布流水线修复（v3.0.9）：加固主窗口 `_persist_workspace_session()` 与 `_on_theme_changed()` 工作区属性防护，同步后台首轮基线与精简首页卡片回归断言，确保双端 CI 发布全绿。",
         "- 文档改动直接审查与阅读简化：新增桌面与局域网网页同源只读快照（固定 HEAD/可信基线、按章/块/表行精准定位与纯样式分离），首页原地打开最近项目并默认单栏阅读，支持跨章「上一处/下一处」核对与原位批注。",
         "- 桌面与网页共享离线渲染规则：抽离 `reading.js` / `reading.css` 统一注释与空段分隔、代理表边界、`<br>` 换行及代码保护，同步轻量预览边界与 Merge 应用图标。",
         "- 局域网网页评审与批注防漂移：发起/刷新统一走 `freeze_review()` 且不泄露历史原文，服务端校验 `snapshot_version` 与 `content_hash`（409 冲突保护），同文重复摘录转人工复核。",
-        "- Word 文档域保真与审查修复：统一 `document_fields.py` 保留封面/页眉页脚既有域并兼容 `DOCPROPERTY Pages`；修复公开发布凭据扫描误报、多段提示块嵌套、BOM 哈希错配、多章删除恢复、未初始化 `changeEvent` 及多窗口 `recent.json` 写入竞态。",
+        "- Word 文档域保真与审查修复：统一 `document_fields.py` 保留封面/页眉页脚既有域并兼容 `DOCPROPERTY Pages`；修复公开发布凭据扫描误报、多段提示块嵌套、BOM 哈希错配、多章删除恢复、未初始化 `changeEvent`、`closeEvent`/主题切换工作区属性防护及多窗口 `recent.json` 写入竞态。",
         "- 沿用跨模板导出样式与源列表编号保真、独立 `_index.md` 阅读顺序、Word COM 探测韧性与退出防护、模板样式映射记忆及后台异步自升级。",
         "- 沿用单行紧凑顶栏、跨目录文档选择器与同窗热切换、Git 工作树保护与两档渐进式导出确认。",
         "- 大型 Word 文档 → Markdown 章节项目，可编辑、校验并可靠重建为 Word。",
