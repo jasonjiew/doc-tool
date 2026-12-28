@@ -468,6 +468,9 @@ class ReviewPanel(QWidget):
         self._btn_import_word.setEnabled(writable)
         self._btn_evidence.setEnabled(writable)
         self._btn_batch_confirm.setEnabled(writable)
+        self._table.setEditTriggers(
+            QTableWidget.EditTrigger.DoubleClicked | QTableWidget.EditTrigger.EditKeyPressed
+            if writable else QTableWidget.EditTrigger.NoEditTriggers)
 
     def _build_ui(self) -> None:
         main_layout = QVBoxLayout(self)
@@ -510,6 +513,7 @@ class ReviewPanel(QWidget):
         self._btn_legacy_review_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._btn_legacy_review_more.setToolTip("传统 Word 评审稿导出与附录意见表导入")
         legacy_menu = QMenu(self._btn_legacy_review_more)
+        legacy_menu.addAction("复制章节、摘录和意见", self._copy_comment)
         legacy_menu.addAction("导出会议评审稿 (Word)…", self._on_export_draft)
         legacy_menu.addAction("导入 Word 附录意见表…", self._on_import_word)
         self._btn_legacy_review_more.setMenu(legacy_menu)
@@ -771,13 +775,7 @@ class ReviewPanel(QWidget):
         elif col == COL_PLANNED_DATE:
             comment.planned_date = text
         elif col == COL_CONFIRM:
-            comment.confirm_status = text
-            if "已确认" in text:
-                comment.status = "resolved"
-            elif "遗留" in text:
-                comment.status = "unresolved"
-            else:
-                comment.status = "unresolved"
+            self._set_confirmation(comment, text)
         elif col == COL_NOTE:
             comment.review_note = text
         elif col == COL_EVIDENCE:
@@ -788,6 +786,15 @@ class ReviewPanel(QWidget):
         self._store.save_comments(self._comments)
         self._update_dashboard()
 
+    @staticmethod
+    def _set_confirmation(comment, value):
+        comment.confirm_status = value
+        confirmed = value == "已确认"
+        comment.status = "resolved" if confirmed else "unresolved"
+        comment.lifecycle_status = "通过" if confirmed else ("待复核" if value == "待复核" else "待修改")
+        if confirmed:
+            comment.stale_reason = ""
+
     def _on_cell_double_clicked(self, row: int, col: int) -> None:
         if row < 0 or row >= len(self._filtered_indices):
             return
@@ -795,7 +802,7 @@ class ReviewPanel(QWidget):
         c_idx = self._filtered_indices[row]
         comment = self._comments[c_idx]
 
-        if col == COL_CONFIRM:
+        if col == COL_CONFIRM and self._writable:
             # 极速切换状态：待确认 -> 已确认 -> 遗留 -> 待确认
             current = comment.confirm_status or "未确认"
             if "已确认" in current:
@@ -804,8 +811,7 @@ class ReviewPanel(QWidget):
                 next_val = "待确认"
             else:
                 next_val = "已确认"
-            comment.confirm_status = next_val
-            comment.status = "resolved" if next_val == "已确认" else "unresolved"
+            self._set_confirmation(comment, next_val)
             self._store.save_comments(self._comments)
             self._table.blockSignals(True)
             self._table.item(row, COL_CONFIRM).setText(next_val)
@@ -822,6 +828,14 @@ class ReviewPanel(QWidget):
             self._status_tip.setText(f"选中第 {c.seq or (row + 1)} 条意见{ch_tip} | 快捷键: [Ctrl+N] 新增 [Del] 删除")
 
     # --- 按钮与交互动作 ---
+
+    def _copy_comment(self):
+        from PySide6.QtWidgets import QApplication
+        row = self._table.currentRow()
+        if 0 <= row < len(self._filtered_indices):
+            comment = self._comments[self._filtered_indices[row]]
+            QApplication.clipboard().setText(
+                f"{comment.rel_path} · 第 {comment.line_no} 行\n{comment.quote}\n{comment.text}")
 
     def _on_add_row(self) -> None:
         """新增一行意见。"""
@@ -869,8 +883,7 @@ class ReviewPanel(QWidget):
             if row < len(self._filtered_indices):
                 c_idx = self._filtered_indices[row]
                 comment = self._comments[c_idx]
-                comment.confirm_status = "已确认"
-                comment.status = "resolved"
+                self._set_confirmation(comment, "已确认")
         self._store.save_comments(self._comments)
         self.reload()
 
@@ -1211,12 +1224,13 @@ class ReviewPanel(QWidget):
         menu.exec(self._table.viewport().mapToGlobal(pos))
 
     def _set_selected_status(self, status: str) -> None:
+        if not self._writable:
+            return
         row = self._table.currentRow()
         if row < 0 or row >= len(self._filtered_indices):
             return
         c = self._comments[self._filtered_indices[row]]
-        c.confirm_status = status
-        c.status = "resolved" if status == "已确认" else "unresolved"
+        self._set_confirmation(c, status)
         self._store.save_comments(self._comments)
         self.reload()
 

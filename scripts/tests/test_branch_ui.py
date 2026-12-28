@@ -692,7 +692,8 @@ class SidebarChangesAndCentralDiffTests(unittest.TestCase):
         (doc_a / ".state" / "noise.json").write_text("{}", encoding="utf-8")
 
         registry = WindowRegistry()
-        win = MainWindow(window_registry=registry, unsaved_resolver=lambda _rels: "discard")
+        from doc_tool.application.content.unsaved import UnsavedChoice
+        win = MainWindow(window_registry=registry, unsaved_resolver=lambda *_: UnsavedChoice.DISCARD)
         registry.register(win)
         win.show()
         win.show_project(open_project(str(doc_a)))
@@ -772,9 +773,13 @@ class SidebarChangesAndCentralDiffTests(unittest.TestCase):
         self.assertIsNone(ws.tabs_host.current_diff_tab())
         self.assertEqual(ws.tabs_host.current_rel_path(), "1.md")
 
-        # 清理脏状态避免 closeEvent 阻塞
-        ed1._editor.setPlainText("# 第一章\n原文A1\n")
-        win.close()
+        # 关闭窗口后等待已发出的只读 Git 请求结束，避免 Windows 删除临时仓时仍被占用。
+        from doc_tool.ui.operation_loading_overlay import AsyncOperationWorker
+        self.assertTrue(win.close())
+        if ws._review_worker is not None:
+            ws._review_worker.shutdown(wait=True)
+        for worker in self._app.findChildren(AsyncOperationWorker):
+            self.assertTrue(worker.wait(10000))
 
 
 if __name__ == "__main__":

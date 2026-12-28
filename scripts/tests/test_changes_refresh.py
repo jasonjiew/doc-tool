@@ -186,6 +186,7 @@ class WorkspaceChangesRefreshTests(unittest.TestCase):
         ws._index_service = MagicMock()
         ws._tree = MagicMock()
         ws._apply_status_map = MagicMock()
+        ws.schedule_review = MagicMock()
         status_msgs = []
         ws._on_status = lambda msg: status_msgs.append(msg)
 
@@ -195,7 +196,25 @@ class WorkspaceChangesRefreshTests(unittest.TestCase):
         ws._vcs.invalidate_cache.assert_called_once()
         ws._index_service.refresh.assert_called_once_with(ws._index)
         ws._apply_status_map.assert_called_once()
+        ws.schedule_review.assert_called_once()
         self.assertIn("已刷新改动列表", status_msgs)
+
+    def test_review_discards_stale_results(self):
+        from doc_tool.ui.content.workspace import ContentWorkspace
+        ws = MagicMock()
+        ws._closing = False
+        ws._running_generation = 1
+        ws._review_generation = 3
+        ContentWorkspace._finish_review(ws)
+        ws.schedule_review.assert_called_once()
+        ws.reviewChanged.emit.assert_not_called()
+        ws._running_generation = 3
+        ws._review_args = ('previous draft',)
+        ContentWorkspace._finish_review(ws)
+        ws.reviewChanged.emit.assert_not_called()
+        ws._closing = True
+        ContentWorkspace._finish_review(ws)
+        ws._future.result.assert_not_called()
 
     def test_workspace_on_index_done_none_dismisses_overlay(self):
         from doc_tool.ui.content.workspace import ContentWorkspace
@@ -219,6 +238,21 @@ class MainWindowRefreshActionTests(unittest.TestCase):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_focus_refresh_targets_only_current_workspace(self):
+        from PySide6.QtCore import QEvent
+        from doc_tool.ui.main_window import MainWindow
+        old, current = MagicMock(), MagicMock()
+        win = MainWindow.__new__(MainWindow)
+        from PySide6.QtWidgets import QMainWindow
+        QMainWindow.__init__(win)
+        win._content_workspace = old
+        win._content_workspace = current
+        with patch.object(win, 'isActiveWindow', return_value=True):
+            win.changeEvent(QEvent(QEvent.Type.ActivationChange))
+        current.schedule_review.assert_called_once()
+        old.schedule_review.assert_not_called()
+        win.deleteLater()
 
     def test_main_window_has_refresh_action(self):
         from doc_tool.ui.main_window import MainWindow

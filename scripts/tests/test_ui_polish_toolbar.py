@@ -458,6 +458,9 @@ class ProjectSearchScopeTests(unittest.TestCase):
         calls = self.calls
 
         class _Ws:
+            def set_dark(self, dark):
+                self.dark = dark
+
             def focus_search(self):
                 calls.append("project-search")
 

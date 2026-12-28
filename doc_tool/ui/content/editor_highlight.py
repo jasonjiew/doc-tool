@@ -18,6 +18,8 @@ from PySide6.QtGui import QColor, QFont, QPainter, QSyntaxHighlighter
 from PySide6.QtGui import QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QPlainTextEdit, QWidget
 
+from doc_tool.ui.styles import theme_tokens
+
 # 英文词 token（与拼写服务一致）：至少一个字母开头，可含撇号/连字符。
 _SPELL_TOKEN_RE = re.compile(r"\b[a-zA-Z][a-zA-Z'-]{1,}\b")
 
@@ -46,27 +48,35 @@ class MarkdownHighlighter(QSyntaxHighlighter):
     def __init__(self, document) -> None:
         super().__init__(document)
         self._in_code = False
+        self._prepare_formats()
+
+    def _prepare_formats(self) -> None:
+        # 同一主题内各行共用格式，避免每个文本块重复查色、分配字体和样式。
+        self._lines = self._line_rules()
+        self._inline = self._inline_rules()
+        self._code = self._code_fmt()
+        self._comment = self._comment_fmt()
+        self._layout_comment = self._layout_comment_fmt()
+
+    def refresh_theme(self) -> None:
+        self._prepare_formats()
+        self.rehighlight()
 
     def highlightBlock(self, text: str) -> None:
         prev_state = self.previousBlockState()
         if prev_state == -1:
             prev_state = self.STATE_NORMAL
 
-        # 1. 代码围栏 (```)
-        if prev_state == self.STATE_IN_CODE:
-            self.setFormat(0, len(text), self._code_fmt())
-            if self._FENCE_RE.match(text).hasMatch():
-                self.setCurrentBlockState(self.STATE_NORMAL)
-                self._in_code = False
-            else:
-                self.setCurrentBlockState(self.STATE_IN_CODE)
-                self._in_code = True
+        if not text:
+            self.setCurrentBlockState(prev_state)
             return
 
-        if self._FENCE_RE.match(text).hasMatch():
-            self.setFormat(0, len(text), self._code_fmt())
-            self.setCurrentBlockState(self.STATE_IN_CODE)
-            self._in_code = True
+        # 1. 代码围栏 (```)
+        fence = self._FENCE_RE.match(text).hasMatch()
+        if prev_state == self.STATE_IN_CODE or fence:
+            self.setFormat(0, len(text), self._code)
+            self._in_code = prev_state != self.STATE_IN_CODE or not fence
+            self.setCurrentBlockState(self.STATE_IN_CODE if self._in_code else self.STATE_NORMAL)
             return
 
         self._in_code = False
@@ -75,17 +85,17 @@ class MarkdownHighlighter(QSyntaxHighlighter):
         if prev_state == self.STATE_IN_COMMENT:
             end_idx = text.find("-->")
             if end_idx != -1:
-                self.setFormat(0, end_idx + 3, self._comment_fmt())
+                self.setFormat(0, end_idx + 3, self._comment)
                 self.setCurrentBlockState(self.STATE_NORMAL)
             else:
-                self.setFormat(0, len(text), self._comment_fmt())
+                self.setFormat(0, len(text), self._comment)
                 self.setCurrentBlockState(self.STATE_IN_COMMENT)
                 return
         else:
             self.setCurrentBlockState(self.STATE_NORMAL)
 
         # 3. 行级规则互斥：命中即整行上色
-        for regex, fmt in self._line_rules():
+        for regex, fmt in self._lines:
             if regex.match(text).hasMatch():
                 self.setFormat(0, len(text), fmt)
                 return
@@ -100,20 +110,20 @@ class MarkdownHighlighter(QSyntaxHighlighter):
                     k in sub
                     for k in ("<!-- P:", "<!-- TBL:", "<!-- TABLE:", "<!-- COMPLEX_TABLE_PROXY:")
                 )
-                fmt = self._layout_comment_fmt() if is_layout else self._comment_fmt()
+                fmt = self._layout_comment if is_layout else self._comment
                 self.setFormat(comment_start, comment_end + 3 - comment_start, fmt)
             else:
-                self.setFormat(comment_start, len(text) - comment_start, self._comment_fmt())
+                self.setFormat(comment_start, len(text) - comment_start, self._comment)
                 self.setCurrentBlockState(self.STATE_IN_COMMENT)
 
         # 5. 空段落标记 <EMPTY_PAR/>
         it_par = self._EMPTY_PAR_RE.globalMatch(text)
         while it_par.hasNext():
             m = it_par.next()
-            self.setFormat(m.capturedStart(), m.capturedLength(), self._comment_fmt())
+            self.setFormat(m.capturedStart(), m.capturedLength(), self._comment)
 
         # 6. 词内规则叠加
-        for regex, fmt in self._inline_rules():
+        for regex, fmt in self._inline:
             it = regex.globalMatch(text)
             while it.hasNext():
                 match = it.next()
@@ -153,18 +163,18 @@ class MarkdownHighlighter(QSyntaxHighlighter):
     def _heading_fmt(self) -> QTextCharFormat:
         fmt = QTextCharFormat()
         fmt.setFontWeight(QFont.Weight.Bold)
-        fmt.setForeground(QColor("#1f2328"))
+        fmt.setForeground(QColor(theme_tokens()['text']))
         return fmt
 
     def _quote_fmt(self) -> QTextCharFormat:
         fmt = QTextCharFormat()
         fmt.setFontItalic(True)
-        fmt.setForeground(QColor("#57606a"))
+        fmt.setForeground(QColor(theme_tokens()['text_muted']))
         return fmt
 
     def _list_fmt(self) -> QTextCharFormat:
         fmt = QTextCharFormat()
-        fmt.setForeground(QColor("#2563eb"))
+        fmt.setForeground(QColor(theme_tokens()['accent']))
         return fmt
 
     def _bold_fmt(self) -> QTextCharFormat:
@@ -178,12 +188,12 @@ class MarkdownHighlighter(QSyntaxHighlighter):
             fmt.setFontFamilies(["Consolas"])
         else:
             fmt.setFontFamily("Consolas")
-        fmt.setBackground(QColor("#eef1f4"))
+        fmt.setBackground(QColor(theme_tokens()['panel_alt']))
         return fmt
 
     def _link_fmt(self) -> QTextCharFormat:
         fmt = QTextCharFormat()
-        fmt.setForeground(QColor("#2563eb"))
+        fmt.setForeground(QColor(theme_tokens()['accent']))
         fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.SingleUnderline)
         return fmt
 
@@ -193,7 +203,7 @@ class MarkdownHighlighter(QSyntaxHighlighter):
             fmt.setFontFamilies(["Consolas"])
         else:
             fmt.setFontFamily("Consolas")
-        fmt.setBackground(QColor("#eef1f4"))
+        fmt.setBackground(QColor(theme_tokens()['panel_alt']))
         return fmt
 
 
@@ -677,7 +687,9 @@ class _LineNumberedEdit(QPlainTextEdit):
 
     def line_number_area_paint_event(self, event) -> None:
         painter = QPainter(self._line_number_area)
-        painter.fillRect(event.rect(), QColor("#f0f1f4"))
+        colors = theme_tokens()
+        painter.fillRect(event.rect(), QColor(colors['window']))
+        painter.setPen(QColor(colors['text_muted']))
         block = self.firstVisibleBlock()
         block_number = block.blockNumber()
         top = int(
@@ -688,7 +700,6 @@ class _LineNumberedEdit(QPlainTextEdit):
         bottom = top + int(self.blockBoundingRect(block).height())
         while block.isValid() and top <= event.rect().bottom():
             if block.isVisible() and bottom >= event.rect().top():
-                painter.setPen(QColor("#9ca3af"))
                 painter.drawText(
                     0,
                     top,

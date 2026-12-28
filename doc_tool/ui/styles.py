@@ -142,10 +142,10 @@ def build_qss(dark: bool = False) -> str:
     dual_hv = "#262b36" if dark else "#f1f5f9"
     dual_muted = "#94a3b8" if dark else "#64748b"
     tone_qss += (
-        f"\nQPushButton#barLanReviewBtn[lanReviewActive=\"true\"] {{"
+        f"\nQWidget#reviewBar QPushButton#barLanReviewBtn[lanReviewActive=\"true\"] {{"
         f" background: {lan_bg}; color: {lan_fg}; border: 1px solid {lan_bd};"
-        f" border-radius: 12px; font-weight: 600; padding: 4px 12px; }}"
-        f"\nQPushButton#barLanReviewBtn[lanReviewActive=\"true\"]:hover {{ background: {lan_hv}; }}"
+        f" font-weight: 600; }}"
+        f"\nQWidget#reviewBar QPushButton#barLanReviewBtn[lanReviewActive=\"true\"]:hover {{ background: {lan_hv}; }}"
         f"\nQWidget#dualModeBar QPushButton {{"
         f" background: transparent; color: {dual_muted}; border: 1px solid transparent;"
         f" border-radius: 12px; padding: 3px 12px; font-weight: 500; }}"
@@ -178,31 +178,26 @@ QMenu::item:selected {{ background: {selection_bg}; color: {selection_fg}; }}
 QMenu::separator {{ height: 1px; background: {border}; margin: 4px 8px; }}
 
 /* --- 状态栏 --- */
-QStatusBar {{ {font_small} background: {panel_alt}; border-top: 1px solid {border}; color: {text_muted}; }}
+QStatusBar {{ {font_small} background: {panel}; border-top: 1px solid {border}; color: {text_muted}; padding: 2px 4px; }}
 QStatusBar::item {{ border: none; }}
 
 /* --- 顶部项目条 --- */
 QToolBar#projectBar {{ background: {panel}; border-bottom: 1px solid {border}; spacing: 8px; padding: 4px 8px; }}
 QToolBar#projectBar QLabel {{ color: {text}; }}
 
-/* --- 分支胶囊按钮 (状态栏 & 项目条) --- */
-QPushButton#statusBranchBtn, QPushButton#barBranchBtn {{
-    background: {panel_alt};
-    border: 1px solid {border};
-    border-radius: 11px;
-    padding: 2px 10px;
-    font-size: 8.5pt;
-    font-weight: 500;
-    color: {text};
+QStatusBar QPushButton {{ {font_small} padding: 3px 8px; border-radius: 5px; }}
+QStatusBar QPushButton#statusBranchBtn, QStatusBar QPushButton#updateCapsule {{
+    color: {text}; background: {panel_alt}; border: 1px solid transparent;
 }}
-QPushButton#statusBranchBtn:hover, QPushButton#barBranchBtn:hover {{
-    background: {selection_bg};
-    border-color: {accent};
-    color: {accent};
+QStatusBar QPushButton#updateCapsule {{ background: transparent; color: {text_muted}; }}
+QStatusBar QPushButton#updateCapsule[available="true"] {{ background: {accent}; color: {text_on_accent}; }}
+QStatusBar QPushButton#updateCapsule:disabled {{ color: {disabled_text}; }}
+QStatusBar QPushButton#statusBranchBtn:hover, QStatusBar QPushButton#updateCapsule:hover:enabled {{
+    background: {accent_soft}; color: {text};
 }}
-QPushButton#statusBranchBtn:pressed, QPushButton#barBranchBtn:pressed {{
-    background: {accent_press};
-    color: {text_on_accent};
+QStatusBar QPushButton#statusBranchBtn:focus, QStatusBar QPushButton#updateCapsule:focus {{ border-color: {accent}; }}
+QStatusBar QPushButton#statusBranchBtn:pressed, QStatusBar QPushButton#updateCapsule:pressed {{
+    background: {accent_press}; color: {text_on_accent};
 }}
 
 /* --- 按钮层级 --- */
@@ -440,8 +435,8 @@ QPushButton[recentAction="remove"]:focus {{
     outline: none;
 }}
 QFrame#recentEmptyBox {{
-    background: {panel_alt};
-    border: 1px dashed {border};
+    background: {panel};
+    border: none;
     border-radius: 8px;
     padding: 14px 18px;
 }}
@@ -451,13 +446,37 @@ QScrollArea#homeScrollArea {{
 }}
 
 /* 图标徽标容器 */
-QLabel#homeBrandIcon {{ {font_small} font-weight: bold; background: {accent}; color: {text_on_accent}; border-radius: 6px; padding: 3px 8px; }}
-QLabel#convertCardIcon {{ font-size: 14pt; font-weight: bold; background: {accent_soft}; color: {accent}; border-radius: 8px; padding: 4px 10px; }}
-QLabel#pdfCardIcon {{ font-size: 14pt; font-weight: bold; background: {pdf_icon_bg}; color: {pdf_icon_fg}; border-radius: 8px; padding: 4px 10px; }}
-QLabel#recentFileIcon {{ font-size: 13pt; background: {panel_alt}; border-radius: 6px; padding: 4px 7px; }}
+QFrame#projectHeader {{
+    background: qlineargradient(x1:0,y1:0,x2:1,y2:0.45,stop:0 {brand_mint},stop:0.48 {panel},stop:1 {brand_violet});
+    border-radius: 16px;
+}}
+QLabel#homeBrandIcon {{ font-size: 23pt; font-weight: 700; color: {text}; }}
+QLabel#homeProduct {{ font-size: 11pt; color: {text_muted}; }}
+QFrame#projectHeader QPushButton {{ background: {panel}; padding: 4px 15px; border-radius: 8px; font-size: 11pt; }}
+QFrame#projectHeader QPushButton[btnRole="primary"] {{ background: #5745d9; border-color: #5745d9; }}
+QFrame#projectHeader QPushButton[btnRole="primary"]:hover {{ background: #4631bf; }}
+QComboBox#recentTypeFilter::drop-down {{ border: none; width: 22px; }}
+QComboBox#recentTypeFilter, QLineEdit#recentSearchInput {{ padding: 5px 9px; font-size: 9pt; border-radius: 6px; }}
+QPushButton#projectMore, QPushButton#treeMenu,
+QPushButton#comparisonInfo, QPushButton#historyLink {{ background: transparent; border: none; color: {text_muted}; }}
+QPushButton#projectMore {{ padding: 0; min-width: 32px; font-size: 14pt; }}
+QPushButton#homeTools::menu-indicator, QPushButton#projectMore::menu-indicator, QPushButton#treeMenu::menu-indicator {{ image: none; width: 0; }}
+QFrame#projectHeader QPushButton#homeTools:hover, QPushButton#projectMore:hover, QPushButton#treeMenu:hover,
+QPushButton#comparisonInfo:hover, QPushButton#historyLink:hover {{ background: {accent_soft}; color: {text}; }}
+QLabel#projectName {{ font-weight: 600; font-size: 11pt; }}
+QLabel#convertCardIcon {{ font-size: 18pt; font-weight: bold; background: {brand_violet}; color: {brand_ink}; border-radius: 10px; }}
+QLabel#pdfCardIcon {{ font-size: 11pt; font-weight: bold; background: {pdf_icon_bg}; color: {pdf_icon_fg}; border-radius: 10px; }}
+QPushButton#homeToolAction {{ background: {brand_violet}; color: {brand_ink}; border: 1px solid transparent; font-weight: 600; padding: 6px 10px; }}
+QPushButton#homeToolAction:hover, QPushButton#homeToolAction:focus {{ border-color: {brand_ink}; }}
+QFrame#convertCard QLabel[pill="true"], QFrame#pdfCard QLabel[pill="true"] {{ font-size: 10pt; padding: 6px 4px; background: {window}; border-color: {window}; }}
+QFrame#convertCard QLabel[pill="true"]:hover, QFrame#pdfCard QLabel[pill="true"]:hover,
+QFrame#convertCard QLabel[pill="true"]:focus, QFrame#pdfCard QLabel[pill="true"]:focus {{ background: {brand_violet}; color: {brand_ink}; border-color: {brand_ink}; }}
+QLabel#recentFileIcon {{ font-weight: 600; background: {accent_soft}; color: {accent}; border-radius: 9px; }}
+QLabel#recentFileIcon[docType="requirement"] {{ background: {success_soft}; color: {success}; }}
+QLabel#recentFileIcon[docType="design"] {{ background: {warning_soft}; color: {warning}; }}
 
-QFrame#convertCard {{ border: 1px solid {border}; background: {panel}; border-radius: 8px; }}
-QFrame#convertCard:hover {{ border-color: {accent}; }}
+QFrame#convertCard, QFrame#pdfCard {{ border: 1px solid {border}; background: {panel}; border-radius: 12px; }}
+QFrame#convertCard:hover, QFrame#pdfCard:hover, QFrame#convertCard:focus, QFrame#pdfCard:focus {{ border-color: {brand_ink}; }}
 QFrame#convertCard[dragOver="true"] {{ border: 2px dashed {accent}; background: {accent_soft}; }}
 /* 文档互转工作区与渐进式披露控件（兼容浅色/深色双主题） */
 QFrame#dropZone {{ background: {panel}; border: 1.5px dashed {border}; border-radius: 10px; }}
@@ -477,13 +496,46 @@ QPushButton[filterPill="true"] {{ padding: 2px 10px; border-radius: 10px; font-s
 QPushButton[filterPill="true"]:checked {{ background: {accent_soft}; border-color: {accent}; color: {accent}; font-weight: 600; }}
 QLabel[formatChip="true"] {{ background: {panel_alt}; border: 1px solid {border}; border-radius: 4px; padding: 2px 7px; font-size: {font_small_pt}pt; color: {text_muted}; }}
 /* 首页左侧「项目出稿」拖放区：拖入即走导入建项路由，与互转卡视觉区分 */
-QFrame#intakeDropCard {{ border: 1px dashed {border}; background: {panel}; border-radius: 8px; }}
-QFrame#intakeDropCard:hover {{ border-color: {accent}; }}
+QFrame#intakeDropCard {{ border: none; background: transparent; border-radius: 10px; }}
 QFrame#intakeDropCard[dragOver="true"] {{ border: 2px dashed {accent}; background: {accent_soft}; }}
-QFrame#pdfCard {{ border: 1px solid {border}; background: {panel}; border-radius: 8px; }}
-QFrame#pdfCard:hover {{ border-color: {accent}; }}
-QFrame#recentCard {{ border: 1px solid {border}; background: {panel}; border-radius: 8px; }}
-QFrame#recentCard:hover {{ border-color: {accent}; }}
+QFrame#recentCard {{ border: 1px solid {panel}; background: {panel}; border-radius: 10px; }}
+QFrame#recentCard:hover, QFrame#recentCard:focus {{ border-color: {accent}; }}
+
+QWidget#reviewBar {{ background: {panel}; border-bottom: 1px solid {border}; }}
+QWidget#reviewBar > QPushButton, QToolButton#barMoreBtn, QToolButton#barQuickExportMenu {{
+    min-height: 24px; padding: 4px 9px; background: {panel}; border: 1px solid {border}; border-radius: 7px;
+}}
+QWidget#reviewBar QPushButton#barTitle {{ text-align: left; padding-left: 4px; border-color: transparent; font-weight: 600; }}
+QWidget#reviewBar > QPushButton:hover:enabled, QToolButton#barMoreBtn:hover, QToolButton#barQuickExportMenu:hover {{ background: {panel_alt}; border-color: {brand_ink}; }}
+QWidget#reviewBar > QPushButton:focus, QToolButton#barMoreBtn:focus, QToolButton#barQuickExportMenu:focus {{ border-color: {brand_ink}; }}
+QWidget#reviewBar QPushButton#barNextChange:enabled {{ background: {brand_violet}; color: {brand_ink}; font-weight: 600; border-color: {brand_violet}; }}
+QWidget#reviewBar QPushButton#barNextChange:hover:enabled {{ border-color: {brand_ink}; }}
+QWidget#reviewBar QPushButton#barLanReviewBtn {{ background: #5745d9; color: white; border-color: #5745d9; font-weight: 600; padding: 4px 13px; }}
+QWidget#reviewBar QPushButton#barLanReviewBtn:hover {{ background: #4631bf; }}
+QWidget#reviewBar QPushButton#barLanReviewBtn:focus {{ border-color: {text}; }}
+QWidget#reviewBar QPushButton#barQuickExportBtn {{ border-top-right-radius: 0; border-bottom-right-radius: 0; }}
+QToolButton#barQuickExportMenu {{ padding: 4px 3px; border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: none; }}
+QToolButton#barMoreBtn {{ padding: 4px 6px; font-weight: 600; }}
+QWidget#reviewBar > QPushButton:pressed, QToolButton#barMoreBtn:pressed, QToolButton#barQuickExportMenu:pressed {{ background: {brand_violet}; color: {brand_ink}; }}
+QWidget#reviewBar > QPushButton:disabled {{ color: {disabled_text}; background: {window}; }}
+QFrame#readingViews {{ background: {panel_alt}; border-radius: 8px; }}
+QFrame#readingViews QPushButton {{ background: transparent; border: none; color: {text_muted}; padding: 3px 11px; }}
+QFrame#readingViews QPushButton:checked, QFrame#readingViews QPushButton:checked:hover {{ background: {panel}; color: {text}; font-weight: 600; }}
+QLabel#changePosition {{ color: {text_muted}; }}
+QTreeView#readerTree {{ border: none; background: transparent; outline: none; }}
+QTreeView#readerTree::item {{ padding: 6px 2px; border-radius: 5px; }}
+QTreeView#readerTree::item:hover:!selected {{ background: {panel}; color: {text}; }}
+QTreeView#readerTree::item:selected {{ background: {selection_bg}; color: {selection_fg}; }}
+QDockWidget#chapterTreeDock::title {{ {font_heading} background: {window}; padding: 9px 12px; border: none; }}
+QPushButton#treeMenu {{ padding: 4px; min-width: 24px; font-size: 13pt; }}
+QTextBrowser#deletedChapter {{ background: {panel}; border: none; padding: 24px 36px; font-size: 12pt; }}
+QLineEdit#chapterSearch {{ border-radius: 7px; padding: 6px 9px; }}
+QLineEdit#chapterSearch:focus {{ border-color: {accent}; }}
+QPushButton#clearMarkers, QPushButton#chapterFilter {{ {font_small} background: transparent; color: {text_muted}; border: 1px solid transparent; padding: 3px 7px; }}
+QPushButton#clearMarkers:hover, QPushButton#clearMarkers:focus,
+QPushButton#chapterFilter:hover, QPushButton#chapterFilter:focus {{ background: {panel}; border-color: {border}; }}
+QPushButton#chapterFilter:checked {{ background: {accent_soft}; color: {text}; border-color: {accent}; }}
+QPlainTextEdit#sourceView {{ border: none; background: {panel}; font-family: "{mono}", "Microsoft YaHei UI"; font-size: 12pt; padding: 12px; }}
 
 /* --- 语义色标签 --- */
 {tone_rules}
@@ -499,6 +551,9 @@ QFrame#recentCard:hover {{ border-color: {accent}; }}
         tone_rules=tone_qss,
         window=c["window"],
         panel=c["panel"],
+        brand_mint="#1c383b" if dark else "#dcf8f4",
+        brand_violet="#332c50" if dark else "#eae6ff",
+        brand_ink="#c8bcff" if dark else "#4936c4",
         panel_alt=c["panel_alt"],
         border=c["border"],
         text=c["text"],

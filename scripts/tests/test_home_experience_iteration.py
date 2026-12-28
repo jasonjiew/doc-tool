@@ -48,30 +48,63 @@ class HomeExperienceIterationTests(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def test_pipeline_banner_rendering_and_command_button(self):
-        """测试 Docs-as-Code 3 步流水线横幅与 Ctrl+K 全局快捷键入口。"""
+    def test_tools_stay_visible_before_and_after_drag(self):
         cmd_triggered = []
         home = EmptyState(on_command_palette=lambda: cmd_triggered.append(True))
         home.resize(1120, 720)
 
-        banner = home.findChild(QFrame, "pipelineBanner")
-        self.assertIsNotNone(banner)
-
-        labels = [c.text() for c in banner.findChildren(QLabel)]
-        self.assertIn("①", labels)
-        self.assertIn("导入拆解", labels)
-        self.assertIn("Word 智能分章", labels)
-        self.assertIn("②", labels)
-        self.assertIn("协同撰写", labels)
-        self.assertIn("Markdown 审查", labels)
-        self.assertIn("③", labels)
-        self.assertIn("规范出稿", labels)
-        self.assertIn("自动化合规 DOCX", labels)
-
-        cmd_btns = [b for b in banner.findChildren(QPushButton) if "Ctrl+K" in b.text()]
-        self.assertEqual(len(cmd_btns), 1)
-        cmd_btns[0].click()
+        self.assertIsNone(home.findChild(QFrame, "pipelineBanner"))
+        home.set_recent_projects([])
+        home.show()
+        self.addCleanup(home.close)
+        for width in (1120, 720, 960):
+            home.resize(width, 720)
+            for dragging in (False, True, False):
+                home.set_drag_over(dragging)
+                self._app.processEvents()
+                self.assertTrue(home._convert_card.isVisible())
+                self.assertTrue(home._pdf_card.isVisible())
+                self.assertEqual(home._scroll_area.horizontalScrollBar().maximum(), 0)
+                for pill in home._tools_column.findChildren(_ClickablePill):
+                    self.assertTrue(pill.parentWidget().rect().contains(pill.geometry()))
+        self.assertTrue(any("打开项目" in b.text() for b in home._buttons))
+        home._tools_menu.actions()[-1].trigger()
         self.assertEqual(cmd_triggered, [True])
+
+    def test_web_review_priority_and_overflow_state(self):
+        calls = []
+        bar = ProjectBar(on_lan_review=lambda: calls.append(True))
+        self.addCleanup(bar.close)
+        bar.resize(1024, 64)
+        bar.show()
+        bar.set_position(1, 12)
+        self._app.processEvents()
+        self.assertTrue(bar._lan_review_btn.isVisible())
+        self.assertEqual(bar._lan_review_btn.property('btnRole'), 'primary')
+        bar.set_lan_review_state(True, 23)
+        bar.refresh_action_overflow(480)
+        entry = next(e for e, source in bar._overflow.menu_action_pairs if source is bar._lan_action)
+        self.assertIn('评审中', entry.text())
+        self.assertIn('23', entry.text())
+        entry.trigger()
+        self.assertEqual(calls, [True])
+        bar.set_lan_review_state(False)
+        self.assertEqual(bar._lan_action.text(), '网页评审')
+
+    def test_home_logo_and_recent_rows_fit_without_a_stretched_drop_zone(self):
+        from doc_tool.resources import resource_path
+        home = EmptyState()
+        home.resize(1280, 660)
+        home.set_recent_projects([RecentEntry(path=str(self.tmp_path), name="示例文档")])
+        home.show()
+        self._app.processEvents()
+        self.assertFalse(home.findChild(QLabel, "homeLogo").pixmap().isNull())
+        icon = Path(resource_path("app.ico"))
+        self.assertEqual(icon.read_bytes(), (icon.parents[2] / "packaging" / "app.ico").read_bytes())
+        self.assertLess(home._intake_card.height(), 180)
+        self.assertEqual(home._scroll_area.verticalScrollBar().maximum(), 0)
+        self.assertTrue(home._recent_cards[0].isVisible())
+        home.close()
 
     def test_interactive_chips_on_convert_card(self):
         """测试文档转换卡片胶囊可直接携带目标格式触发转换。"""
@@ -165,6 +198,19 @@ class HomeExperienceIterationTests(unittest.TestCase):
         self.assertIsNotNone(remove_btn)
         remove_btn.click()
         self.assertEqual(removed, [str(valid_dir)])
+
+    def test_recent_type_filter_clears_when_only_one_type_remains(self):
+        home = EmptyState()
+        req = RecentEntry(path="D:/req", name="req", document_type="requirement")
+        design = RecentEntry(path="D:/design", name="design", document_type="design")
+        home.set_recent_projects([req, design])
+        self.assertFalse(home._type_combo.isHidden())
+        home._type_combo.setCurrentIndex(home._type_combo.findData("design"))
+        self.assertTrue(home._recent_cards[0].isHidden())
+        home.set_recent_projects([req])
+        self.assertTrue(home._type_combo.isHidden())
+        self.assertEqual(home.current_type_filter(), "")
+        self.assertFalse(home._recent_cards[0].isHidden())
 
     def test_recent_projects_filter_search(self):
         """测试当条目达到 3 条时展示快速过滤搜索框并支持实时检索。"""
@@ -270,16 +316,10 @@ class HomeExperienceIterationTests(unittest.TestCase):
         self.assertEqual(scroll_area.verticalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
 
-    def test_pipeline_step1_click_triggers_new_project(self):
-        """测试流水线向导条 Step 1 可直接点击触发新建项目向导。"""
+    def test_secondary_import(self):
         new_triggered = []
         home = EmptyState(on_new_project=lambda: new_triggered.append(True))
-        banner = home.findChild(QFrame, "pipelineBanner")
-        self.assertIsNotNone(banner)
-
-        step1_card = banner.findChild(QFrame, "pipelineStep1Card")
-        self.assertIsNotNone(step1_card)
-        step1_card.clicked.emit()
+        next(b for b in home._buttons if "导入" in b.text()).click()
         self.assertEqual(new_triggered, [True])
 
     def test_clickable_cards_and_pills_keyboard_accessibility(self):
@@ -481,21 +521,11 @@ class HomeExperienceIterationTests(unittest.TestCase):
         self.assertIsNotNone(remove_btn)
         self.assertEqual(remove_btn.text(), "✕")
         self.assertEqual(remove_btn.property("recentAction"), "remove")
-        self.assertFalse(remove_btn.isHidden())
-
-        # 校验绘制像素在中心字形区包含前景文字像素（防范 QSS padding 截断导致中心为空白背景）
-        btn_pix = remove_btn.grab()
-        img = btn_pix.toImage()
-        w, h = remove_btn.width(), remove_btn.height()
-        center_colors = {
-            img.pixelColor(x, y).name()
-            for x in range(w // 4, 3 * w // 4)
-            for y in range(h // 4, 3 * h // 4)
-        }
-        self.assertGreaterEqual(len(center_colors), 2)
-
-        # 触发点击
-        remove_btn.click()
+        self.assertTrue(remove_btn.isHidden())
+        more = next(b for b in card.findChildren(QPushButton) if b.menu())
+        self.assertTrue(more.isVisible())
+        action = next(a for a in more.menu().actions() if a.text() == "从列表移除")
+        action.trigger()
         self.assertEqual(removed, ["D:/test_proj_to_remove"])
         home.close()
 

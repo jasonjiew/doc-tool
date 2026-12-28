@@ -39,7 +39,10 @@ class PackagingAndDeliveryFidelityTests(unittest.TestCase):
     def test_8_2_offline_static_resources_integrity(self):
         """8.2: 离线静态资源完整且哈希可核对，断网时无需拉取任何外部文件。"""
         res_dir = REPO_ROOT / "doc_tool" / "resources" / "web_preview"
-        self.assertTrue((res_dir / "preview.html").is_file())
+        for page in ("preview.html", "review_web.html"):
+            for asset in ("reading.js", "reading.css"):
+                self.assertTrue((res_dir / asset).is_file())
+                self.assertIn(asset, (res_dir / page).read_text(encoding="utf-8"))
         self.assertTrue((res_dir / "markdown-it.min.js").is_file())
         self.assertTrue((res_dir / "OFFLINE_RESOURCE_MANIFEST.md").is_file())
 

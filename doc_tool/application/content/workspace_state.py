@@ -44,6 +44,7 @@ class SessionState:
     font_step: float = 1.0
     #: Git 项目会话所属分支名（可选扩展，旧会话缺省为空串）。
     branch_name: str = ""
+    reading_positions: Dict[str, int] = field(default_factory=dict)
 
     @property
     def empty(self) -> bool:
@@ -82,6 +83,7 @@ class SessionState:
             "currentFile": self.current_file,
             "previewEnabled": self.preview_enabled,
             "scrollPositions": self.scroll_positions,
+            "readingPositions": self.reading_positions,
             "cursorPositions": self.cursor_positions,
             "viewMode": self.view_mode,
             "fontStep": self.font_step,
@@ -102,6 +104,7 @@ class SessionState:
             current_file=_opt_str(data.get("currentFile")),
             preview_enabled=_str_bool_dict(data.get("previewEnabled")),
             scroll_positions=_str_int_dict(data.get("scrollPositions")),
+            reading_positions=_str_int_dict(data.get("readingPositions")),
             cursor_positions=_str_int_dict(data.get("cursorPositions")),
             view_mode=str(data.get("viewMode") or "write"),
             font_step=_coerce_float(data.get("fontStep"), 1.0),

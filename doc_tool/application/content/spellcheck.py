@@ -19,7 +19,7 @@ from __future__ import annotations
 import functools
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Set
+from typing import AbstractSet, Dict, FrozenSet, List, Optional, Set
 
 # 英文词 token：至少一个字母开头，后续可含字母、撇号、连字符（≥2 字符）。
 _TOKEN_RE = re.compile(r"\b[a-zA-Z][a-zA-Z'-]{1,}\b")
@@ -48,13 +48,14 @@ class SpellChecker:
 
     def __init__(
         self,
-        builtin_words: Optional[Set[str]] = None,
+        builtin_words: Optional[AbstractSet[str]] = None,
         user_words: Optional[Set[str]] = None,
     ) -> None:
-        self._builtin: Set[str] = set(builtin_words or ())
+        self._builtin = frozenset(builtin_words or ())
         self._user: Set[str] = set(user_words or ())
-        self._prefix_index: Dict[str, List[str]] = self._build_index(self._builtin | self._user)
-        self._index_dirty = False
+        # 普通拼写检查只查询集合，首次请求纠错建议才需要前缀索引。
+        self._prefix_index: Dict[str, List[str]] = {}
+        self._index_dirty = True
 
     # --- 词典 ---
 
@@ -149,7 +150,7 @@ class SpellChecker:
         if not normalized:
             return []
         if self._index_dirty:
-            # 用户词典新增词后重建前缀索引，使建议候选包含用户词。
+            # 首次建议以及用户词典变化后重新生成候选。
             self._prefix_index = self._build_index(self._builtin | self._user)
             self._index_dirty = False
         first = normalized[0]
@@ -170,7 +171,7 @@ class SpellChecker:
     # --- 内部 ---
 
     @staticmethod
-    def _build_index(words: Set[str]) -> Dict[str, List[str]]:
+    def _build_index(words: AbstractSet[str]) -> Dict[str, List[str]]:
         index: Dict[str, List[str]] = {}
         for word in words:
             index.setdefault(word[0], []).append(word)
@@ -222,7 +223,7 @@ def _common_prefix_length(a: str, b: str) -> int:
 
 
 @functools.lru_cache(maxsize=1)
-def load_builtin_words() -> Set[str]:
+def load_builtin_words() -> FrozenSet[str]:
     """从打包资源 ``resources/dict/en_words.txt`` 加载内置词典。
 
     开发态读取仓库资源，PyInstaller 打包态读取 ``sys._MEIPASS`` 下的资源；
@@ -240,7 +241,7 @@ def load_builtin_words() -> Set[str]:
                     words.add(word)
     except OSError:
         pass
-    return words
+    return frozenset(words)
 
 
 class UserDictionary:

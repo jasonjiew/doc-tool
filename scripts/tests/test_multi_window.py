@@ -268,7 +268,8 @@ class MultiWindowIsolationTests(BaseWindowCase):
         from doc_tool.application.content.unsaved import collect_unsaved
 
         self.assertIsNone(wsB.tabs_host.editor_for("a.md"))
-        self.assertEqual(wsB.tabs_host.open_rel_paths(), [])
+        self.assertEqual(wsB.tabs_host.open_rel_paths(), ["b.md"])
+        self.assertEqual(wsB.current_editor().view_mode(), "read")
         self.assertEqual(collect_unsaved(wsB.tabs_host.editors()), [])
 
         # A 保存只写 A 的项目
@@ -511,6 +512,7 @@ class MultiWindowIsolationTests(BaseWindowCase):
         pb = make_project(repo, "proj_b", {"content/b.md": "b"})
         commit_all(repo, "init")
 
+        self.addCleanup(self._close_open_windows)
         wA._open_project_in_new_window(str(pb))
         QApplication.processEvents()
         self.assertEqual(self.registry.count(), 2)
@@ -521,6 +523,15 @@ class MultiWindowIsolationTests(BaseWindowCase):
             new_windows[0]._project_summary.project_root.resolve(),
             pb.resolve(),
         )
+
+    def _close_open_windows(self):
+        from doc_tool.ui.operation_loading_overlay import AsyncOperationWorker
+        for window in list(self.registry.windows()):
+            window.close()
+        # 测试进程不进入 app.exec()，退出时不会触发 aboutToQuit 的收尾。
+        for worker in self.app.findChildren(AsyncOperationWorker):
+            self.assertTrue(worker.wait(10000))
+        QApplication.processEvents()
 
     def test_on_open_recent_opens_in_new_window(self):
         """最近项目点击：在新窗口打开，不在当前窗口切换项目。
@@ -537,13 +548,17 @@ class MultiWindowIsolationTests(BaseWindowCase):
         factory = self._factory()
         wA = factory()
         self._open_in_window(wA, pa)
+        self.addCleanup(self._close_open_windows)
         before = self.registry.count()  # = 1（只有 A）
 
         # 点击另一个项目的最近条目 → 新窗口打开，A 保留原项目
         pb = make_project(repo, "proj_b", {"content/b.md": "b"})
         commit_all(repo, "init")
         wA._on_open_recent(str(pb))
-        QApplication.processEvents()
+        deadline = time.monotonic() + 10
+        while self.registry.count() == before and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.01)
         self.assertEqual(self.registry.count(), before + 1)
         # 当前窗口 A 的项目保持不变
         self.assertEqual(
@@ -558,8 +573,13 @@ class MultiWindowIsolationTests(BaseWindowCase):
 
         # 重复点击当前窗口已打开的项目 → 不新建窗口
         wA._on_open_recent(str(pa))
-        QApplication.processEvents()
+        deadline = time.monotonic() + 10
+        while wA.statusBar().currentMessage() == "正在打开文档…" and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.01)
+        self.assertNotEqual(wA.statusBar().currentMessage(), "正在打开文档…")
         self.assertEqual(self.registry.count(), before + 1)
+
     def test_session_drafts_autosave_stores_are_per_project(self):
         """draft/session/autosave 的 state_dir 按项目隔离。"""
         repo = self._tmp / "repo"

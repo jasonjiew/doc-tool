@@ -473,6 +473,9 @@ class NativeWorkflowUiTests(ImportedProjectCase):
 
     def test_next_step_button_and_existing_tool_tab_are_reachable(self):
         window = self.make_window()
+        self.assertTrue(window._mainflow_next_button.isHidden())
+        window._project_bar.edit.trigger()
+        self.assertFalse(window._reader.reading)
         report = window._refresh_mainflow_advice()
         self.assertIsNotNone(report, window._mainflow_next_button.toolTip())
         self.assertFalse(window._mainflow_next_button.isHidden())

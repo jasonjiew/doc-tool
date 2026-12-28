@@ -336,6 +336,11 @@ class TabsHost(QWidget):
         if editor is not None:
             editor.check_external_change()
 
+    def shutdown(self) -> None:
+        for editor in self.editors():
+            editor.stop_pending_work()
+        self._workspace_preview.shutdown()
+
     def close_all(self) -> None:
         """关闭全部标签（项目切换时清理）。"""
         for rel_path in list(self._editors.keys()):

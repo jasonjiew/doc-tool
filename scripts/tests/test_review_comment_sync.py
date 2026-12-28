@@ -93,6 +93,7 @@ class TestReviewCommentSyncAndContracts(unittest.TestCase):
         self.assertEqual(stored["c-reloc"].line_no, 5)
         self.assertFalse(stored["c-reloc"].association_changed)
         self.assertTrue(stored["c-stale"].association_changed)
+        self.assertEqual(stored["c-stale"].lifecycle_status, "待复核")
         self.assertIn("修改或删除", stored["c-stale"].stale_reason)
 
         # 重复同步保持幂等
@@ -125,6 +126,35 @@ class TestReviewCommentSyncAndContracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_offline_comments_json('{"comments": "not-a-list"}')
 
+    def test_changed_duplicate_quote_requires_manual_review(self):
+        from doc_tool.application.review.comment_sync import relocate_line_no
+        _, moved, stale, reason = relocate_line_no("相同文本\n相同文本", 2, "相同文本", "old")
+        self.assertFalse(moved)
+        self.assertTrue(stale)
+        self.assertIn("人工", reason)
+
+    def test_sync_comments_matches_utf8_bom_file_hash(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "content"
+            root.mkdir()
+            body = "# 标题\n\n正文内容。\n"
+            (root / "a.md").write_bytes(b"\xef\xbb\xbf" + body.encode("utf-8"))
+            store = ReviewStore(Path(td) / ".state")
+            item = InboxComment(
+                comment_id="bom-1",
+                author="审阅人",
+                text="请确认",
+                rel_path="a.md",
+                line_no=3,
+                quote="正文内容。",
+                content_hash=compute_text_sha256(body),
+            )
+            res = sync_comments_to_store([item], store, root)
+            self.assertEqual(res.imported_count, 1)
+            stored = store.comments()[0]
+            self.assertFalse(stored.association_changed)
+            self.assertEqual(stored.lifecycle_status, "待修改")
+
     def test_v306_ux_slimming_and_asset_contracts(self) -> None:
         ver_parts = tuple(int(part) for part in APP_VERSION.split(".")[:3])
         self.assertGreaterEqual(ver_parts, (3, 0, 6))
@@ -140,7 +170,9 @@ class TestReviewCommentSyncAndContracts(unittest.TestCase):
 
         web_html = (REPO_ROOT / "doc_tool" / "resources" / "web_preview" / "review_web.html").read_text(encoding="utf-8")
         self.assertIn("/static/markdown-it.min.js", web_html)
-        self.assertIn("data-line-start", web_html)
+        self.assertIn("/static/reading.js", web_html)
+        reading = REPO_ROOT / "doc_tool" / "resources" / "web_preview" / "reading.js"
+        self.assertIn("data-line-start", reading.read_text(encoding="utf-8"))
         self.assertIn("exportJsonBtn", web_html)
 
 
@@ -242,30 +274,49 @@ class TestV306GuiOffscreen(unittest.TestCase):
 
 
     def test_main_window_lan_review_e2e_with_real_project_summary(self) -> None:
-        import types, urllib.request
+        import time
+        import urllib.request
+        from urllib.error import HTTPError
+        from unittest.mock import patch
+        from functools import partial
+        from dataclasses import replace
+        from scripts.tests.fixture_factory import create_project
+        from doc_tool.application.content.snapshot import ContentSnapshot
+        from doc_tool.application.review.lan_server import LanReviewServer
         from doc_tool.ui.main_window import MainWindow
+        from doc_tool.application.content.unsaved import UnsavedChoice
 
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+        with tempfile.TemporaryDirectory() as td, patch(
+            "doc_tool.application.project_service.add_recent_project"
+        ), patch("doc_tool.application.project_service.save_window_geometry"), patch(
+            "doc_tool.application.review.lan_server.LanReviewServer", partial(LanReviewServer, bind_host="127.0.0.1")
+        ):
+            root = create_project(Path(td) / "project", "general")
             content_root = root / "content"
-            assets_root = root / "assets"
             state_dir = root / ".state"
-            (content_root / "design").mkdir(parents=True)
-            assets_root.mkdir(parents=True)
-            (content_root / "design" / "01.md").write_text("# 1 架构\n\n核心服务说明。\n", encoding="utf-8")
-
-            win = MainWindow()
+            rel = "general/第2章 设计/2.1 架构.md"
+            path = content_root / rel
+            path.parent.mkdir()
+            path.write_text("# 1 架构\n\n旧版私有文字。\n", encoding="utf-8")
+            snap = ContentSnapshot(state_dir)
+            snap.take(content_root)
+            snap.save()
+            win = MainWindow(unsaved_resolver=lambda *_: UnsavedChoice.DISCARD)
             try:
-                win.project = types.SimpleNamespace(
-                    project_root=root,
-                    paths=types.SimpleNamespace(
-                        content_root=content_root,
-                        assets_root=assets_root,
-                        state_dir=state_dir,
-                    ),
-                    manifest=types.SimpleNamespace(project_name="联调项目", version="3.0.6"),
-                )
+                win._open_project_path(str(root))
+                deadline = time.monotonic() + 60
+                while not win._content_index_ready and time.monotonic() < deadline:
+                    self._app.processEvents()
+                    time.sleep(0.04)
+                self.assertTrue(win._content_index_ready)
+                ws = win._content_workspace
+                ws.open_file(rel)
+                editor = ws.current_editor()
+                editor.apply_buffer_text("# 1 架构\n\n核心服务说明。\n")
                 srv = win._start_lan_review_server(ttl_seconds=60)
+                self.assertEqual(srv.review.drafts, (rel,))
+                self.assertEqual(srv.review.changes[0].path, rel)
+                self.assertNotIn("旧版私有文字", str(srv.review.public()))
                 self.assertTrue(srv.is_running)
                 self.assertIn("评审中", win._project_bar._lan_review_btn.text())
 
@@ -275,9 +326,11 @@ class TestV306GuiOffscreen(unittest.TestCase):
                     data=json.dumps({
                         "author": "主窗实测",
                         "text": "主窗口联调批注",
-                        "rel_path": "design/01.md",
+                        "rel_path": rel,
                         "line_no": 3,
                         "quote": "核心服务说明。",
+                        "snapshot_version": info.snapshot_version,
+                        "content_hash": compute_text_sha256(editor.plain_text()),
                     }).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                     method="POST",
@@ -288,6 +341,36 @@ class TestV306GuiOffscreen(unittest.TestCase):
                 res = win._sync_lan_review_comments()
                 self.assertEqual(res.imported_count, 1)
                 self.assertEqual(len(ReviewStore(state_dir).comments()), 1)
+                with patch.object(ws, "freeze_review", return_value=replace(srv.review, error="检测失败")):
+                    with self.assertRaises(RuntimeError):
+                        win._refresh_lan_review_snapshot()
+                    self.assertEqual(srv.session_info.snapshot_version, info.snapshot_version)
+                editor.apply_buffer_text("# 1 架构\n\n再次修改。")
+                win._refresh_lan_review_snapshot()
+                self.assertGreater(srv.session_info.snapshot_version, info.snapshot_version)
+                self.assertEqual(ReviewStore(state_dir).comments()[0].lifecycle_status, "待复核")
+                with self.assertRaises(HTTPError) as error:
+                    urllib.request.urlopen(req, timeout=3)
+                self.assertEqual(error.exception.code, 409)
+                self.assertEqual(srv._public_comments()[1][0]["quote"], "")
+                self.assertEqual(len(srv.inbox.list_comments()), 1)
+                self.assertIn("旧版私有文字", path.read_text(encoding="utf-8"))
+                ws.tabs_host.close_file(rel)
+                path.unlink()
+                win._refresh_lan_review_snapshot()
+                base = f"http://127.0.0.1:{info.port}/api/"
+                with urllib.request.urlopen(f"{base}manifest?token={info.token}", timeout=3) as resp:
+                    payload = json.load(resp)
+                self.assertNotIn(rel, str(payload))
+                self.assertNotIn("旧版私有文字", str(payload))
+                self.assertEqual(payload["review"]["positions"], [])
+                self.assertEqual(payload["review"]["deleted"], 1)
+                self.assertFalse(srv._public_comments()[1])
+                win._stop_lan_review_server()
+                with patch.object(ws, "freeze_review", return_value=replace(srv.review, error="检测失败")):
+                    failed = win._start_lan_review_server(ttl_seconds=60)
+                    self.assertIn("暂无法比较", failed.review.summary)
+                    self.assertTrue(failed.review.texts)
 
                 win._stop_lan_review_server()
                 self.assertIsNone(win._lan_review_server)

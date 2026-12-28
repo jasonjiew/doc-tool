@@ -3,9 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="icon" type="image/svg+xml" href="/static/app.svg">
 <title>DocTool 局域网网页评审</title>
 <script src="/static/markdown-it.min.js"></script>
-<script src="/static/mermaid.min.js"></script>
+<script src="/static/reading.js"></script>
+<link rel="stylesheet" href="/static/reading.css">
 <style>
 :root {
   --canvas: #f5f7fa;
@@ -17,10 +19,10 @@
   --muted: #64748b;
   --border: #e2e8f0;
   --border-strong: #cbd5e1;
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
-  --accent-bg: #eff6ff;
-  --accent-border: #bfdbfe;
+  --accent: #5140c9;
+  --accent-hover: #4631bf;
+  --accent-bg: #efedff;
+  --accent-border: #c9c3fc;
   --changed: #d97706;
   --changed-bg: rgba(217, 119, 6, 0.06);
   --success: #059669;
@@ -45,10 +47,10 @@ body.dark {
   --muted: #94a3b8;
   --border: #252c3d;
   --border-strong: #334155;
-  --accent: #60a5fa;
-  --accent-hover: #3b82f6;
-  --accent-bg: rgba(59, 130, 246, 0.14);
-  --accent-border: rgba(96, 165, 250, 0.32);
+  --accent: #c1baff;
+  --accent-hover: #5946cc;
+  --accent-bg: #312c50;
+  --accent-border: #645b9d;
   --changed: #f59e0b;
   --changed-bg: rgba(245, 158, 11, 0.09);
   --success: #34d399;
@@ -72,6 +74,7 @@ body {
   background: var(--canvas);
   color: var(--text);
   height: 100vh;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -92,12 +95,7 @@ header {
   z-index: 10;
 }
 .brand { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
-.brand-mark {
-  width: 26px; height: 26px; border-radius: 7px;
-  background: linear-gradient(135deg, #2563eb, #3b82f6);
-  color: #fff; display: inline-flex; align-items: center; justify-content: center;
-  font-weight: 700; font-size: 12px; flex-shrink: 0;
-}
+.brand-mark { width: 32px; height: 32px; flex-shrink: 0; }
 #projectName {
   font-weight: 650; font-size: 14.5px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -122,14 +120,15 @@ header {
 button, input, textarea, select {
   font: inherit; color: var(--text); background: var(--bg);
   border: 1px solid var(--border); border-radius: var(--radius-sm);
-  transition: all 0.15s ease;
+  transition: background-color .15s, color .15s, border-color .15s;
 }
 button {
   padding: 5px 10px; cursor: pointer; font-size: 12.5px; font-weight: 500;
   display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
 }
-button:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-bg); }
-button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+button:enabled:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-bg); }
+:is(button, summary, .tree-row, input, textarea, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button.primary { background: #5745d9; color: #fff; border-color: #5745d9; }
 button.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: #fff; }
 button.ghost { background: transparent; border-color: transparent; color: var(--muted); padding: 4px 8px; }
 button.ghost:hover { background: var(--surface-hover); color: var(--text); border-color: transparent; }
@@ -183,8 +182,8 @@ aside.toc {
 .tree-children.collapsed { display: none; }
 .tree-row {
   display: flex; align-items: center; justify-content: space-between; gap: 6px;
-  padding: 5px 8px; border-radius: var(--radius-sm); cursor: pointer;
-  font-size: 13px; color: var(--text-secondary); margin: 1px 0;
+  padding: 9px 10px; border-radius: 8px; cursor: pointer;
+  font-size: 14px; color: var(--text-secondary); margin: 3px 0;
   user-select: none;
 }
 .tree-row:hover { background: var(--surface-hover); color: var(--text); }
@@ -198,7 +197,8 @@ aside.toc {
   font-size: 10px; color: var(--muted); flex-shrink: 0; transition: transform 0.14s ease;
 }
 .caret.open { transform: rotate(90deg); }
-.caret.leaf { visibility: hidden; }
+.caret.leaf { font-size:0; width:10px; height:13px; border:1px solid currentColor; border-radius:2px; margin-right:4px; }
+.tree-row.active .caret.leaf { color:var(--accent) }
 .toc-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toc-badges { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--changed); flex-shrink: 0; }
@@ -242,52 +242,10 @@ main {
 }
 
 /* Editorial Markdown Typography */
-.doc-body { line-height: 1.75; font-size: 15px; color: var(--text); word-break: break-word; }
-.doc-body h1 { font-size: 24px; font-weight: 700; margin: 0 0 16px; padding-bottom: 8px; border-bottom: 1px solid var(--border); line-height: 1.32; }
-.doc-body h2 { font-size: 19px; font-weight: 650; margin: 24px 0 10px; line-height: 1.38; }
-.doc-body h3 { font-size: 16px; font-weight: 650; margin: 18px 0 8px; }
-.doc-body p { margin: 0 0 11px; }
-.doc-body ul, .doc-body ol { margin: 0 0 12px; padding-left: 22px; }
-.doc-body li { margin-bottom: 3px; }
-.doc-body blockquote {
-  margin: 12px 0; padding: 8px 14px; border-left: 3.5px solid var(--accent);
-  background: var(--surface); border-radius: 0 var(--radius-sm) var(--radius-sm) 0; color: var(--text-secondary);
-}
-.doc-body blockquote p:last-child { margin-bottom: 0; }
-.doc-body code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.88em; padding: 1.5px 5px; border-radius: 4px; background: var(--code-bg);
-}
-.doc-body pre {
-  background: var(--pre-bg); padding: 12px 14px; border-radius: var(--radius-md);
-  overflow-x: auto; border: 1px solid var(--border); margin: 12px 0; line-height: 1.55;
-}
-.doc-body pre code { background: transparent; padding: 0; font-size: 13px; }
-.doc-body table { border-collapse: separate; border-spacing: 0; width: 100%; margin: 14px 0; display: block; overflow-x: auto; }
-.doc-body th, .doc-body td { border: 1px solid var(--border); padding: 7px 10px; text-align: left; font-size: 13.5px; }
-.doc-body th { background: var(--surface); font-weight: 600; }
-.doc-body tr:nth-child(even) td { background: var(--surface); }
-.doc-body img { max-width: 100%; height: auto; border-radius: var(--radius-sm); border: 1px solid var(--border); margin: 4px 0; }
-
-/* Interactive Review Blocks */
-.review-block {
-  position: relative; border-radius: var(--radius-sm);
-  padding: 3px 8px; margin-left: -8px; margin-right: -8px;
-  transition: background 0.16s ease;
-}
-.review-block:hover { background: var(--surface); }
-.review-block.flash { background: var(--highlight); }
-.review-block.block-changed { border-left: 3px solid var(--changed); background: var(--changed-bg); padding-left: 11px; }
-.add-comment-btn {
-  position: absolute; left: -32px; top: 4px; width: 22px; height: 22px; padding: 0;
-  border-radius: 50%; font-size: 14px; font-weight: 600; justify-content: center;
-  opacity: 0; transition: opacity 0.14s ease, transform 0.14s ease;
-  background: var(--accent); color: #fff; border: none; box-shadow: 0 2px 5px rgba(37, 99, 235, 0.3);
-}
-.review-block:hover .add-comment-btn, .add-comment-btn:focus { opacity: 1; }
-.add-comment-btn:hover { background: var(--accent-hover); color: #fff; transform: scale(1.08); }
+.review-block.flash { background:var(--highlight); }
+.review-block.block-changed { box-shadow:inset 3px 0 var(--changed); }
 .block-comment-badge {
-  position: absolute; right: 6px; top: 5px; font-size: 11px; font-weight: 600;
+  display:inline-block; margin-left:6px; vertical-align:middle; font-size: 11px; font-weight: 600;
   padding: 1px 6px; border-radius: 999px; background: var(--accent-bg);
   color: var(--accent); border: 1px solid var(--accent-border);
   cursor: pointer;
@@ -312,7 +270,7 @@ main {
   background: var(--accent-bg);
 }
 .sync-pill.resolved {
-  color: var(--ok); background: rgba(22, 163, 74, 0.12);
+  color: var(--success); background: rgba(22, 163, 74, 0.12);
 }
 .mermaid {
   cursor: zoom-in; padding: 10px; background: var(--surface);
@@ -409,31 +367,101 @@ body.dark .tok-num { color: #79c0ff; }
 .lightbox-inner { flex: 1; overflow: auto; padding: 24px; display: flex; align-items: center; justify-content: center; }
 .lightbox-stage { transform-origin: center top; transition: transform 0.15s ease; }
 
-@media (max-width: 1120px) {
-  aside.toc { width: 238px; }
-  aside.comments { width: 280px; }
-  main { padding: 14px 16px 56px; }
-  .paper { padding: 20px 24px 36px 40px; }
+[hidden] { display:none !important }
+aside.toc { width:252px }
+aside.comments { position:fixed; inset:54px 0 0 auto; z-index:5; width:min(360px,100%); box-shadow:var(--shadow-lg) }
+#scope { font-size:12px; color:var(--muted); padding:8px 16px; border-top:1px solid var(--border); background:var(--bg) }
+#showToc { display:none }
+#reviewNav { display:flex; align-items:center; gap:8px; font-size:13px }
+button:disabled { opacity:.55; cursor:default }
+.paper { padding:0; box-shadow:none; border:none }
+main { background:var(--bg); padding:8px 0 48px; overflow-x:hidden }
+.chapter-nav { margin:16px 24px }
+.live-pill { display:none }
+#readingViews { display:flex; background:var(--code-bg); padding:3px; border-radius:9px; margin-right:6px }
+#readingViews button { border:none; background:transparent; color:var(--muted); padding:5px 12px }
+#readingViews button[aria-pressed=true] { background:var(--bg); color:var(--text); box-shadow:var(--shadow-sm); font-weight:600 }
+#sourceBody { padding:20px 12px; font:15px/1.8 Consolas,"Microsoft YaHei",monospace; white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4 }
+#sourceBody div { position:relative; padding:0 10px 0 5em; min-height:1.8em; border-radius:4px }
+#sourceBody div::before { position:absolute; left:0; width:4em; color:var(--muted); text-align:right; user-select:none; content:attr(data-line-start) }
+#sourceBody [data-selected] { background:var(--accent-bg); box-shadow:inset 3px 0 var(--accent) }
+#sourceBody .md-heading { font-weight:600; color:var(--accent) }
+#sourceBody .md-note { color:var(--muted) }
+#position { white-space:nowrap; color:var(--muted); font-variant-numeric:tabular-nums }
+.toolbar > button, #reviewNav button, #showToc, .toolbar summary { min-height:34px; border-radius:8px; font-size:14px; justify-content:center }
+#commentHere { background:#5745d9; border-color:#5745d9; color:white; font-weight:600; padding-inline:14px }
+#commentHere:hover { background:#4631bf }
+#nextChange:enabled { background:var(--accent-bg); color:var(--accent); border-color:var(--accent-border); font-weight:600 }
+#nextChange:hover:enabled { border-color:var(--accent) }
+#nextChange:disabled { background:var(--surface-hover); color:var(--muted); border-color:transparent; opacity:1 }
+.toc-actions { gap:3px }
+.toc-actions button { padding:4px }
+.toolbar details { position:relative }
+.toolbar summary { cursor:pointer; display:flex; align-items:center; width:34px; list-style:none; border:1px solid var(--border); font-weight:600 }
+.toolbar summary:hover, .toolbar details[open] summary { color:var(--accent); border-color:var(--accent-border); background:var(--accent-bg) }
+.toolbar details div { position:absolute; right:0; top:40px; display:grid; min-width:150px; background:var(--bg); padding:6px; border:1px solid var(--border); border-radius:10px; box-shadow:var(--shadow-md) }
+.toolbar details button { border-color:transparent; padding:8px 10px; font-size:14px }
+@media(min-width:1100px) {
+  main { padding:20px 24px 48px; background:var(--canvas) }
+  .paper { border:1px solid var(--border); box-shadow:var(--shadow-sm) }
+  aside.comments:not(.hidden) { position:static; width:320px; box-shadow:none }
 }
-@media (max-width: 820px) {
-  .layout { flex-direction: column; }
-  aside.toc, aside.comments { width: 100%; max-height: 220px; border: none; border-bottom: 1px solid var(--border); }
-  .live-pill { display: none; }
+@media(max-width:840px) {
+  aside.toc { display:none; position:fixed; inset:54px auto 0 0; z-index:6; width:min(300px,100%) }
+  aside.toc.open { display:flex }
+  #showToc { display:inline-flex }
+  .brand .badge { display:none }
+  header { padding:0 6px; gap:5px }
+  .toolbar, #reviewNav { gap:4px }
+  .toolbar button, #showToc { padding:6px; font-size:13px }
+}
+@media(max-width:610px) {
+  .brand, #readingViews button[aria-pressed=true] { display:none }
+  #readingViews { padding:0; margin:0; background:transparent }
+  #readingViews button { padding:6px 4px; color:var(--accent) }
+  #sourceBody { padding:12px 4px; font-size:14px }
+  #sourceBody div { padding-left:3.6em }
+  #sourceBody div::before { width:3em }
+  .toolbar button, #showToc { padding:6px 4px }
+  .toolbar, #reviewNav { gap:2px }
+  .toolbar { flex:1; justify-content:space-between }
+  #commentHere { padding:6px 8px }
+  #reviewNav { font-size:12px }
+  .toolbar summary { width:30px }
+  #scope { padding:6px; font-size:11px }
+  .reading-add { left:-22px }
+  aside.comments { top:24vh; border-top:1px solid var(--border) }
+}
+@media(max-width:410px) {
+  #prevChange, #nextChange { font-size:0; min-width:30px; justify-content:center }
+  #prevChange::after, #nextChange::after { font-size:15px; content:'↑' }
+  #nextChange::after { content:'↓' }
 }
 </style>
 </head>
 <body>
 <header>
+  <button id="showToc">目录</button>
   <div class="brand">
-    <span class="brand-mark">DT</span>
+    <img class="brand-mark" src="/static/app.svg" alt="DocTool">
     <span id="projectName">DocTool 网页评审</span>
     <span class="badge" id="projectVersion">只读快照</span>
     <span class="live-pill"><span class="live-dot"></span><span id="statusMsg">已连接 · 实时同步</span></span>
   </div>
   <div class="toolbar">
+    <div id="readingViews" role="group" aria-label="章节视图" hidden>
+      <button id="viewBody" aria-pressed="true">正文</button>
+      <button id="viewSource" aria-pressed="false" title="查看本章只读 Markdown 源码">源码</button>
+    </div>
+    <div id="reviewNav" hidden>
+      <button id="prevChange" aria-label="上一处改动">上一处</button><span id="position" aria-live="polite"></span>
+      <button id="nextChange" aria-label="下一处改动">下一处</button>
+    </div>
+    <button id="commentHere" title="在当前段落添加批注">批注</button>
+    <details><summary aria-label="更多操作">⋯</summary><div>
     <button id="toggleCommentsBtn">批注栏 (0)</button>
     <button id="exportJsonBtn" title="断网或跨网段时导出批注 JSON 给作者导入">导出离线批注</button>
-    <button id="themeBtn">主题</button>
+    <button id="themeBtn">主题</button></div></details>
   </div>
 </header>
 
@@ -448,18 +476,15 @@ body.dark .tok-num { color: #79c0ff; }
           <label class="toggle-label"><input type="checkbox" id="onlyChanged"> 仅改动</label>
         </div>
       </div>
-      <input class="toc-search" id="tocSearch" type="search" placeholder="筛选章节或文件名..." />
+      <input class="toc-search" id="tocSearch" type="search" placeholder="搜索章节…" />
     </div>
     <div class="toc-scroll" id="tocList"></div>
   </aside>
 
   <main id="mainScroll">
     <div class="paper">
-      <div class="chapter-meta-bar">
-        <span class="chapter-path" id="chapterPath">准备加载章节...</span>
-        <div class="chapter-chips" id="chapterChips"></div>
-      </div>
-      <article class="doc-body" id="docBody">正在加载文档...</article>
+      <article class="doc-body markdown-body" id="docBody">正在加载文档...</article>
+      <div id="sourceBody" role="region" aria-label="Markdown 源码（只读）" hidden></div>
       <div class="chapter-nav">
         <button id="prevChapterBtn" class="ghost">← 上一章</button>
         <button id="nextChapterBtn" class="ghost">下一章 →</button>
@@ -467,10 +492,10 @@ body.dark .tok-num { color: #79c0ff; }
     </div>
   </main>
 
-  <aside class="comments" id="commentsDrawer">
+  <aside class="comments hidden" id="commentsDrawer">
     <div class="panel-head">
       <div class="panel-head-row">
-        <strong id="commentsTitle">本轮批注 (0)</strong>
+        <button id="closeComments">收起</button><strong id="commentsTitle">本轮批注 (0)</strong>
         <label class="toggle-label"><input type="checkbox" id="onlyCurrentChapter" checked> 仅当前章</label>
       </div>
       <select class="filter-select" id="authorFilter"><option value="">全部评审人</option></select>
@@ -479,7 +504,7 @@ body.dark .tok-num { color: #79c0ff; }
       <div class="composer" id="composer">
         <div class="status-msg" id="composerTarget"></div>
         <input id="authorInput" placeholder="你的姓名或工号（仅存本地浏览器）" />
-        <textarea id="commentInput" placeholder="输入评审意见（Ctrl + Enter 快捷提交）..."></textarea>
+        <textarea id="commentInput" placeholder="哪里需要修改？"></textarea>
         <div style="display:flex;gap:8px;justify-content:flex-end;">
           <button id="cancelCommentBtn">取消</button>
           <button class="primary" id="submitCommentBtn">提交批注</button>
@@ -490,6 +515,7 @@ body.dark .tok-num { color: #79c0ff; }
   </aside>
 </div>
 
+<footer id="scope">正在读取快照…</footer>
 <div class="lightbox" id="mermaidLightbox" title="点击空白或按 Esc 关闭">
   <div class="lightbox-card" onclick="event.stopPropagation()">
     <div class="lightbox-bar">
@@ -515,6 +541,7 @@ body.dark .tok-num { color: #79c0ff; }
   const state = {
     manifest: null,
     currentChapter: null,
+    source: false,
     comments: [],
     pendingTarget: null,
     zoom: 1,
@@ -589,62 +616,12 @@ body.dark .tok-num { color: #79c0ff; }
   }
 
   function createRenderer() {
-    const md = window.markdownit({ html: false, linkify: true, breaks: false });
-
-    ["paragraph_open", "heading_open"].forEach((rule) => {
-      const orig = md.renderer.rules[rule] || ((t, i, o, e, s) => s.renderToken(t, i, o));
-      md.renderer.rules[rule] = function (tokens, idx, opts, env, self) {
-        const tok = tokens[idx];
-        if (tok.map && tok.level === 0) {
-          tok.attrSet("data-line-start", String(tok.map[0] + 1));
-          tok.attrSet("data-line-end", String(tok.map[1]));
-          tok.attrJoin("class", "review-block");
-        }
-        return orig(tokens, idx, opts, env, self);
-      };
-    });
-
-    [
-      ["table_open", "table_close"],
-      ["bullet_list_open", "bullet_list_close"],
-      ["ordered_list_open", "ordered_list_close"],
-      ["blockquote_open", "blockquote_close"],
-    ].forEach(([openRule, closeRule]) => {
-      const origOpen = md.renderer.rules[openRule] || ((t, i, o, e, s) => s.renderToken(t, i, o));
-      const origClose = md.renderer.rules[closeRule] || ((t, i, o, e, s) => s.renderToken(t, i, o));
-      md.renderer.rules[openRule] = function (tokens, idx, opts, env, self) {
-        const tok = tokens[idx];
-        const html = origOpen(tokens, idx, opts, env, self);
-        if (tok.map && tok.level === 0) {
-          return '<div class="review-block" data-line-start="' + (tok.map[0] + 1) + '" data-line-end="' + tok.map[1] + '">' + html;
-        }
-        return html;
-      };
-      md.renderer.rules[closeRule] = function (tokens, idx, opts, env, self) {
-        const tok = tokens[idx];
-        const html = origClose(tokens, idx, opts, env, self);
-        return tok.level === 0 ? html + "</div>" : html;
-      };
-    });
-
-    const origFence = md.renderer.rules.fence;
-    md.renderer.rules.fence = function (tokens, idx, opts, env, self) {
-      const tok = tokens[idx];
-      const info = (tok.info || "").trim().toLowerCase();
-      const ls = tok.map ? tok.map[0] + 1 : 1;
-      const le = tok.map ? tok.map[1] : ls;
-      if (info === "mermaid") {
-        const escaped = md.utils.escapeHtml(tok.content);
-        return '<div class="review-block mermaid-wrap" data-line-start="' + ls + '" data-line-end="' + le + '"><div class="mermaid">' + escaped + '</div></div>';
-      }
-      const rendered = origFence ? origFence(tokens, idx, opts, env, self) : self.renderToken(tokens, idx, opts);
-      return '<div class="review-block" data-line-start="' + ls + '" data-line-end="' + le + '">' + rendered + '</div>';
-    };
-
+    const md = createReadingRenderer(true);
     const origImage = md.renderer.rules.image || ((t, i, o, e, s) => s.renderToken(t, i, o));
     md.renderer.rules.image = function (tokens, idx, opts, env, self) {
       const tok = tokens[idx];
       let src = tok.attrGet("src") || "";
+      if (/^(?:[a-z]+:|[\\/]{2})/i.test(src)) return md.utils.escapeHtml(tok.content || '已阻止远程图片');
       let width = "";
       const sizeMatch = src.match(/^(.*?)\s*=(\d+)x(\d+)$/);
       if (sizeMatch) { src = sizeMatch[1].trim(); width = sizeMatch[2]; }
@@ -666,22 +643,6 @@ body.dark .tok-num { color: #79c0ff; }
   }
 
   const md = createRenderer();
-  if (window.mermaid) {
-    window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict" });
-  }
-
-  function rewriteImageUrls(markdownText) {
-    let inFence = false;
-    return markdownText.split("\n").map((line) => {
-      if (/^\s*(```|~~~)/.test(line)) { inFence = !inFence; return line; }
-      if (inFence) return line;
-      return line.replace(/!\[([^\]]*)\]\(([^)\n]+?)(?:\s*=(\d+)x(\d+))?\)(?:\{width=(\d+)\})?/g, function (_m, alt, src, w1, _h1, w2) {
-        const w = w1 || w2 || "";
-        const cleanSrc = src.trim().replace(/ /g, "%20");
-        return "![" + alt + "](" + cleanSrc + (w ? ' "w=' + w + '"' : "") + ")";
-      });
-    }).join("\n");
-  }
 
   function collectOrderedFiles(nodes, out) {
     (nodes || []).forEach((n) => {
@@ -727,7 +688,7 @@ body.dark .tok-num { color: #79c0ff; }
       const caretClass = hasChildren ? ("caret" + (isCollapsed ? "" : " open")) : "caret leaf";
       row.innerHTML =
         '<span class="tree-left">' +
-          '<span class="' + caretClass + '">▶</span>' +
+          '<span aria-hidden="true" class="' + caretClass + '">▶</span>' +
           '<span class="toc-title" title="' + esc(n.label) + '">' + esc(n.label) + '</span>' +
         '</span>' +
         '<span class="toc-badges">' +
@@ -735,6 +696,9 @@ body.dark .tok-num { color: #79c0ff; }
           (n.changed ? '<span class="dot" title="本轮有改动"></span>' : '') +
         '</span>';
 
+      row.tabIndex = 0;
+      row.setAttribute("role", "button");
+      row.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); row.click(); } };
       row.onclick = () => {
         if (hasChildren) {
           if (state.collapsedFolders.has(n.id)) state.collapsedFolders.delete(n.id);
@@ -815,19 +779,8 @@ body.dark .tok-num { color: #79c0ff; }
         badge.textContent = "💬 " + hits.length;
         badge.title = "点击在右侧批注栏查看";
         badge.onclick = (ev) => { ev.stopPropagation(); focusCommentCard(latest.comment_id || latest.id); };
-        el.appendChild(badge);
+        (el.cells?.[0] || el).appendChild(badge);
 
-        const strip = document.createElement("div");
-        strip.className = "block-comment-strip";
-        const preview = (latest.text || "").replace(/\s+/g, " ").slice(0, 60);
-        const extra = hits.length > 1 ? (" 等 " + hits.length + " 条") : "";
-        const resolvedTag = latest.status === "resolved" ? " · ✓已解决" : "";
-        strip.innerHTML =
-          '<span class="block-comment-strip-text">💬 <b>' + esc(latest.author || "评审人") + '</b>：' +
-          esc(preview) + esc(extra) + esc(resolvedTag) + '</span>' +
-          '<span class="block-comment-strip-action">查看 ▸</span>';
-        strip.onclick = (ev) => { ev.stopPropagation(); focusCommentCard(latest.comment_id || latest.id); };
-        el.appendChild(strip);
       }
     });
   }
@@ -856,7 +809,7 @@ body.dark .tok-num { color: #79c0ff; }
     document.getElementById("toggleCommentsBtn").textContent = "批注栏 (" + state.comments.length + ")";
 
     if (filtered.length === 0) {
-      list.innerHTML = '<div class="empty-comments">暂无批注<br>鼠标悬停正文段落左侧，点击 <strong>＋</strong> 即可精准批注。</div>';
+      list.innerHTML = '<div class="empty-comments">暂无批注</div>';
       updateBlockCommentBadges();
       return;
     }
@@ -871,7 +824,7 @@ body.dark .tok-num { color: #79c0ff; }
       card.innerHTML =
         '<div class="comment-header">' +
           '<div class="author-wrap"><span class="avatar">' + esc(initial) + '</span><span class="comment-author">' + esc(c.author) + '</span></div>' +
-          '<span style="display:inline-flex;gap:5px;align-items:center;">' + pillHtml + '<span class="line-tag">L' + c.line_no + '</span></span>' +
+          '<span style="display:inline-flex;gap:5px;align-items:center;">' + pillHtml + '<span class="line-tag">' + (c.line_no ? 'L' + c.line_no : '需复核') + '</span></span>' +
         '</div>' +
         (c.quote ? '<div class="comment-quote">' + esc(c.quote) + '</div>' : '') +
         '<div class="comment-body">' + esc(c.text).replace(/\n/g, "<br>") + '</div>';
@@ -879,7 +832,7 @@ body.dark .tok-num { color: #79c0ff; }
         if (!state.currentChapter || state.currentChapter.rel_path !== c.rel_path) {
           await loadChapter(c.rel_path);
         }
-        highlightLine(c.line_no);
+        if (c.line_no && state.currentChapter?.rel_path === c.rel_path) highlightLine(c.line_no);
       };
       list.appendChild(card);
     });
@@ -887,6 +840,10 @@ body.dark .tok-num { color: #79c0ff; }
   }
 
   function highlightLine(lineNo) {
+    if (state.source) {
+      selectSource(lineNo);
+      return;
+    }
     const blocks = document.querySelectorAll("#docBody .review-block");
     let target = null;
     blocks.forEach((el) => {
@@ -904,10 +861,29 @@ body.dark .tok-num { color: #79c0ff; }
   function openComposer(lineStart, lineEnd, quote) {
     const drawer = document.getElementById("commentsDrawer");
     if (drawer.classList.contains("hidden")) drawer.classList.remove("hidden");
-    state.pendingTarget = { lineStart, lineEnd, quote };
-    document.getElementById("composerTarget").textContent = "批注位置：" + state.currentChapter.rel_path + " · 第 " + lineStart + " 行";
-    document.getElementById("authorInput").value = localStorage.getItem("doc_tool_reviewer") || "";
-    document.getElementById("commentInput").value = "";
+    const ch = state.currentChapter;
+    const input = document.getElementById("commentInput");
+    if (state.pendingTarget && input.value && !validTarget()) {
+      showToast("已保留原批注，请核对并重新定位");
+      document.getElementById("composerTarget").textContent = "原位置已变化 · 再点一次批注确认新位置";
+      if (!state.retarget || state.retarget !== ch.content_hash + ':' + ch.rel_path + ':' + lineStart) {
+        state.retarget = ch.content_hash + ':' + ch.rel_path + ':' + lineStart;
+        return;
+      }
+    } else if (state.pendingTarget && input.value && lineStart !== state.pendingTarget.lineStart) {
+      showToast("请先提交或取消当前批注");
+      return;
+    }
+    state.retarget = null;
+    state.pendingTarget = Object.freeze({ lineStart, lineEnd, quote, path:ch.rel_path,
+      hash:ch.content_hash, version:ch.snapshot_version, chapter:ch.chapter_no });
+    const title = state.manifest.chapters.find(item => item.rel_path === ch.rel_path)?.title || ch.title;
+    byId("composerTarget").textContent = title + " · 第 " + lineStart + " 行";
+    const author = document.getElementById('authorInput');
+    const saved = localStorage.getItem("doc_tool_reviewer");
+    if (saved) author.value = saved;
+    author.hidden = !!saved;
+    document.getElementById('composerTarget').textContent += ' · ' + quote.slice(0,80);
     document.getElementById("composer").classList.add("open");
     document.getElementById("commentInput").focus();
   }
@@ -923,49 +899,169 @@ body.dark .tok-num { color: #79c0ff; }
     nextBtn.onclick = () => { if (idx >= 0 && idx < ordered.length - 1) loadChapter(ordered[idx + 1]); };
   }
 
-  async function loadChapter(relPath) {
-    const ch = await apiGet("/api/chapter?path=" + encodeURIComponent(relPath));
-    state.currentChapter = ch;
-    document.getElementById("chapterPath").textContent = ch.rel_path;
-    const chips = document.getElementById("chapterChips");
-    const changedLen = (ch.changed_lines || []).length;
-    chips.innerHTML =
-      (ch.changed ? '<span class="chip changed">本轮改动' + (changedLen ? ' · ' + changedLen + ' 行' : '') + '</span>' : '<span class="chip">未改动</span>');
+  const byId = id => document.getElementById(id);
+  const positions = () => state.manifest?.review?.positions || [];
+  function setDrawerOpen(open) {
+    byId('commentsDrawer').classList.toggle('hidden', !open);
+    document.querySelector('details').open = false;
+  }
+  function validTarget() {
+    const t = state.pendingTarget, c = state.currentChapter;
+    return t && c && t.path === c.rel_path && t.hash === c.content_hash &&
+      t.version === c.snapshot_version && t.version === state.manifest.snapshot_version;
+  }
+  function updatePosition(index) {
+    const all = positions();
+    state.index = index;
+    byId('reviewNav').hidden = !all.length;
+    byId('position').textContent = index < 0 ? '共 '+all.length+' 处' : (index+1)+' / '+all.length;
+    byId('prevChange').disabled = index <= 0;
+    byId('nextChange').disabled = index+1 >= all.length;
+    byId('nextChange').textContent = index+1 >= all.length ? '已到最后一处' : '下一处';
+    const info = state.manifest.review;
+    byId('scope').textContent = (info?.summary || '暂无法比较 · 快照缺少对照信息') +
+      (info?.deleted ? ' · 删除 '+info.deleted+' 处，原文仅在桌面可见' : '');
+  }
+  function go(index) {
+    const item = positions()[index];
+    if (!item) return;
+    const ch = state.currentChapter;
+    if (ch?.rel_path !== item.path || ch.snapshot_version !== state.manifest.snapshot_version) {
+      loadChapter(item.path, index);
+      return;
+    }
+    // 用户在原章继续导航时，丢弃较早发出的跨章请求。
+    ++request;
+    updatePosition(index);
+    const local = positions().filter(c => c.path === item.path);
+    selectReadingChange(byId('docBody'), local.indexOf(item), !state.source);
+    if (state.source) {
+      bodyScroll = null;
+      selectSource(item.line);
+    }
+  }
+  function compose(el) {
+    if (el) openComposer(+el.dataset.lineStart, +el.dataset.lineEnd, readingQuote(el));
+  }
+  byId('prevChange').onclick = () => go(state.index-1);
+  byId('nextChange').onclick = () => go(state.index+1);
+  const activeBody = () => byId(state.source ? 'sourceBody' : 'docBody');
+  byId('commentHere').onclick = () => compose(readingTarget(activeBody()));
 
-    const body = document.getElementById("docBody");
-    body.innerHTML = md.render(rewriteImageUrls(ch.text), { relPath: ch.rel_path });
-    body.querySelectorAll(".review-block").forEach((el) => {
-      const btn = document.createElement("button");
-      btn.className = "add-comment-btn";
-      btn.type = "button";
-      btn.textContent = "+";
-      btn.title = "在此段添加批注";
-      btn.onclick = (ev) => {
-        ev.stopPropagation();
-        const ls = parseInt(el.dataset.lineStart || "1", 10);
-        const le = parseInt(el.dataset.lineEnd || String(ls), 10);
-        const quote = (el.innerText || "").replace(/^\+\s*/, "").trim().slice(0, 120);
-        openComposer(ls, le, quote);
-      };
-      el.prepend(btn);
-    });
-    const changedSet = new Set(ch.changed_lines || []);
-    if (changedSet.size > 0) {
-      body.querySelectorAll(".review-block").forEach((el) => {
-        const ls = parseInt(el.dataset.lineStart || "1", 10);
-        const le = parseInt(el.dataset.lineEnd || String(ls), 10);
-        for (let ln = ls; ln <= le; ln++) {
-          if (changedSet.has(ln)) { el.classList.add("block-changed"); break; }
-        }
+  function selectSource(line, scroll=true) {
+    const root = byId('sourceBody');
+    root.querySelector('[data-selected]')?.removeAttribute('data-selected');
+    const target = root.children[(line || 1)-1];
+    if (!target) return;
+    target.dataset.selected = 'true';
+    if (scroll) target.scrollIntoView({block:'center'});
+  }
+  byId('sourceBody').onclick = event => {
+    if (event.target.dataset.lineStart) selectSource(+event.target.dataset.lineStart, false);
+  };
+
+  function renderSource(line, scroll=true) {
+    const root = byId('sourceBody');
+    if (!root.childElementCount) {
+      const rows = document.createDocumentFragment();
+      state.currentChapter.text.split(/\r\n?|\n/).forEach((text, i) => {
+        const row = document.createElement('div');
+        row.dataset.lineStart = row.dataset.lineEnd = i + 1;
+        row.textContent = text;
+        if (/^#{1,6}\s/.test(text)) row.className = 'md-heading';
+        if (/^\s*<!--/.test(text)) row.className = 'md-note';
+        rows.append(row);
       });
+      root.append(rows);
+    }
+    selectSource(line, scroll);
+  }
+
+  let bodyScroll = null;
+  function switchView(source) {
+    if (!state.currentChapter || state.source === source) return;
+    const line = Number(readingTarget(activeBody())?.dataset.lineStart || 1);
+    const main = byId('mainScroll');
+    if (source) bodyScroll = main.scrollTop;
+    state.source = source;
+    byId('docBody').hidden = source;
+    byId('sourceBody').hidden = !source;
+    byId('viewBody').setAttribute('aria-pressed', String(!source));
+    byId('viewSource').setAttribute('aria-pressed', String(source));
+    if (source) renderSource(line);
+    else if (bodyScroll !== null) main.scrollTop = bodyScroll;
+    else readingTarget(activeBody(), line)?.scrollIntoView({block:'center'});
+  }
+  byId('viewBody').onclick = () => switchView(false);
+  byId('viewSource').onclick = () => switchView(true);
+  byId('showToc').onclick = () => document.querySelector('.toc').classList.toggle('open');
+  byId('closeComments').onclick = () => setDrawerOpen(false);
+  let request = 0;
+  async function loadChapter(relPath, index, preserve=false) {
+    const id = ++request;
+    const ch = await apiGet("/api/chapter?path=" + encodeURIComponent(relPath));
+    if (id !== request || ch.snapshot_version !== state.manifest.snapshot_version) return;
+    const body = byId('docBody');
+    const savedScroll = byId('mainScroll').scrollTop;
+    const previous = preserve ? readingTarget(activeBody()) : null;
+    const quote = previous && readingQuote(previous);
+    const offset = previous && previous.getBoundingClientRect().top;
+    state.currentChapter = ch;
+    bodyScroll = null;
+    byId('sourceBody').replaceChildren();
+    byId('readingViews').hidden = false;
+    function expandPath(nodes) {
+      for (const node of nodes) {
+        if (node.rel_path === relPath || expandPath(node.children || [])) {
+          state.collapsedFolders.delete(node.id);
+          return true;
+        }
+      }
+      return false;
+    }
+    expandPath(state.manifest.tree || []);
+    document.querySelector('.toc').classList.remove('open');
+    if (state.pendingTarget && !validTarget()) {
+      byId('composerTarget').textContent = '草稿已保留，请返回原位置或重新定位';
+    }
+    const all = positions();
+    index ??= all.findIndex(c => c.path === relPath);
+    updatePosition(index);
+    if (state.source) renderSource(+previous?.dataset.lineStart || all[index]?.line, false);
+    body.innerHTML = md.render(ch.text, { relPath: ch.rel_path });
+    const blocks = readingBlocks(body);
+    blocks.forEach(el => el.classList.add('review-block'));
+    if (!state.manifest.review) {
+      (ch.changed_lines || []).forEach(n => readingTarget(body,n,blocks)?.classList.add('block-changed'));
     }
     body.querySelectorAll("img[title^='w=']").forEach((img) => {
       const w = parseInt(img.title.slice(2), 10);
       if (w > 0) { img.style.width = w + "px"; img.removeAttribute("title"); }
     });
-    if (window.mermaid) {
-      try { await window.mermaid.run({ nodes: body.querySelectorAll(".mermaid") }); } catch (e) {}
-      body.querySelectorAll(".mermaid").forEach((mEl) => {
+    highlightCodeBlocks(body);
+    byId("mainScroll").scrollTop = preserve ? savedScroll : 0;
+    const local = all.filter(c => c.path === relPath);
+    paintChanges(body, local, local.indexOf(all[index]), !preserve && !state.source, blocks);
+    if (state.source && !preserve) selectSource(all[index]?.line);
+    attachReading(body, compose, blocks);
+    if (quote) {
+      const hits = (state.source ? readingBlocks(activeBody()) : blocks).filter(el => readingQuote(el) === quote);
+      if (hits.length === 1) byId('mainScroll').scrollTop += hits[0].getBoundingClientRect().top - offset;
+    }
+    updateNavButtons();
+    renderToc();
+    renderComments();
+
+    // 先开放正文和批注。图表脚本加载期间可以继续阅读或切换章节。
+    const diagrams = body.querySelectorAll('.mermaid');
+    if (diagrams.length) {
+      const mermaid = await loadReadingMermaid('/static/mermaid.min.js');
+      if (!mermaid || !diagrams[0].isConnected) return;
+      mermaid.initialize({startOnLoad:false, securityLevel:'strict',
+        theme:document.body.classList.contains('dark') ? 'dark' : 'default'});
+      try { await mermaid.run({nodes: diagrams}); } catch (e) {}
+      if (!diagrams[0].isConnected) return;
+      diagrams.forEach((mEl) => {
         mEl.onclick = () => {
           state.zoom = 1;
           const stage = document.getElementById("mermaidLightboxBody");
@@ -976,11 +1072,6 @@ body.dark .tok-num { color: #79c0ff; }
         };
       });
     }
-    highlightCodeBlocks(body);
-    document.getElementById("mainScroll").scrollTop = 0;
-    updateNavButtons();
-    renderToc();
-    renderComments();
   }
 
   async function submitComment() {
@@ -990,23 +1081,37 @@ body.dark .tok-num { color: #79c0ff; }
       showToast("请填写评审人姓名和批注内容");
       return;
     }
-    localStorage.setItem("doc_tool_reviewer", author);
+    if (state.sending) return;
+    if (!validTarget()) {
+      showToast('原位置已变化，请重新定位');
+      return;
+    }
+    const target = state.pendingTarget;
+    state.sending = true;
+    byId('submitCommentBtn').disabled = true;
     try {
       const res = await apiPost("/api/comments", {
         author,
         text,
-        rel_path: state.currentChapter.rel_path,
+        rel_path: target.path,
+        snapshot_version: target.version,
         line_no: state.pendingTarget.lineStart,
         line_end: state.pendingTarget.lineEnd,
         quote: state.pendingTarget.quote,
-        content_hash: state.currentChapter.content_hash,
-        chapter_no: state.currentChapter.chapter_no,
+        content_hash: target.hash,
+        chapter_no: target.chapter,
       });
       const created = Object.assign({ status: "open" }, res.comment || {});
-      state.comments.push(created);
-      document.getElementById("composer").classList.remove("open");
-      document.getElementById("statusMsg").textContent = "批注已提交并实时同步";
-      showToast("批注已提交，已实时同步到作者端");
+      if (target.version === state.manifest.snapshot_version &&
+          (!created.comment_id || !state.comments.some(c => c.comment_id === created.comment_id))) state.comments.push(created);
+      localStorage.setItem("doc_tool_reviewer", author);
+      if (state.pendingTarget === target && byId('commentInput').value.trim() === text) {
+        byId('commentInput').value = '';
+        state.pendingTarget = null;
+        byId("composer").classList.remove("open");
+      }
+      document.getElementById("statusMsg").textContent = "批注已提交";
+      showToast("批注已提交，等待作者端同步");
       renderToc();
       renderComments();
       const cid = created.comment_id || created.id;
@@ -1018,6 +1123,7 @@ body.dark .tok-num { color: #79c0ff; }
       setTimeout(async () => {
         try {
           const cdata = await apiGet("/api/comments");
+          if (cdata.snapshot_version !== state.manifest.snapshot_version) return;
           state.comments = cdata.comments || [];
           renderToc();
           renderComments();
@@ -1025,6 +1131,9 @@ body.dark .tok-num { color: #79c0ff; }
       }, 1000);
     } catch (err) {
       showToast("提交失败：" + err.message);
+    } finally {
+      state.sending = false;
+      byId('submitCommentBtn').disabled = false;
     }
   }
 
@@ -1033,10 +1142,13 @@ body.dark .tok-num { color: #79c0ff; }
     if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") { ev.preventDefault(); submitComment(); }
   });
   document.getElementById("cancelCommentBtn").onclick = () => {
+    state.pendingTarget = null;
+    byId('commentInput').value = '';
+    setDrawerOpen(false);
     document.getElementById("composer").classList.remove("open");
   };
   document.getElementById("toggleCommentsBtn").onclick = () => {
-    document.getElementById("commentsDrawer").classList.toggle("hidden");
+    setDrawerOpen(byId("commentsDrawer").classList.contains("hidden"));
   };
   document.getElementById("expandAllBtn").onclick = () => {
     state.collapsedFolders.clear();
@@ -1063,10 +1175,12 @@ body.dark .tok-num { color: #79c0ff; }
     URL.revokeObjectURL(a.href);
   };
   document.getElementById("themeBtn").onclick = () => {
+    document.querySelector('.toolbar details').open = false;
     document.body.classList.toggle("dark");
+    document.body.classList.toggle("dark-theme");
     localStorage.setItem("doc_tool_review_theme", document.body.classList.contains("dark") ? "dark" : "light");
   };
-  if (localStorage.getItem("doc_tool_review_theme") === "dark") document.body.classList.add("dark");
+  if (localStorage.getItem("doc_tool_review_theme") === "dark") document.body.classList.add("dark","dark-theme");
   document.getElementById("onlyChanged").onchange = renderToc;
   document.getElementById("tocSearch").oninput = renderToc;
   document.getElementById("onlyCurrentChapter").onchange = renderComments;
@@ -1090,34 +1204,51 @@ body.dark .tok-num { color: #79c0ff; }
     if (!state.manifest) return;
     try {
       const cdata = await apiGet("/api/comments");
+      if (cdata.snapshot_version < state.manifest.snapshot_version) return;
       const fresh = cdata.comments || [];
       const sig = (arr) => arr.map((c) => String(c.comment_id || c.id || "") + ":" + String(c.status || "open") + ":" + (c.synced ? "1" : "0")).join("|");
-      if (sig(fresh) !== sig(state.comments)) {
+      if (cdata.snapshot_version && state.manifest.snapshot_version && cdata.snapshot_version !== state.manifest.snapshot_version) {
+        const latest = await apiGet("/api/manifest");
+        if (latest.snapshot_version <= state.manifest.snapshot_version) return;
+        const old = state.currentChapter?.rel_path;
+        const keep = latest.chapters.some(c => c.rel_path === old);
+        const next = keep ? old : latest.review?.positions[0]?.path || latest.chapters[0]?.rel_path;
+        state.comments = fresh;
+        state.manifest = latest;
+        if (next) await loadChapter(next, undefined, keep);
+        else {
+          switchView(false);
+          state.currentChapter = null;
+          byId('readingViews').hidden = true;
+          byId('sourceBody').replaceChildren();
+          byId('docBody').textContent = '当前快照没有可浏览的章节';
+          updatePosition(-1);
+          renderToc();
+          renderComments();
+        }
+      } else if (sig(fresh) !== sig(state.comments)) {
         state.comments = fresh;
         renderToc();
         renderComments();
-      }
-      if (cdata.snapshot_version && state.manifest.snapshot_version && cdata.snapshot_version !== state.manifest.snapshot_version) {
-        state.manifest = await apiGet("/api/manifest");
-        if (state.currentChapter) {
-          await loadChapter(state.currentChapter.rel_path);
-          document.getElementById("statusMsg").textContent = "已同步作者最新快照";
-        }
       }
     } catch (_e) {}
   }, 5000);
 
   async function init() {
     try {
-      state.manifest = await apiGet("/api/manifest");
+      const [manifest, cdata] = await Promise.all([apiGet("/api/manifest"), apiGet("/api/comments")]);
+      state.manifest = manifest;
       document.getElementById("projectName").textContent = state.manifest.project_name || "DocTool 网页评审";
       document.getElementById("projectVersion").textContent = state.manifest.version ? ("v" + state.manifest.version) : "只读快照";
-      const cdata = await apiGet("/api/comments");
       state.comments = cdata.comments || [];
+      state.collapsedFolders = new Set(collectFolderIds(state.manifest.tree || [], []));
       renderToc();
       const ordered = collectOrderedFiles(state.manifest.tree || [], []);
-      if (ordered.length > 0) {
-        await loadChapter(ordered[0]);
+      updatePosition(-1);
+      if (positions().length) {
+        await loadChapter(positions()[0].path, 0);
+      } else if (ordered.length > 0) {
+        await loadChapter(ordered.find(p => !/(^|\/)_(index|revision_record)\.md$/i.test(p)) || ordered[0]);
       } else if (state.manifest.chapters && state.manifest.chapters.length > 0) {
         await loadChapter(state.manifest.chapters[0].rel_path);
       } else {

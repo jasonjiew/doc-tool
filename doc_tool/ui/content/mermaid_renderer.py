@@ -69,13 +69,13 @@ class OfficialMermaidRenderer:
         from doc_tool.resources import resource_path
         try:
             tpl = resource_path("web_preview", "preview.html")
-            if Path(tpl).exists():
-                self._view.load(QUrl.fromLocalFile(tpl))
-            else:
+            if not Path(tpl).exists():
                 raise FileNotFoundError(tpl)
         except Exception:
-            tpl_path = Path(__file__).resolve().parent.parent.parent / "resources" / "web_preview" / "preview.html"
-            self._view.load(QUrl.fromLocalFile(str(tpl_path)))
+            tpl = str(Path(__file__).resolve().parent.parent.parent / "resources" / "web_preview" / "preview.html")
+        url = QUrl.fromLocalFile(tpl)
+        url.setFragment("mermaid-worker")
+        self._view.load(url)
 
         # 等待页面初始化就绪
         if not self._page_ready:
@@ -115,7 +115,8 @@ class OfficialMermaidRenderer:
         new QWebChannel(qt.webChannelTransport, async function(ch) {{
             const bridge = ch.objects.mermaidWorkerBridge;
             try {{
-                if (typeof mermaid === 'undefined') {{
+                const mermaid = await window.ensureMermaid();
+                if (!mermaid) {{
                     bridge.onRenderComplete(JSON.stringify({{ ok: false, error: 'Mermaid 运行库未加载' }}));
                     return;
                 }}
@@ -216,6 +217,8 @@ class OfficialMermaidRenderer:
         new QWebChannel(qt.webChannelTransport, async function(ch) {{
             const bridge = ch.objects.mermaidWorkerBridge;
             try {{
+                const mermaid = await window.ensureMermaid();
+                if (!mermaid) throw new Error('Mermaid 运行库未加载');
                 await mermaid.parse({json.dumps(source)});
                 bridge.onRenderComplete(JSON.stringify({{ ok: true }}));
             }} catch (err) {{

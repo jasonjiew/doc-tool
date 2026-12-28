@@ -60,6 +60,7 @@ from doc_tool.domain.blocks import (  # noqa: E402
     KIND_TABLE,
     parse_blocks,
 )
+from doc_tool.kernel_shared.document_fields import iter_fields, property_name, sync_document_fields
 from doc_tool.kernel_shared.code_marker import (  # noqa: E402
     code_container_lines,
     is_code_container,
@@ -1031,73 +1032,8 @@ def normalized_part(package: DocxPackage, name: str, remove_update_fields: bool 
 # 与 scripts/build_docx.py 的 update_headers 保持同一替换语义：构建会按清单把
 # 页眉中的文档编号/版本号文本更新为当前值，校验时对模板与输出两侧同时应用
 # 该规范化，避免把「预期内的页眉版本更新」误报为模板部件变化。
-_HEADER_DOC_NO_RE = re.compile(r"^[a-zA-Z0-9_-]+-\d+-\d+-\d+$")
-_HEADER_VERSION_RE = re.compile(r"^\d+\.\d+$")
-
-
 def _normalize_header_fields(root, config: Dict) -> None:
-    """把页眉/页脚文本节点与 DOCPROPERTY 域中的文档编号/版本号/文件名称替换为清单配置值（与构建侧一致）。"""
-    doc_no = str(config.get("documentNo", ""))
-    doc_ver = str(config.get("documentVersion", ""))
-    doc_name = str(config.get("documentName", ""))
-
-    # 0. 扫描更新 w:fldSimple 域缓存值
-    for fld in root.iter(qn("fldSimple")):
-        inst = (fld.get(qn("instr")) or "").upper()
-        if "DOCPROPERTY" in inst:
-            for t in fld.iter(qn("t")):
-                if "版本" in inst or "VERSION" in inst:
-                    if doc_ver:
-                        t.text = doc_ver
-                elif "文件编号" in inst or "文档编号" in inst or "DOCNO" in inst:
-                    if doc_no:
-                        t.text = doc_no
-                elif "文件名称" in inst or "文档名称" in inst or "TITLE" in inst:
-                    if doc_name:
-                        t.text = doc_name
-
-    # 1. 扫描更新 DOCPROPERTY 域缓存值
-    flat_runs = [(run, run.getparent()) for run in root.iter(qn("r"))]
-    fld_stack = []
-    for r_node, _ in flat_runs:
-        fld_char = r_node.find(qn("fldChar"))
-        fld_type = fld_char.get(qn("fldCharType")) if fld_char is not None else None
-        if fld_type == "begin":
-            fld_stack.append({"separate": False, "instr": []})
-        elif fld_type == "separate":
-            if fld_stack:
-                fld_stack[-1]["separate"] = True
-        elif fld_type == "end":
-            if fld_stack:
-                fld_stack.pop()
-        elif fld_stack and not fld_stack[-1]["separate"]:
-            for t in r_node.iter(qn("instrText")):
-                fld_stack[-1]["instr"].append(t.text or "")
-        elif fld_stack and fld_stack[-1]["separate"]:
-            full_instr = "".join(fld_stack[-1]["instr"]).upper()
-            if "DOCPROPERTY" in full_instr:
-                for t in r_node.iter(qn("t")):
-                    if "版本" in full_instr or "VERSION" in full_instr:
-                        if doc_ver:
-                            t.text = doc_ver
-                    elif "文件编号" in full_instr or "文档编号" in full_instr or "DOCNO" in full_instr:
-                        if doc_no:
-                            t.text = doc_no
-                    elif "文件名称" in full_instr or "文档名称" in full_instr or "TITLE" in full_instr:
-                        if doc_name:
-                            t.text = doc_name
-
-    # 2. 扫描普通文本节点
-    for t_node in root.iter(qn("t")):
-        if t_node.text is None:
-            continue
-        text = t_node.text.strip()
-        if not text:
-            continue
-        if _HEADER_DOC_NO_RE.match(text) and doc_no:
-            t_node.text = doc_no
-        elif _HEADER_VERSION_RE.match(text) and doc_ver:
-            t_node.text = doc_ver
+    sync_document_fields(root, config, header=True)
 
 
 def _normalized_header_part(package: DocxPackage, name: str, config: Dict) -> Optional[bytes]:
@@ -1592,6 +1528,13 @@ def word_semantic_preservation_errors(
     return errors
 
 
+def _has_page_count_field(instructions: str) -> bool:
+    return any(
+        re.match(r"\s*NUMPAGES\b", code, re.I) or property_name(code).casefold() == "pages"
+        for code in instructions.splitlines()
+    )
+
+
 def cover_values(package: DocxPackage) -> Tuple[Dict[str, str], Dict[str, str]]:
     values: Dict[str, str] = {}
     fields: Dict[str, str] = {}
@@ -1610,7 +1553,7 @@ def cover_values(package: DocxPackage) -> Tuple[Dict[str, str], Dict[str, str]]:
             if label in expected:
                 cell = cells[index + 1]
                 values[label] = _cell_text(cell)
-                fields[label] = "".join(node.text or "" for node in cell.iter(qn("instrText"))).strip()
+                fields[label] = "\n".join(code.strip() for code, _ in iter_fields(cell))
     return values, fields
 
 
@@ -1782,7 +1725,7 @@ def validate(
     cover_ok = not enforce_cover or (
         cover_text.get("文件编号", "").strip() == str(config.get("documentNo", "")).strip()
         and cover_ver == cfg_ver
-        and "NUMPAGES" in cover_fields.get("页数", "").upper()
+        and _has_page_count_field(cover_fields.get("页数", ""))
     )
     toc_instruction = " ".join(node.text or "" for node in output.document.iter(qn("instrText")))
     output_fld_simple = " ".join(node.get(qn("instr")) or "" for node in output.document.iter(qn("fldSimple")))
@@ -1860,7 +1803,7 @@ def validate(
     report.row_check(name="Footer {0}保持模板体系".format(phase), ok=not preservation["footers"], detail="；".join(preservation["footers"]), warn_only=bool(require_refreshed))
     report.row_check(name="settings.xml {0}保持模板体系".format(phase), ok=not preservation["settings"], detail="；".join(preservation["settings"]), warn_only=bool(require_refreshed))
     if enforce_cover:
-        report.row_check(name="封面编号、版本与 NUMPAGES 字段正确", ok=cover_ok, detail=str(cover_text), warn_only=bool(require_refreshed))
+        report.row_check(name="封面编号、版本与总页数域正确", ok=cover_ok, detail=str(cover_text), warn_only=bool(require_refreshed))
     if enforce_toc:
         report.row_check(name="TOC 域存在", ok=has_toc)
 

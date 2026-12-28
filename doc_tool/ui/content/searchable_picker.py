@@ -337,8 +337,13 @@ class SearchablePickerPopup(QDialog):
         self.resize(width, height)
         if anchor is not None and anchor.isVisible():
             position = anchor.mapToGlobal(QPoint(0, anchor.height() + 4))
-            if position.y() + height > screen.bottom():
-                position.setY(anchor.mapToGlobal(QPoint(0, 0)).y() - height - 4)
+            above = anchor.mapToGlobal(QPoint(0, 0)).y() - height - 4
+            if anchor.property("popupAbove"):
+                position.setX(position.x() + anchor.width() - width)
+                if above >= screen.top() + 8 or position.y() + height > screen.bottom():
+                    position.setY(above)
+            elif position.y() + height > screen.bottom():
+                position.setY(above)
         else:
             position = screen.center() - QPoint(width // 2, height // 2)
         x = max(screen.left() + 8, min(position.x(), screen.right() - width - 7))

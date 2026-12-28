@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, QUrl, Signal, Slot
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -68,6 +68,7 @@ class _PreviewBrowser(QTextBrowser):
     def __init__(self, parent=None, editor_panel=None):
         super().__init__(parent)
         self._last_width = -1
+        self._has_images = False
         self._editor_panel = editor_panel
         self.setMouseTracking(True)
 
@@ -82,6 +83,8 @@ class _PreviewBrowser(QTextBrowser):
     def adjust_images(self) -> None:
         viewport_w = self.viewport().width()
         self._last_width = viewport_w
+        if not self._has_images:
+            return
         doc = self.document()
         doc_margin = doc.documentMargin()
         avail_w = max(50.0, viewport_w - 2 * doc_margin - 28)
@@ -307,8 +310,19 @@ class WorkspacePreview:
         self.browser = None
         self.owner = None
         self._last_owner = None
+        self.closed = False
         #: 本次 acquire 是否把已有浏览器交给过另一个文档的适配器（需重置滚动）。
         self.reused_across_documents = False
+
+    def shutdown(self) -> None:
+        self.closed = True
+        if self.owner is not None:
+            self.owner._release_fidelity(discard=True)
+        elif self.browser is not None:
+            self.browser.cleanup()
+            self.browser.deleteLater()
+            self.browser = None
+        self._last_owner = None
 
     def acquire(self, adapter: PreviewAdapter):
         previous_owner = self.owner
@@ -369,6 +383,7 @@ class PreviewAdapter(QWidget):
         self._fidelity_available = True
         self._fidelity_connections = []
         self._awaiting_content = False
+        self._rendered = False
         self._fidelity_browser: Optional[Any] = None
         self._light_browser: Optional[_PreviewBrowser] = None
         self._current_text: str = ""
@@ -434,13 +449,22 @@ class PreviewAdapter(QWidget):
 
     def _init_browsers(self) -> None:
         self._light_browser = _PreviewBrowser(self._stack, editor_panel=self._editor_panel)
+        self._light_scrolled = False
+        self._light_browser.verticalScrollBar().actionTriggered.connect(self._on_light_scroll)
         self._light_browser.setReadOnly(True)
         self._light_browser.setOpenExternalLinks(False)
         self._light_browser.anchorClicked.connect(self.anchorClicked)
         self._stack.addWidget(self._light_browser)
         self._update_banner_ui()
 
+    def _on_light_scroll(self, _action) -> None:
+        if getattr(self, "_reading", False) and self._editor_panel is not None:
+            self._light_scrolled = True
+            self._editor_panel.reading_started = True
+
     def _acquire_fidelity(self) -> bool:
+        if self._workspace_preview.closed:
+            return False
         if self._fidelity_browser is not None:
             return True
         try:
@@ -504,7 +528,14 @@ class PreviewAdapter(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        if self._mode == PreviewMode.FIDELITY and self._fidelity_available:
+        if getattr(self, "_reading", False) and self._workspace_preview.browser is None:
+            # 首次加载 Chromium 前先让已有的轻量正文完成绘制，切章后不再抢占预览。
+            QTimer.singleShot(60, self, self._acquire_visible_preview)
+        else:
+            self._acquire_visible_preview()
+
+    def _acquire_visible_preview(self) -> None:
+        if self.isVisible() and self._mode == PreviewMode.FIDELITY and self._fidelity_available:
             self._acquire_fidelity()
 
     def hideEvent(self, event) -> None:
@@ -526,6 +557,7 @@ class PreviewAdapter(QWidget):
             )
             self._btn_mode.setText("切换高保真" if self._fidelity_available else "高保真不可用")
             self._btn_mode.setEnabled(self._fidelity_available)
+        self._banner_frame.setVisible(not getattr(self, '_reading', False) or self._mode != PreviewMode.FIDELITY)
         self._btn_diag.setVisible(not self._fidelity_available)
         self._btn_retry.setVisible(not self._fidelity_available)
 
@@ -593,8 +625,16 @@ class PreviewAdapter(QWidget):
         if self._awaiting_content and self._fidelity_browser is not None:
             self._awaiting_content = False
             self._lbl_status.clear()
+            scroll = self._light_browser.verticalScrollBar()
+            fraction = scroll.value() / max(1, scroll.maximum())
             self._stack.setCurrentWidget(self._fidelity_browser)
-            if self._editor_panel is not None:
+            if self._light_scrolled and getattr(self, "_reading", False):
+                # 两种排版的总高度不同，沿用用户在轻量正文中主动滚动的比例。
+                self._fidelity_browser.page().runJavaScript(
+                    f"window.scrollTo(0, (document.documentElement.scrollHeight - innerHeight) * {fraction})"
+                )
+            self._light_scrolled = False
+            if self._editor_panel is not None and not getattr(self, '_reading', False):
                 self._editor_panel._sync_preview_scroll()
 
     def _on_fidelity_crashed(self, err_msg: str) -> None:
@@ -616,10 +656,15 @@ class PreviewAdapter(QWidget):
         snapshot: Optional[PreviewSnapshot] = None,
     ) -> None:
         """接收来自编辑器的最新正文更新并分发到活跃视图。"""
+        url = base_url or QUrl()
+        if (self._current_text == text and self._current_base_url == url
+                and self._current_snapshot is snapshot and self._rendered and not self._light_browser._has_images):
+            return
+        self._light_scrolled = False
         self._current_text = text
-        self._current_base_url = base_url or QUrl()
+        self._current_base_url = url
         self._current_snapshot = snapshot
-        self._render_active_view(text, self._current_base_url, snapshot)
+        self._render_active_view(text, url, snapshot)
 
     def _render_active_view(
         self,
@@ -631,9 +676,11 @@ class PreviewAdapter(QWidget):
         from doc_tool.application.content.preview import render_markdown_html
         html = render_markdown_html(text, dark=self._is_dark)
         if self._light_browser:
+            self._light_browser._has_images = "<img " in html
             self._light_browser.document().setBaseUrl(base_url)
             self._light_browser.setHtml(html)
             self._light_browser.adjust_images()
+        self._rendered = True
 
         # 如果当前在高保真模式，分发给 WebEngine 页面
         if self._mode == PreviewMode.FIDELITY and self._fidelity_browser:
@@ -691,6 +738,8 @@ class PreviewAdapter(QWidget):
                 self._light_browser.ensureCursorVisible()
 
     def set_dark(self, dark: bool) -> None:
+        if self._is_dark == dark:
+            return
         self._is_dark = dark
         if self._fidelity_browser:
             self._fidelity_browser.set_dark(dark)
@@ -740,6 +789,7 @@ class PreviewAdapter(QWidget):
     def cleanup(self) -> None:
         """安全释放适配器持有的预览资源（REQ-MD-07）。"""
         self._current_text = ""
+        self._rendered = False
         self._current_snapshot = None
         self._release_fidelity(discard=self._owns_preview)
 

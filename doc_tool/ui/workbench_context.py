@@ -54,6 +54,7 @@ class ArchivedDocumentSession:
     font_step: float = 1.0
     needs_branch_sync: bool = False
     branch_synced_to: str = ""
+    reading_positions: Dict[str, int] = field(default_factory=dict)
 
     @property
     def has_dirty(self) -> bool:

@@ -170,6 +170,106 @@ class ReadingViewWindowTests(unittest.TestCase):
             item.stop()
         fixtures.cleanup(self.work)
 
+    def test_default_reading_and_edit(self):
+        editor = self.window._active_panel()
+        self.assertEqual(editor.view_mode(), 'read')
+        self.assertTrue(editor._edit_frame.isHidden())
+        self.assertTrue(editor._toolbar.isHidden())
+        self.assertTrue(self.window._nav_bar.isHidden())
+        self.window._project_bar.edit.trigger()
+        self.assertFalse(editor._edit_frame.isHidden())
+        editor._editor.insertPlainText("草稿")
+        self.window._project_bar.edit.trigger()
+        self.assertTrue(editor._edit_frame.isHidden())
+        self.assertTrue(editor._editor.document().isUndoAvailable())
+        self.assertIn('草稿', editor.plain_text())
+
+    def test_readonly_source_shows_draft_and_edit_continues_on_selected_line(self):
+        from PySide6.QtTest import QTest
+        reader = self.window._reader
+        bar = self.window._project_bar
+        editor = self.window._active_panel()
+        original = editor.plain_text()
+        bar.edit.trigger()
+        editor._editor.insertPlainText("<!-- P:样式 -->\n**未保存**\n")
+        draft = editor.plain_text()
+        self.window._view_source_action.trigger()
+        self.assertTrue(bar.source.isChecked() and reader.source.isVisible())
+        self.assertTrue(reader.source.isReadOnly())
+        self.assertTrue(editor._toolbar.isHidden())
+        QTest.keyClicks(reader.source, "ignored")
+        self.assertEqual(reader.source.toPlainText(), draft)
+        reader.source.locate(2)
+        bar.comment.click()
+        self.assertEqual(reader.target[1:3], (2, "**未保存**"))
+        reader.cancel()
+        bar.edit_source.click()
+        self.assertEqual(editor._editor.textCursor().blockNumber(), 1)
+        self.assertEqual(editor.plain_text(), draft)
+        editor._editor.undo()
+        self.assertEqual(editor.plain_text(), original)
+        bar.edit.trigger()
+        self.assertTrue(bar.body.isChecked())
+        self.assertFalse(reader.source.isVisible())
+
+    def test_source_follows_navigation_and_hides_for_deleted_chapter(self):
+        from doc_tool.application.content.document_review import Review, Change
+        reader = self.window._reader
+        bar = reader.bar
+        ws = reader.ws
+        bar.source.click()
+        ws.set_writable(False)
+        self.assertTrue(reader.source.isVisible())
+        self.assertFalse(bar.edit_source.isVisible() or bar.edit.isEnabled() or bar.comment.isEnabled())
+        self.assertTrue(self.window._open_chapter_in_workspace(self.rels[1], source="章节树"))
+        self.assertEqual(reader.source.path, "general/" + self.rels[1])
+        self.assertEqual(reader.source.toPlainText(), ws.current_editor().plain_text())
+        ws.set_writable(True)
+        self.assertTrue(bar.edit_source.isVisible())
+        ws.review = Review({}, "测试", changes=(Change("已删除.md", 0, 0, "删除", old="旧文"),))
+        reader.go(0)
+        self.assertTrue(reader.deleted.isVisible())
+        self.assertFalse(reader.source.isVisible() or bar.source.isEnabled())
+        self.assertTrue(self.window._open_chapter_in_workspace(self.rels[0], source="章节树"))
+        self.assertTrue(bar.body.isChecked() and bar.source.isEnabled())
+        bar.source.click()
+        for path in list(ws.tabs_host.open_rel_paths()):
+            ws.tabs_host.close_file(path)
+        self.assertFalse(reader.source.isVisible() or bar.source.isEnabled())
+
+    def test_inline_comment_cancel_readonly_failure_and_submit(self):
+        reader = self.window._reader
+        ws = self.window._content_workspace
+        editor = ws.current_editor()
+        reader.comment_at(editor, 1, "原文摘录")
+        reader.cancel()
+        self.assertFalse(ws._review_store.comments())
+        ws.set_writable(False)
+        reader.comment_at(editor, 1, "原文摘录")
+        self.assertTrue(reader.composer.isHidden())
+        ws.set_writable(True)
+        reader.comment_at(editor, 1, "原文摘录")
+        reader.message.setText("请核实")
+        reader.author.setText("审查员")
+        with patch.object(ws._review_store, "add_comment", side_effect=OSError("写入失败")):
+            reader.submit()
+        self.assertEqual(reader.message.text(), "请核实")
+        self.assertFalse(ws._review_store.comments())
+        reader.submit()
+        self.assertEqual([c.text for c in ws._review_store.comments()], ["请核实"])
+        self.assertTrue(reader.composer.isHidden())
+
+    def test_manual_navigation_prevents_late_jump(self):
+        from doc_tool.application.content.document_review import Review, Change
+        reader = self.window._reader
+        reader.initial = True
+        reader.navigated = True
+        path = reader.ws.current_file()
+        with patch.object(reader, 'go') as go:
+            reader.apply(Review({path: "正文"}, "测试", changes=(Change(path, 1, 1, "新增"),)))
+            go.assert_not_called()
+        self.assertTrue(reader.bar.next.isEnabled())
+
     def test_menu_and_toolbar_share_view_actions(self):
         for mode, action in (
             ("write", self.window._view_write_action),

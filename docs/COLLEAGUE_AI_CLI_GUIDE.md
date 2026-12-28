@@ -197,7 +197,7 @@ export DOC_TOOL_CLI="/d/Tools/DocTool-3.0.0-portable/DocTool/doc-tool-cli.exe"
   "success": true,
   "hasUpdate": true,
   "currentVersion": "3.0.1",
-  "latestVersion": "3.0.7",
+  "latestVersion": "3.0.8",
   "installMode": "portable",
   "actionTaken": "check",
   "manifest": { ... }

@@ -91,6 +91,9 @@ class TestLanReviewServer(unittest.TestCase):
             self.assertIn("核心模块负责处理文档同步", ch["text"])
 
             # 4. 内置静态资源白名单可读，非法静态路径被拒
+            with urllib.request.urlopen(f"{base}/static/app.svg", timeout=3) as r:
+                self.assertEqual(r.headers.get_content_type(), "image/svg+xml")
+                self.assertIn(b"Merge", r.read())
             with urllib.request.urlopen(f"{base}/static/markdown-it.min.js", timeout=3) as r:
                 self.assertEqual(r.status, 200)
             with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -222,14 +225,34 @@ class TestLanReviewServer(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertIn("已更新", ch["text"])
 
+            # 布尔 true 在 Python 中等于 1，不能绕过 snapshot_version 校验
+            req = urllib.request.Request(
+                f"{base}/api/comments?token={info1.token}",
+                data=json.dumps({
+                    "author": "评审人",
+                    "text": "版本类型校验",
+                    "rel_path": "design/01_arch.md",
+                    "snapshot_version": True,
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=3)
+            self.assertEqual(ctx.exception.code, 409)
+
     def test_web_html_mermaid_and_table_wrapper_safety(self) -> None:
         html_path = Path(__file__).resolve().parents[2] / "doc_tool" / "resources" / "web_preview" / "review_web.html"
         html = html_path.read_text(encoding="utf-8")
-        # 确认 Mermaid 外层由 .review-block.mermaid-wrap 包裹，避免 + 按钮污染 .mermaid 源码
-        self.assertIn('class="review-block mermaid-wrap"', html)
-        self.assertIn('<div class="mermaid">', html)
-        # 确认表格/列表采用外层 div.review-block 包裹而非直接 prepend 进 <table>/<ul>
-        self.assertIn('["table_open", "table_close"]', html)
+        shared = (html_path.parent / "reading.js").read_text(encoding="utf-8")
+        self.assertIn('/static/reading.js', html)
+        self.assertIn('/static/app.svg', html)
+        self.assertIn('id="viewSource"', html)
+        self.assertIn('row.textContent = text', html)
+        self.assertNotIn('row.innerHTML = text', html)
+        self.assertIn('<div class="mermaid">', shared)
+        self.assertIn('class="table-wrapper"', shared)
+        self.assertIn('el.cells?.[0] || el', shared)
         self.assertIn('md.renderer.rules.image', html)
 
 

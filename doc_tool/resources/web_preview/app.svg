@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="1041 25 474 474" role="img" aria-labelledby="title">
+  <title id="title">Doc Tool · Merge</title>
+  <defs>
+    <linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="1147" y1="22" x2="1375" y2="486">
+      <stop offset="0" stop-color="#393e5d"/>
+      <stop offset=".18" stop-color="#232739"/>
+      <stop offset=".45" stop-color="#161627"/>
+      <stop offset=".83" stop-color="#101220"/>
+      <stop offset="1" stop-color="#090a16"/>
+    </linearGradient>
+    <radialGradient id="glowL" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="matrix(98 0 0 151 1186 255)">
+      <stop offset="0" stop-color="#00d8be" stop-opacity=".36"/>
+      <stop offset="1" stop-color="#00c1a2" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowR" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="matrix(101 0 0 159 1360 267)">
+      <stop offset="0" stop-color="#4517ff" stop-opacity=".42"/>
+      <stop offset="1" stop-color="#3104dc" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="jade" gradientUnits="userSpaceOnUse" x1="1171" y1="154" x2="1124" y2="389">
+      <stop offset="0" stop-color="#02874d"/>
+      <stop offset=".29" stop-color="#00f5ae"/>
+      <stop offset=".55" stop-color="#01f8d4"/>
+      <stop offset="1" stop-color="#00c6b4"/>
+    </linearGradient>
+    <linearGradient id="purple" gradientUnits="userSpaceOnUse" x1="1369" y1="162" x2="1433" y2="385">
+      <stop offset="0" stop-color="#3500bf"/>
+      <stop offset=".27" stop-color="#6b17fa"/>
+      <stop offset=".58" stop-color="#8038ff"/>
+      <stop offset="1" stop-color="#622bf7"/>
+    </linearGradient>
+    <linearGradient id="route" gradientUnits="userSpaceOnUse" x1="1125" y1="175" x2="1428" y2="175">
+      <stop offset="0" stop-color="#4dffb9"/>
+      <stop offset=".26" stop-color="#01f1d1"/>
+      <stop offset=".47" stop-color="#02bada"/>
+      <stop offset=".54" stop-color="#5271f6"/>
+      <stop offset=".76" stop-color="#9171ff"/>
+      <stop offset="1" stop-color="#e2b1ff"/>
+    </linearGradient>
+    <radialGradient id="confluence" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="matrix(105 0 0 114 1278 312)">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset=".12" stop-color="#fcffff"/>
+      <stop offset=".3" stop-color="#edf9ff"/>
+      <stop offset=".52" stop-color="#e6f4ff" stop-opacity=".66"/>
+      <stop offset="1" stop-color="#f8f7ff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" gradientUnits="userSpaceOnUse" x1="1278" y1="49" x2="1278" y2="63">
+      <stop offset="0" stop-color="#9fafe1" stop-opacity=".41"/>
+      <stop offset=".5" stop-color="#6e7eaf" stop-opacity=".07"/>
+      <stop offset="1" stop-color="#6c76aa" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="1068" y="52" width="420" height="420" rx="90" fill="url(#ink)" />
+  <rect x="1068" y="52" width="420" height="420" rx="90" fill="url(#glowL)" />
+  <rect x="1068" y="52" width="420" height="420" rx="90" fill="url(#glowR)" />
+  <rect x="1068" y="52" width="420" height="420" rx="90" fill="url(#rim)" />
+  <path fill="url(#jade)" d="M1110 379L1122 161Q1123 131 1141 132L1211 176L1203 377Q1203 390 1189 390H1119Q1109 390 1110 379Z"/>
+  <path fill="url(#purple)" d="M1446 379L1434 161Q1433 131 1415 132L1345 176L1353 377Q1353 390 1367 390H1437Q1447 390 1446 379Z"/>
+  <path fill="url(#route)" d="M1125 146C1137 117 1187 118 1217 147L1269 198Q1278 207 1278 213Q1278 207 1287 198L1339 147C1369 118 1419 117 1431 146Q1424 124 1396 157L1329 237C1305 264 1300 272 1300 300V317H1332Q1335 317 1333 320L1278 392L1223 320Q1221 317 1224 317H1256V300C1256 272 1251 264 1227 237L1160 157Q1132 124 1125 146Z"/>
+  <path fill="url(#confluence)" d="M1125 146C1137 117 1187 118 1217 147L1269 198Q1278 207 1278 213Q1278 207 1287 198L1339 147C1369 118 1419 117 1431 146Q1424 124 1396 157L1329 237C1305 264 1300 272 1300 300V317H1332Q1335 317 1333 320L1278 392L1223 320Q1221 317 1224 317H1256V300C1256 272 1251 264 1227 237L1160 157Q1132 124 1125 146Z"/>
+  <path fill="#ffffff" d="M1256 317H1300L1333 319L1278 392L1223 319Z"/>
+</svg>

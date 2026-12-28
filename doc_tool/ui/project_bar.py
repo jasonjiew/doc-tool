@@ -10,9 +10,10 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QAction, QGuiApplication
+from PySide6.QtCore import QEvent, QRect, QSize, Qt
+from PySide6.QtGui import QAction, QGuiApplication, QIcon
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from doc_tool.resources import resource_path
 from doc_tool.ui.action_overflow import ActionOverflow
 from doc_tool.ui.workbench_state import WorkbenchState
 
@@ -40,10 +42,29 @@ class _ElidedButton(QPushButton):
         option = QStyleOptionButton()
         self.initStyleOption(option)
         bounds = self.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, option, self)
-        suffix = " ▾" if self.property("pickerIndicator") else ""
-        available = max(0, bounds.width() - self.fontMetrics().horizontalAdvance(suffix))
-        option.text = self.fontMetrics().elidedText(option.text, Qt.TextElideMode.ElideMiddle, available) + suffix
-        QStylePainter(self).drawControl(QStyle.ControlElement.CE_PushButton, option)
+        picker = self.property("pickerIndicator")
+        upwards = self.property("popupAbove")
+        if upwards:
+            option.text = option.text.removesuffix(" ▾")
+            if bounds.width() < 155 and self.property("branchName"):
+                option.text = "Git  " + self.property("branchName")
+        if bounds.width() < 135:
+            option.icon = QIcon()
+        icon_width = 0 if option.icon.isNull() else option.iconSize.width() + 6
+        extra = 16 if picker or upwards else 0
+        metrics = self.fontMetrics()
+        label = metrics.elidedText(option.text, Qt.TextElideMode.ElideMiddle,
+                                   max(0, bounds.width() - icon_width - extra))
+        option.text = label + ("    " if extra else "")
+        painter = QStylePainter(self)
+        painter.drawControl(QStyle.ControlElement.CE_PushButton, option)
+        if extra:
+            # 使用原生箭头，避免中文字体缺失下拉符号时显示方框。
+            left = bounds.left() + icon_width + metrics.horizontalAdvance(label) + 5
+            x = min(left, bounds.right() - 10) if picker else bounds.right() - 10
+            option.rect = QRect(x, bounds.center().y() - 4, 10, 10)
+            arrow = QStyle.PrimitiveElement.PE_IndicatorArrowUp if upwards else QStyle.PrimitiveElement.PE_IndicatorArrowDown
+            painter.drawPrimitive(arrow, option)
 
 
 class ProjectBar(QWidget):
@@ -86,16 +107,21 @@ class ProjectBar(QWidget):
         self._project_path_text = ""
         self._document_name_text = ""
 
+        self.setObjectName("reviewBar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(2)
 
         main = QHBoxLayout()
-        main.setSpacing(8)
+        self._action_row = main
+        main.setSpacing(6)
 
         # 文档身份：长名称省略显示，完整值与项目路径可由提示/右键菜单取得。
         self._name_label = _ElidedButton("未打开项目", self)
         self._name_label.setObjectName("barTitle")
+        self._name_label.setIcon(QIcon(resource_path("app.ico")))
+        self._name_label.setIconSize(QSize(26, 26))
         self._name_label.setProperty("pickerIndicator", True)
         if on_select_document is not None:
             self._name_label.clicked.connect(on_select_document)
@@ -103,7 +129,43 @@ class ProjectBar(QWidget):
         self._name_label.customContextMenuRequested.connect(self._on_name_context_menu)
         self._name_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._name_label.setMinimumWidth(80)
+        self.directory = QPushButton("目录", self)
+        self.directory.hide()
+        main.addWidget(self.directory)
         main.addWidget(self._name_label, 2)
+        self.views = QFrame(self)
+        self.views.setObjectName("readingViews")
+        views = QHBoxLayout(self.views)
+        views.setSpacing(1)
+        views.setContentsMargins(3, 3, 3, 3)
+        self.body = QPushButton("正文", self.views)
+        self.source = QPushButton("源码", self.views)
+        self.source.setAccessibleName("查看 Markdown 源码")
+        self.source.setToolTip("查看本章 Markdown 源码（只读，可复制）")
+        self.body.setToolTip("回到排版后的正文")
+        for button in (self.body, self.source):
+            button.setCheckable(True)
+            button.setAutoExclusive(True)
+            views.addWidget(button)
+        self.body.setChecked(True)
+        main.addWidget(self.views)
+        self.edit_source = QPushButton("编辑", self)
+        self.edit_source.setToolTip("从当前行开始编辑 Markdown")
+        self.edit_source.hide()
+        main.addWidget(self.edit_source)
+        self.previous = QPushButton("上一处", self)
+        self.position = QLabel(self)
+        self.position.setObjectName("changePosition")
+        self.position.setToolTip("当前改动位置 / 全部改动")
+        self.next = QPushButton("下一处", self)
+        self.next.setObjectName("barNextChange")
+        for widget in (self.previous, self.position, self.next):
+            main.addWidget(widget)
+            widget.hide()
+        self.comment = QPushButton("批注", self)
+        for button in (self.previous, self.comment, self.directory, self.edit_source):
+            button.setProperty("flatAction", True)
+        main.addWidget(self.comment)
 
         self._type_label = QLabel("", self)
         self._type_label.setObjectName("statusMuted")
@@ -113,14 +175,17 @@ class ProjectBar(QWidget):
         self._version_label.setObjectName("statusMuted")
         main.addWidget(self._version_label)
 
+        # 主窗口将该按钮挂在状态栏，独立于顶栏的溢出布局。
         self._branch_btn = _ElidedButton("", self)
-        self._branch_btn.setMaximumWidth(self.fontMetrics().horizontalAdvance("M") * 19)
-        self._branch_btn.setObjectName("barBranchBtn")
+        self._branch_btn.setObjectName("statusBranchBtn")
+        self._branch_btn.setProperty("popupAbove", True)
+        self._branch_btn.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self._branch_btn.setMinimumWidth(92)
+        self._branch_btn.setMaximumWidth(248)
         self._branch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._branch_btn.setToolTip("当前 Git 分支（点击切换分支）")
         self._branch_btn.setVisible(False)
         self._branch_btn.clicked.connect(self._handle_switch_branch)
-        main.addWidget(self._branch_btn)
 
         self._readiness_label = QLabel("请选择或新建项目", self)
         self._readiness_label.hide()
@@ -131,10 +196,10 @@ class ProjectBar(QWidget):
             self._changes_btn.clicked.connect(on_show_changes)
         main.addWidget(self._changes_btn)
 
-        # V3.0.6：局域网网页评审状态胶囊（未开启为普通入口，运行中显示绿色状态与未同步角标）
+        # 网页评审为主操作，运行中改用绿色状态与未解决计数。
         self._lan_review_btn = QPushButton("网页评审", self)
         self._lan_review_btn.setObjectName("barLanReviewBtn")
-        self._lan_review_btn.setProperty("btnRole", "secondary")
+        self._lan_review_btn.setProperty("btnRole", "primary")
         self._lan_review_btn.setToolTip("开启局域网临时网页评审，供同事浏览器看稿并同步批注")
         self._lan_review_btn.clicked.connect(self._handle_lan_review)
         main.addWidget(self._lan_review_btn)
@@ -143,11 +208,9 @@ class ProjectBar(QWidget):
         # 项目检查 / 快速构建 / 正式出稿作为次级动作保留完整流水线语义。
         self._quick_export_btn = QPushButton("导出 Word…", self)
         self._quick_export_btn.setObjectName("barQuickExportBtn")
-        self._quick_export_btn.setProperty("btnRole", "primary")
+        self._quick_export_btn.setProperty("btnRole", "secondary")
         # 主要动作不参与溢出：按完整样式（QSS 生效后）的最小尺寸保留，不裁切文字。
-        self._quick_export_btn.setSizePolicy(
-            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
-        )
+        self._quick_export_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._quick_export_btn.setToolTip(
             "打开简洁设置并导出 Word 文档 (Ctrl+E)"
         )
@@ -166,9 +229,7 @@ class ProjectBar(QWidget):
         self._results_btn = QPushButton("成果", self)
         self._results_btn.setObjectName("barResultsBtn")
         self._results_btn.setProperty("btnRole", "secondary")
-        self._results_btn.setSizePolicy(
-            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
-        )
+        self._results_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._results_btn.setToolTip("查看本项目最近出稿轮次与逐文件结果")
         self._results_btn.clicked.connect(self._handle_show_results)
         main.addWidget(self._results_btn)
@@ -180,7 +241,7 @@ class ProjectBar(QWidget):
         self._export_menu_btn.setObjectName("barQuickExportMenu")
         self._export_menu_btn.setAccessibleName("导出选项")
         self._export_menu_btn.setToolTip("详细设置、快速构建、正式出稿与检查")
-        self._export_menu_btn.setText("▾")
+        self._export_menu_btn.setArrowType(Qt.ArrowType.DownArrow)
         self._export_menu_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._export_menu = QMenu(self._export_menu_btn)
         self._export_menu_btn.setMenu(self._export_menu)
@@ -226,7 +287,7 @@ class ProjectBar(QWidget):
         # 「更多 ▾」：窄窗口收纳放不下的次级动作；菜单项与原地按钮同一 QAction。
         self._more_btn = QToolButton(self)
         self._more_btn.setObjectName("barMoreBtn")
-        self._more_btn.setText("⋯")
+        self._more_btn.setText("…")
         self._more_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self._more_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._more_btn.setToolTip("更多项目操作")
@@ -235,6 +296,9 @@ class ProjectBar(QWidget):
         self._more_btn.setMenu(self._overflow_menu)
         self._more_btn.setVisible(False)
         main.addWidget(self._more_btn)
+
+        for button in self.findChildren(QAbstractButton):
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
 
         layout.addLayout(main)
         self._setup_action_overflow()
@@ -282,10 +346,6 @@ class ProjectBar(QWidget):
         )
         self._merge_action.triggered.connect(self._handle_merge)
 
-        self._branch_action = QAction("切换分支", self)
-        self._branch_action.setToolTip("切换 Git 分支（点击当前分支标签也可切换）")
-        self._branch_action.triggered.connect(self._handle_switch_branch)
-
         self._close_action = QAction("关闭项目", self)
         self._close_action.setToolTip("保存并关闭当前项目，返回主页 (Ctrl+Shift+W)")
         self._close_action.triggered.connect(self._handle_close_project)
@@ -308,6 +368,22 @@ class ProjectBar(QWidget):
             self._export_settings_action, self._diag_action, self._merge_action, self._validate_action,
         ):
             self._export_menu.addAction(action)
+        self._type_label.hide()
+        self._version_label.hide()
+        self.edit = QAction("编辑源文", self)
+        self.edit.setEnabled(False)
+        self.edit_source.clicked.connect(self.edit.trigger)
+        self._overflow.register("source", None, self.edit, overflow_only=True)
+        # 收窄时先收起成果和改动，尽量将网页评审保留在顶栏。
+        self._lan_action = QAction("网页评审", self)
+        self._lan_action.setToolTip(self._lan_review_btn.toolTip())
+        self._lan_action.triggered.connect(self._lan_review_btn.click)
+        self._overflow.register("lan", self._lan_review_btn, self._lan_action)
+        for key, button, title in (("results", self._results_btn, "历史成果"),
+                                   ("changes", self._changes_btn, "详细差异")):
+            action = QAction(title, self)
+            action.triggered.connect(button.click)
+            self._overflow.register(key, button, action)
         self._overflow.register("validate", self._validate_btn, self._validate_action, overflow_only=True)
         self._overflow.register("diag_build", self._diag_btn, self._diag_action, overflow_only=True)
         self._overflow.register("merge", self._merge_btn, self._merge_action, overflow_only=True)
@@ -326,24 +402,21 @@ class ProjectBar(QWidget):
             return False
         source = self.parentWidget() if self.parentWidget() is not None else self
         total = int(available_width) if available_width is not None else source.width()
-        reserved = 16  # 项目条左右内边距
-        for widget in (
-            self._name_label,
-            self._type_label,
-            self._version_label,
-        ):
-            reserved += max(0, widget.minimumSizeHint().width()) + 10
-        # 主按钮的硬下限 = 当前字体/样式下的完整尺寸：空间不足时宁可继续溢出
-        # 次级动作，也不把主按钮压到裁切文字（Qt 默认允许压到 minimumSizeHint）。
-        self._quick_export_btn.setMinimumWidth(
-            max(0, self._quick_export_btn.sizeHint().width())
-        )
-        for widget in (self._quick_export_btn, self._export_menu_btn, self._changes_btn,
-                       self._results_btn, self._more_btn):
-            reserved += max(0, widget.sizeHint().width()) + 10
+        self.source.setText("源码 · 只读" if self.source.isChecked() and total >= 800 else "源码")
+        self.edit_source.setVisible(self.edit.isEnabled() and (
+            self.source.isChecked() or self.views.isHidden() or total >= 860 or self.next.isHidden()))
+        self._quick_export_btn.setMinimumWidth(max(0, self._quick_export_btn.sizeHint().width()))
+        # ActionOverflow 已预留「更多」按钮，不重复扣除。
+        spacing = 4 if total < 860 else 6
+        self._action_row.setSpacing(spacing)
+        reserved = 24 + (self._name_label.minimumWidth() if total < 1000 else 140)
+        for widget in (self.directory, self.views, self.edit_source, self.previous, self.position, self.next, self.comment,
+                       self._quick_export_btn, self._export_menu_btn):
+            if not widget.isHidden():
+                reserved += max(0, widget.sizeHint().width()) + spacing
         self._overflow.set_primary_width(reserved)
         # 主要动作不得被压缩：布局后被挤压时继续溢出次级动作。
-        self._overflow.protect(self._quick_export_btn, self._results_btn)
+        self._overflow.protect(self._quick_export_btn, self.comment, self.views)
         return self._overflow.refresh(max(0, total))
 
     def showEvent(self, event) -> None:  # noqa: N802
@@ -573,7 +646,6 @@ class ProjectBar(QWidget):
             getattr(self, "_validate_action", None),
             getattr(self, "_diag_action", None),
             getattr(self, "_merge_action", None),
-            getattr(self, "_branch_action", None),
             getattr(self, "_close_action", None),
             getattr(self, "_export_settings_action", None),
         ):
@@ -595,8 +667,11 @@ class ProjectBar(QWidget):
         behind_count: int = 0,
     ) -> None:
         """设置当前 Git 分支显示与改动角标。"""
-        self._changes_count = max(0, uncommitted_count)
-        self._changes_btn.setText("改动" if not self._changes_count else f"改动 {self._changes_count}")
+        count = max(0, uncommitted_count)
+        if self._changes_count != count:
+            self._changes_count = count
+            self._changes_btn.setText(f"改动 {count}" if count else "改动")
+            self.refresh_action_overflow()
         if not branch_name:
             self._branch_btn.setVisible(False)
             return
@@ -607,15 +682,30 @@ class ProjectBar(QWidget):
             badges.append(f"↓{behind_count}")
         sync_str = (" " + "".join(badges)) if badges else ""
         badge = f" ({uncommitted_count})" if uncommitted_count > 0 else ""
-        self._branch_btn.setText(f"⎇ {branch_name}{sync_str}{badge} ▾")
-        self._branch_btn.setToolTip(f"当前 Git 分支：{branch_name}{sync_str}{badge}（点击切换分支）")
-        self._branch_btn.setVisible(True)
+        self._branch_btn.setProperty("branchName", branch_name)
+        self._branch_btn.setText(f"Git  {branch_name}{sync_str}{badge} ▾")
+        self._branch_btn.setAccessibleName(f"切换 Git 分支，当前为 {branch_name}")
+        self._branch_btn.setToolTip(
+            f"当前分支 {branch_name} · 切换分支（编辑器外 Ctrl+B）\n"
+            f"领先 {ahead_count} · 落后 {behind_count} · 未提交 {uncommitted_count}"
+        )
+        self._branch_btn.show()
 
     def branch_anchor(self) -> QWidget:
         """返回供 Popover 锚定定位的控件。"""
         return self._branch_btn
 
     # --- 事件转发 ---
+
+    def set_position(self, index, total):
+        for widget in (self.previous, self.position, self.next):
+            widget.setVisible(total > 0)
+        self.position.setText(f"{index + 1} / {total}" if index >= 0 else f"共 {total} 处")
+        self.previous.setEnabled(index > 0)
+        self.next.setEnabled(index + 1 < total)
+        self.next.setText("下一处")
+        self.next.setToolTip("查看下一处改动" if index + 1 < total else "已到最后一处改动")
+        self.refresh_action_overflow()
 
     def _handle_merge(self) -> None:
         if self._on_merge is not None:
@@ -647,6 +737,8 @@ class ProjectBar(QWidget):
             self._on_lan_review()
 
     def set_lan_review_state(self, active: bool, unsynced_count: int = 0) -> None:
+        if (bool(active), unsynced_count) == (self._lan_review_active, self._lan_review_unsynced):
+            return
         self._lan_review_active = bool(active)
         self._lan_review_unsynced = max(0, int(unsynced_count))
         self._lan_review_btn.setProperty("lanReviewActive", self._lan_review_active)
@@ -661,6 +753,10 @@ class ProjectBar(QWidget):
         if st is not None:
             st.unpolish(self._lan_review_btn)
             st.polish(self._lan_review_btn)
+        self._lan_action.setText("网页评审 · " + self._lan_review_btn.text() if active else "网页评审")
+        self._lan_action.setToolTip(self._lan_review_btn.toolTip())
+        self._lan_review_btn.updateGeometry()
+        self.refresh_action_overflow()
 
     def _handle_close_project(self) -> None:
         if self._on_close_project is not None:

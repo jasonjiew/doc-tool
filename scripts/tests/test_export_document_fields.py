@@ -203,6 +203,82 @@ class ExportDocumentFieldsTests(unittest.TestCase):
         self.assertEqual(Path(result.path).name, "OLD-001 原轮(4.2).docx")
         self.assertEqual(inspect_document_properties(result.path)["custom:项目"]["value"], "原轮项目")
 
+    def test_export_retains_cover_fields_and_split_cached_results(self):
+        from docx import Document
+
+        doc = Document(str(self.template))
+        table = doc.add_table(rows=3, cols=2)
+        for row, label in enumerate(("文件编号", "版本号", "页数")):
+            table.cell(row, 0).text = label
+        number = table.cell(0, 1).paragraphs[0]
+        number.add_run("〔")
+        simple = etree.SubElement(number._p, W + "fldSimple", {W + "instr": ' DOCPROPERTY "文档编号" '})
+        for text in ("OLD-", "001"):
+            etree.SubElement(etree.SubElement(simple, W + "r"), W + "t").text = text
+        number.add_run("〕")
+        version = table.cell(1, 1).paragraphs[0]
+        version.add_run("V")
+        etree.SubElement(version.add_run()._r, W + "fldChar", {W + "fldCharType": "begin"})
+        for part in (' DOCPRO', 'PERTY "版本" ', r'\* MERGEFORMAT '):
+            etree.SubElement(version.add_run()._r, W + "instrText").text = part
+        etree.SubElement(version.add_run()._r, W + "fldChar", {W + "fldCharType": "separate"})
+        version.add_run("0.").bold = True
+        version.add_run("1")
+        etree.SubElement(version.add_run()._r, W + "fldChar", {W + "fldCharType": "end"})
+        pages = table.cell(2, 1).paragraphs[0]
+        pages.add_run("共")
+        field = etree.SubElement(pages._p, W + "fldSimple", {W + "instr": r" NUMPAGES \* Arabic "})
+        etree.SubElement(etree.SubElement(field, W + "r"), W + "t").text = "7"
+        pages.add_run("页")
+        doc.save(str(self.template))
+        original = self.template.read_bytes()
+
+        report = self.export(document_no="TEST-002", document_version="4.2")
+        self.assertTrue(report.result_for(FORMAT_DOCX).usable, report.summary_lines())
+        self.assertEqual(self.template.read_bytes(), original)
+        with zipfile.ZipFile(report.docxPath) as archive:
+            root = etree.fromstring(archive.read("word/document.xml"))
+        cells = [row.findall(W + "tc")[1] for row in root.iter(W + "tr")
+                 if row.find(".//" + W + "t").text in ("文件编号", "版本号", "页数")]
+        self.assertEqual([n.get(W + "instr") for cell in cells for n in cell.iter(W + "fldSimple")],
+                         [' DOCPROPERTY "文档编号" ', r" NUMPAGES \* Arabic "])
+        self.assertEqual([n.get(W + "fldCharType") for n in cells[1].iter(W + "fldChar")],
+                         ["begin", "separate", "end"])
+        self.assertEqual("".join(n.text for n in cells[1].iter(W + "instrText")),
+                         r' DOCPROPERTY "版本" \* MERGEFORMAT ')
+        self.assertIsNotNone(cells[1].find(".//" + W + "b"))
+        self.assertEqual(["".join(n.text or "" for n in cell.iter(W + "t")) for cell in cells],
+                         ["〔TEST-002〕", "V4.2", "共7页"])
+
+    def test_headers_do_not_rewrite_unrelated_numeric_fields(self):
+        from scripts.build_docx import update_headers
+
+        items = {"word/header1.xml": f"""<w:hdr xmlns:w="{W[1:-1]}"><w:p>
+            <w:fldSimple w:instr=" DOCPROPERTY 参考版本 "><w:r><w:t>2.0</w:t></w:r></w:fldSimple>
+            <w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> REF X </w:instrText></w:r>
+            <w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>3.0</w:t></w:r>
+            <w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>1.0</w:t></w:r>
+            </w:p></w:hdr>""".encode("utf-8")}
+        update_headers(items, {"documentVersion": "4.2"})
+        root = etree.fromstring(items["word/header1.xml"])
+        self.assertEqual([n.text for n in root.iter(W + "t")], ["2.0", "3.0", "4.2"])
+
+    def test_cover_page_count_accepts_only_total_page_fields(self):
+        from types import SimpleNamespace
+        from scripts.validate_docx import _has_page_count_field, cover_values
+
+        document = etree.fromstring(f"""<w:document xmlns:w="{W[1:-1]}"><w:body><w:tbl>
+            <w:tr><w:tc><w:p><w:r><w:t>文件编号</w:t></w:r></w:p></w:tc><w:tc/></w:tr>
+            <w:tr><w:tc><w:p><w:r><w:t>版本号</w:t></w:r></w:p></w:tc><w:tc/></w:tr>
+            <w:tr><w:tc><w:p><w:r><w:t>页数</w:t></w:r></w:p></w:tc>
+            <w:tc><w:p><w:fldSimple w:instr=" DOCPROPERTY &quot;Pages&quot; "/></w:p></w:tc></w:tr>
+            </w:tbl></w:body></w:document>""".encode("utf-8"))
+        _, fields = cover_values(SimpleNamespace(document=document))
+        self.assertTrue(_has_page_count_field(fields["页数"]))
+        self.assertTrue(_has_page_count_field(r" NUMPAGES \* MERGEFORMAT "))
+        for wrong in ("PAGE", "DOCPROPERTY OtherPages", "REF NUMPAGES", ""):
+            self.assertFalse(_has_page_count_field(wrong))
+
     def test_update_cover_preserves_related_docs_multicolumn_header_row(self):
         from scripts.build_docx import update_cover
 

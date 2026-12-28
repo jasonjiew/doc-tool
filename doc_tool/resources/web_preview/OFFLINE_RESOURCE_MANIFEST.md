@@ -11,6 +11,7 @@
 | `mermaid.min.js` | Mermaid v11.16.1 | 官方独立浏览器分发 Bundle | MIT License | `18327bef70d96fb505fe7287d9f6a7362ebf07ff6576ddfaffb1a06f3e1a2954` |
 | `marked.min.js` | Marked v4.3.0 | 历史集成原型库（保留供特定离线回退对照） | MIT License | `c68075672d976e4777390560baa112194855bd4404b13647da4855aae1f9360c` |
 | `preview.html` | 离线宿主页面与样式 | 本工程内置（包含深浅色作用域样式、Task-Lists扩展规则、QWebChannel交互桥梁） | 随工程开源协议 | 动态计算 |
+| `app.svg` | DocTool Merge 应用图标 | 用户提供的第 11 款 SVG，网页页首与站点图标共用 | 用户提供 | 动态计算 |
 | `review_web.html` | 局域网网页评审前端 | 本工程内置（复用 markdown-it 块级行号锚点、Mermaid 渲染、批注收件箱与离线 JSON 导出） | 随工程开源协议 | 动态计算 |
 
 ## 支持的方言与语法扩展声明
@@ -29,3 +30,7 @@
    - 项目图片尺寸扩展：`![alt](src){width=300}` 解析为图片宽度元数据并响应阅读区域宽度
    - 构建占位符与提示块保护：在正文中保留呈现，代码块中相似字符串不被误预处理
    - 官方 Mermaid 11.16.1 渲染：支持 flowchart（子图、样式、回边、长中文标签）与 sequenceDiagram（alt/else、opt、loop、par/and、Note、激活条）
+
+## 共享正文资源
+
+本项目维护的 reading.js（application/javascript）和 reading.css（text/css）由 preview.html、review_web.html 共用。两种打包方式均随 web_preview 目录分发。

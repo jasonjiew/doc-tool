@@ -114,7 +114,7 @@ class ContentIndexService:
         type_dirs = sorted(
             child
             for child in self._content_root.iterdir()
-            if child.is_dir() and child.name in KNOWN_DOCUMENT_TYPES
+            if child.name in KNOWN_DOCUMENT_TYPES and child.is_dir()
         )
         # 布局 A 以类型子目录为根；布局 B 以 content_root 自身为根。
         roots = type_dirs if type_dirs else [self._content_root]
@@ -161,6 +161,7 @@ class ContentIndexService:
         save_cache: bool = True,
         on_progress=None,
         progress_every: int = 25,
+        discovered_files: Optional[List[Tuple[str, Path]]] = None,
     ) -> ContentIndex:
         """全量扫描 contentRoot 构建索引。可传入取消令牌在文件边界安全中断。
 
@@ -171,7 +172,7 @@ class ContentIndexService:
         进度（只含计数），供界面在扫描中显示“已解析 N/M 章节”而不是假总数。
         """
         index = ContentIndex()
-        files = self.discover_files()
+        files = self.discover_files() if discovered_files is None else discovered_files
         self._ensure_cache_loaded()
         if self._cache is not None:
             self._cache.sync_paths(rel for rel, _path in files)

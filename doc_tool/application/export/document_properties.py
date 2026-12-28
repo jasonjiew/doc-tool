@@ -16,6 +16,7 @@ from typing import Any, Dict
 from lxml import etree
 
 from doc_tool.domain.ooxml import parse_xml_safe, read_docx_package
+from doc_tool.kernel_shared.document_fields import iter_fields, property_name, update_field_results
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 CUSTOM = "{http://schemas.openxmlformats.org/officeDocument/2006/custom-properties}"
@@ -52,7 +53,6 @@ INTEGER_TYPES = {
 }
 SCALAR_TYPES = TEXT_TYPES | set(INTEGER_TYPES) | {"r4", "r8", "decimal", "bool", "date", "filetime"}
 RESERVED = {"文档编号", "文件编号", "文件名称", "文档名称", "版本", "版本号"}
-_FIELD_RE = re.compile(r'^\s*DOCPROPERTY\s+(?:"([^"]+)"|([^\s\*]+))', re.I)
 
 
 def _read(path: Path) -> Dict[str, bytes]:
@@ -80,30 +80,11 @@ def scan_template_docproperties(path_or_items) -> Dict[str, Dict[str, Any]]:
             root = parse_xml_safe(data, part)
         except Exception:
             continue
-        for field in root.iter(W + "fldSimple"):
-            instr = field.get(W + "instr") or ""
-            m = _FIELD_RE.match(instr)
-            if m:
-                name = (m.group(1) or m.group(2)).strip()
-                cf = name.casefold()
-                entry = result.setdefault(cf, {"name": name, "locations": set()})
+        for instruction, _ in iter_fields(root):
+            name = property_name(instruction)
+            if name:
+                entry = result.setdefault(name.casefold(), {"name": name, "locations": set()})
                 entry["locations"].add(part)
-        stack = []
-        for node in root.iter():
-            if node.tag == W + "fldChar":
-                kind = node.get(W + "fldCharType")
-                if kind == "begin":
-                    stack.append([])
-                elif kind in ("separate", "end") and stack:
-                    instr = "".join(stack.pop())
-                    m = _FIELD_RE.match(instr)
-                    if m:
-                        name = (m.group(1) or m.group(2)).strip()
-                        cf = name.casefold()
-                        entry = result.setdefault(cf, {"name": name, "locations": set()})
-                        entry["locations"].add(part)
-            elif node.tag == W + "instrText" and stack:
-                stack[-1].append(node.text or "")
     for v in result.values():
         v["locations"] = sorted(v["locations"])
     return result
@@ -262,40 +243,6 @@ def validate_property_value(info: dict, value: str) -> str:
     return value
 
 
-def _update_field_results(root, values: Dict[str, str]) -> None:
-    """Update cached DOCPROPERTY results, retaining fields and run formatting."""
-    for field in root.iter(W + "fldSimple"):
-        match = _FIELD_RE.match(field.get(W + "instr") or "")
-        value = values.get((match.group(1) or match.group(2)).casefold()) if match else None
-        if value is not None:
-            nodes = list(field.iter(W + "t"))
-            if nodes:
-                nodes[0].text = value
-                nodes[0].set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-                for node in nodes[1:]:
-                    node.text = ""
-    stack = []
-    for node in root.iter():
-        if node.tag == W + "fldChar":
-            kind = node.get(W + "fldCharType")
-            if kind == "begin":
-                stack.append({"instruction": [], "result": False, "written": False})
-            elif kind == "separate" and stack:
-                stack[-1]["result"] = True
-            elif kind == "end" and stack:
-                stack.pop()
-        elif node.tag == W + "instrText" and stack and not stack[-1]["result"]:
-            stack[-1]["instruction"].append(node.text or "")
-        elif node.tag == W + "t" and stack and stack[-1]["result"]:
-            entry = stack[-1]
-            match = _FIELD_RE.match("".join(entry["instruction"]))
-            value = values.get((match.group(1) or match.group(2)).casefold()) if match else None
-            if value is not None:
-                node.text = "" if entry["written"] else value
-                node.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-                entry["written"] = True
-
-
 def apply_document_properties(path, overrides: Dict[str, str]) -> None:
     """Apply explicitly edited and new custom properties to a private snapshot template."""
     if not overrides:
@@ -401,7 +348,7 @@ def apply_document_properties(path, overrides: Dict[str, str]) -> None:
             part == "word/document.xml" or re.match(r"word/(header|footer)\d+\.xml$", part)
         ):
             root = parse_xml_safe(items[part], part)
-            _update_field_results(root, fields)
+            update_field_results(root, fields)
             items[part] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
 
     fd, temporary = tempfile.mkstemp(prefix=".properties-", suffix=".docx", dir=str(path.parent))

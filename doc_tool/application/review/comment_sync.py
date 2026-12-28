@@ -91,12 +91,14 @@ def relocate_line_no(
             continue
         if stripped == primary:
             exact_hits.append(idx)
-        elif primary in stripped or (len(stripped) >= 6 and stripped in primary):
+        elif primary in stripped:
             substr_hits.append(idx)
 
-    candidates = exact_hits or substr_hits
+    candidates = exact_hits + substr_hits
+    if len(candidates) > 1:
+        return min(orig_line, len(lines)), False, True, "摘录有多处匹配，请人工核对定位"
     if candidates:
-        best = min(candidates, key=lambda n: abs(n - orig_line))
+        best = candidates[0]
         return best, (best != orig_line), False, ""
 
     clamped = min(orig_line, len(lines))
@@ -297,7 +299,7 @@ def sync_comments_to_store(
             try:
                 target = _resolve_inside(content_root, item.rel_path)
                 if target.is_file():
-                    current_text = target.read_text(encoding="utf-8")
+                    current_text = target.read_text(encoding="utf-8-sig")
             except (OSError, ValueError):
                 current_text = None
 
@@ -312,6 +314,8 @@ def sync_comments_to_store(
         if assoc_changed:
             stale_count += 1
 
+        changed_version = bool(item.content_hash and (
+            current_text is None or item.content_hash != compute_text_sha256(current_text)))
         rc = ReviewComment(
             comment_id=item.comment_id or str(uuid.uuid4()),
             text=item.text.strip(),
@@ -323,9 +327,9 @@ def sync_comments_to_store(
             association_changed=assoc_changed,
             seq=0,
             chapter_no=item.chapter_no,
-            confirm_status="未确认",
-            content_hash=item.content_hash,
-            lifecycle_status="待修改",
+            confirm_status="待复核" if changed_version else "未确认",
+            content_hash=compute_text_sha256(current_text) if changed_version and current_text is not None else item.content_hash,
+            lifecycle_status="待复核" if changed_version else "待修改",
             stale_reason=stale_reason,
             quote=item.quote,
             source=item.source or "lan_web",

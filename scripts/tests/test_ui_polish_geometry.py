@@ -109,6 +109,10 @@ class GeometryEvidenceTests(unittest.TestCase):
 
         editor = self.window._content_workspace.current_editor()
         self.assertIsNotNone(editor, "编辑器必须就绪才能记录几何")
+        self.assertEqual(editor.view_mode(), "read")
+        self.assertFalse(editor._editor.isVisible())
+        self.window._set_view_mode("write")
+        self._app.processEvents()
         body = editor._editor
         screen = self._app.primaryScreen()
         font = body.font()

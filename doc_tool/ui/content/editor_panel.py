@@ -17,7 +17,7 @@ _FENCE_LINE_RE = re.compile(r"^(?:\x60{3,}|~{3,})")
 from typing import Callable, List, Optional, Tuple
 
 from dataclasses import dataclass
-from PySide6.QtCore import QPoint, Qt, QTimer, QUrl
+from PySide6.QtCore import QPoint, QSignalBlocker, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -85,6 +85,13 @@ from doc_tool.ui.content.preview_adapter import (
     _PreviewBrowser,
     _ImageHitInfo,
 )
+
+
+class _FormatMenuButton(QToolButton):
+    def initStyleOption(self, option) -> None:
+        super().initStyleOption(option)
+        # 菜单按钮自带原生箭头，避免重复绘制和字体缺字。
+        option.text = option.text.removesuffix(" ▾")
 
 
 class EditorPanel(QWidget):
@@ -202,7 +209,7 @@ class EditorPanel(QWidget):
         self._md_buttons: List[QPushButton] = []
 
         # 标题级别可选（H1～H6）：替代原来写死的 H2 单键，仍是同一个格式动作。
-        self._heading_btn = QToolButton(self._md_toolbar)
+        self._heading_btn = _FormatMenuButton(self._md_toolbar)
         self._heading_btn.setText("标题 ▾")
         self._heading_btn.setToolTip("设置当前行标题级别（H1～H6）")
         self._heading_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -249,7 +256,7 @@ class EditorPanel(QWidget):
         self._btn_snippet.setVisible(False)
 
         # 窄窗口溢出：放不下的格式动作进入「更多 ▾」菜单，动作本身不丢失。
-        self._overflow_btn = QToolButton(self._md_toolbar)
+        self._overflow_btn = _FormatMenuButton(self._md_toolbar)
         self._overflow_btn.setText("更多 ▾")
         self._overflow_btn.setToolTip("更多格式与高级工具操作")
         self._overflow_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -425,7 +432,7 @@ class EditorPanel(QWidget):
         body.setContentsMargins(0, 0, 0, 0)
         body.addWidget(splitter)
 
-        edit_frame = QWidget(splitter)
+        self._edit_frame = edit_frame = QWidget(splitter)
         edit_layout = QVBoxLayout(edit_frame)
         edit_layout.setContentsMargins(0, 0, 0, 0)
         self._editor = _LineNumberedEdit(edit_frame)
@@ -490,9 +497,7 @@ class EditorPanel(QWidget):
         preview_frame = QWidget(splitter)
         preview_layout = QVBoxLayout(preview_frame)
         preview_layout.setContentsMargins(0, 0, 0, 0)
-        # V2.7：预览统一为内置结构预览（Qt 文本浏览器 + 受控 HTML）。
-        # WebEngine 分支已停用并从打包排除：稳定且不引入约 120 MB
-        # 运行环境与额外进程兼容负担；精确分页仍以真实 Word 为准。
+        # 阅读与对照共用工作区浏览器，加载失败保留轻量预览。
         self._preview = PreviewAdapter(
             preview_frame, editor_panel=self, workspace_preview=self._workspace_preview,
         )
@@ -593,10 +598,11 @@ class EditorPanel(QWidget):
 
     def ensure_preview_rendered(self) -> None:
         """若此前为延迟渲染状态，在标签页激活显示时立即刷新预览与语法诊断。"""
-        if getattr(self, "_preview_dirty", False):
+        if self._preview_dirty or self._preview_timer.isActive():
+            self._preview_timer.stop()
             self._preview_dirty = False
-            text = self._editor.toPlainText()
-            self._refresh_preview(text)
+            self._refresh_preview(self._editor.toPlainText())
+            self._mermaid_timer.stop()
             self._scan_mermaid_syntax()
 
     def save(self) -> bool:
@@ -1926,12 +1932,13 @@ class EditorPanel(QWidget):
     # --- 预览折叠 / 同步滚动 ---
 
     def _toggle_preview(self) -> None:
-        """切换预览区显示/隐藏；预览关闭时一并收起章节目录，正文优先。"""
+        """编辑时独立切换预览，保留章内目录偏好。"""
+        if self.view_mode() == self.VIEW_READ:
+            return
         visible = self._preview_frame.isHidden()
+        if visible:
+            self.ensure_preview_rendered()
         self._preview_frame.setVisible(visible)
-        if hasattr(self, "_outline_panel"):
-            self._outline_panel.setVisible(visible)
-        self._sync_outline_button()
         self._preview_btn.setText("隐藏预览" if visible else "显示预览")
 
     def _sync_outline_button(self) -> None:
@@ -2099,6 +2106,14 @@ class EditorPanel(QWidget):
         if target not in (self.VIEW_WRITE, self.VIEW_COMPARE, self.VIEW_READ):
             target = self.VIEW_WRITE
         show_preview = target in (self.VIEW_COMPARE, self.VIEW_READ)
+        reading = target == self.VIEW_READ
+        self._edit_frame.setVisible(not reading)
+        self._toolbar.setVisible(not reading)
+        if reading:
+            self.hide_find()
+            self.hide_replace()
+        self._preview._reading = reading
+        self._preview._update_banner_ui()
         self.set_preview_enabled(show_preview)
         if target == self.VIEW_READ and hasattr(self, "_outline_panel"):
             # 阅读：优先单栏正文；章节目录仍可从工具条找回。
@@ -2142,6 +2157,9 @@ class EditorPanel(QWidget):
 
     def set_preview_enabled(self, enabled: bool) -> None:
         visible = bool(enabled)
+        if visible and self.isVisible():
+            # 先同步仍在去抖的草稿，再把共享预览交给当前章节。
+            self.ensure_preview_rendered()
         self._preview_frame.setVisible(visible)
         if hasattr(self, "_outline_panel"):
             self._outline_panel.setVisible(visible)
@@ -2169,7 +2187,8 @@ class EditorPanel(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        self.ensure_preview_rendered()
+        if self.preview_enabled():
+            self.ensure_preview_rendered()
         # 真实宽度只有显示后才确定：此时才做一次格式动作溢出重排。
         self._reflow_format_toolbar()
         self._spell_timer.start(0)
@@ -2226,6 +2245,10 @@ class EditorPanel(QWidget):
             self._on_dirty_changed(self._dirty)
 
     def _schedule_preview(self) -> None:
+        if self._preview_frame.isHidden():
+            self._preview_dirty = True
+            return
+        self._preview_dirty = False
         self._refresh_preview(self._editor.toPlainText())
 
     def _resolved_preview_text(self, text: str) -> str:
@@ -2261,9 +2284,10 @@ class EditorPanel(QWidget):
         """更新暗黑模式状态并刷新当前预览。"""
         if self._dark != dark:
             self._dark = dark
-            if hasattr(self._preview, "set_dark"):
-                self._preview.set_dark(dark)
-            self._refresh_preview(self._editor.toPlainText())
+            # 高亮重排会发出 textChanged，主题变化不能生成未保存草稿。
+            with QSignalBlocker(self._editor):
+                self._highlighter.refresh_theme()
+            self._preview.set_dark(dark)
             if hasattr(self, "_review_comments"):
                 self.set_review_comments(self._review_comments)
 

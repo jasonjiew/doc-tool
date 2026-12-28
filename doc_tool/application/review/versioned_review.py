@@ -101,6 +101,8 @@ def apply_content_change(
     current_hashes: Dict[str, str],
     *,
     renamed: Optional[Dict[str, str]] = None,
+    texts: Optional[Dict[str, str]] = None,
+    deleted: Sequence[str] = (),
 ) -> dict:
     """内容变化后更新评审状态（不自动通过）。
 
@@ -121,18 +123,21 @@ def apply_content_change(
             remapped.append(item.comment_id)
             rel_path = item.rel_path
         current = current_hashes.get(rel_path)
-        if current is None:
+        missing = rel_path in deleted
+        if current is None and not missing:
             continue
         recorded = str(getattr(item, "content_hash", "") or "")
-        if not recorded:
+        if not recorded and not missing:
             # 首次绑定内容版本：不算失效，避免对旧台账误伤；但必须写入。
             item.content_hash = current
             rebound.append(item.comment_id)
             continue
-        if recorded == current:
+        if missing and item.association_changed and item.stale_reason == "章节已删除，请人工复核":
+            continue
+        if not missing and (recorded == current or (texts is not None and recorded == content_hash(texts[rel_path]))):
             continue
         state = legacy_status(item)
-        if state == STATUS_PASSED:
+        if state in (STATUS_PASSED, STATUS_STALE) or item.confirm_status == "已确认":
             item.lifecycle_status = STATUS_STALE
             if hasattr(item, "stale_reason"):
                 item.stale_reason = "内容已变化，原通过结论失效"
@@ -140,7 +145,23 @@ def apply_content_change(
             item.lifecycle_status = STATUS_PENDING_RECHECK
             if hasattr(item, "stale_reason"):
                 item.stale_reason = "内容已变化，需重新复核"
-        item.content_hash = current
+        item.status = "unresolved"
+        item.confirm_status = item.lifecycle_status
+        item.resolved_at = ""
+        if missing:
+            item.association_changed = True
+            item.stale_reason = "章节已删除，请人工复核"
+        elif texts is not None:
+            from .comment_sync import relocate_line_no
+            line, _, uncertain, reason = relocate_line_no(
+                texts[rel_path], item.line_no, quote=item.quote, content_hash=recorded)
+            item.association_changed = uncertain
+            if uncertain:
+                item.stale_reason = reason
+            else:
+                item.line_no = line
+        if current:
+            item.content_hash = current
         changed.append(item.comment_id)
     if changed or remapped or rebound:
         store.save_comments(comments)

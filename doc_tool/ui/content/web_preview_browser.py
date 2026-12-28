@@ -15,7 +15,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Optional, Tuple
 
-from PySide6.QtCore import QObject, QUrl, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QUrl, Signal, Slot
 from PySide6.QtGui import QColor, QDesktopServices, QTextCursor, QTextDocument
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
@@ -40,8 +40,8 @@ def _cleanup_all_active_browsers():
     _ACTIVE_BROWSERS.clear()
     if app:
         try:
-            app.sendPostedEvents()
-            app.processEvents()
+            # 退出时仅释放页面，避免再次触发文档比较等已经停止的后台任务。
+            app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         except Exception:
             pass
 
@@ -91,6 +91,20 @@ class _WebPreviewBridge(QObject):
                 self._browser.anchorClicked.emit(QUrl(f"line-{clean_line}"))
             return
         self._browser.anchorClicked.emit(QUrl(anchor))
+
+    @Slot(int, int, str)
+    def commentAt(self, version, line, quote):
+        panel = self._browser._editor_panel
+        if panel and self._browser._render_version == version and line > 0:
+            callback = getattr(panel, 'comment_at', None)
+            if callback:
+                callback(panel, line, quote[:240])
+
+    @Slot(int)
+    def readingStarted(self, version):
+        panel = self._browser._editor_panel
+        if panel and self._browser._render_version == version:
+            panel.reading_started = True
 
     @Slot(str, str, str)
     def reportMermaidAction(self, action: str, target: str, payload_json: str) -> None:
@@ -193,6 +207,7 @@ class WebPreviewBrowser(QWebEngineView):
         self._current_snapshot: Optional[PreviewSnapshot] = None
         self._block_registry: Optional[BlockRegistry] = None
         self._last_heading: Optional[str] = None
+        self._compat_text = ""
         self._compat_doc: Optional[QTextDocument] = None
         self._compat_cursor: Optional[QTextCursor] = None
 
@@ -281,6 +296,9 @@ class WebPreviewBrowser(QWebEngineView):
     def _on_content_displayed(self, version: int) -> None:
         if version == self._render_version:
             self.contentDisplayed.emit()
+            callback = getattr(self._editor_panel, 'show_changes', None)
+            if callback:
+                callback(self._editor_panel)
 
     def _on_bridge_rendered(self, version: int, count: int) -> None:
         if version == self._render_version:
@@ -339,9 +357,12 @@ class WebPreviewBrowser(QWebEngineView):
         self._current_snapshot = snapshot
         self._block_registry = snapshot.block_registry if snapshot else None
 
-        if self._compat_doc is None:
-            self._compat_doc = _CompatTextDocument(self)
-        self._compat_doc.setPlainText(text)
+        # 阅读时 WebEngine 直接消费正文，只有兼容的光标/查找接口需要 Qt 纯文本副本。
+        if text != self._compat_text:
+            self._compat_text = text
+            self._compat_cursor = None
+            if self._compat_doc is not None:
+                self._compat_doc.setPlainText(text)
 
         if hasattr(base_url, "toString"):
             base_url_str = base_url.toString()
@@ -427,6 +448,7 @@ class WebPreviewBrowser(QWebEngineView):
     def document(self) -> QTextDocument:
         if self._compat_doc is None:
             self._compat_doc = _CompatTextDocument(self)
+            self._compat_doc.setPlainText(self._compat_text)
         vp_w = self.viewport().width() if hasattr(self, "viewport") and self.viewport() else 400
         self._compat_doc.setTextWidth(max(10, vp_w - 20))
         return self._compat_doc
@@ -584,8 +606,9 @@ class WebPreviewBrowser(QWebEngineView):
         self.page().runJavaScript(js_code)
 
     def cleanup(self) -> None:
-        _ACTIVE_BROWSERS.discard(self)
         """安全释放页面与信道资源，避免多窗口内存泄漏（REQ-MD-07）。"""
+        _ACTIVE_BROWSERS.discard(self)
+        self._compat_text = ""
         self._pending_update = None
         self._current_snapshot = None
         self._block_registry = None

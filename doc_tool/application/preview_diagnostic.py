@@ -42,6 +42,9 @@ REQUIRED_MODULES: Tuple[str, ...] = (
 #: 高保真预览必需的离线资源（相对 ``doc_tool/resources/web_preview``）。
 REQUIRED_RESOURCES: Tuple[str, ...] = (
     "preview.html",
+    "reading.js",
+    "reading.css",
+    "review_web.html",
     "markdown-it.min.js",
     "mermaid.min.js",
 )

@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QEvent, QTimer, Signal, QFileSystemWatcher
 from PySide6.QtWidgets import QTabWidget, QVBoxLayout, QWidget
 
 from doc_tool.application.content.index import ContentIndexService
@@ -26,15 +26,7 @@ from doc_tool.application.issues import (
 )
 from doc_tool.application.content.lint import ContentLinter, TermStore
 from doc_tool.application.content.quality_rules import QualityRulesConfig
-from doc_tool.application.content.batch_chapter_ops import (
-    BATCH_COPY,
-    BATCH_MOVE,
-    apply_batch_plan,
-)
-from doc_tool.application.content.refactor import RefactorService
 from doc_tool.application.content.references import ReferenceScanner
-from doc_tool.application.content.replace import ReplaceService
-from doc_tool.application.content.search import SearchService
 from doc_tool.application.content.autosave import AutoSaveStore
 from doc_tool.application.content.changes import ChangeItem, build_change_items
 from doc_tool.application.content.snapshot import (
@@ -75,12 +67,7 @@ from doc_tool.domain.paths import ProjectPaths
 from doc_tool.application.review.review_store import ReviewStore
 from doc_tool.ui.content.changes_panel import ChangesPanel
 from doc_tool.ui.content.lint_panel import LintPanel
-from doc_tool.ui.content.image_assets_panel import ImageAssetsPanel
 from doc_tool.ui.content.issues_panel import IssuesPanel
-from doc_tool.ui.content.refactor_panel import RefactorPanel
-from doc_tool.ui.content.replace_panel import ReplacePanel
-from doc_tool.ui.content.review_panel import ReviewPanel
-from doc_tool.ui.content.search_panel import SearchPanel
 from doc_tool.ui.content.tabs_host import TabsHost
 from doc_tool.ui.content.tree_panel import ChapterTree
 from doc_tool.ui.operation_loading_overlay import run_async_operation
@@ -121,10 +108,12 @@ def build_content_context(
     state_dir: Optional[Path] = None,
     vcs_service: Optional[Any] = None,
     on_event=None,
+    discovered_files=None,
+    first_screen_limit: int = 0,
 ) -> ContentIndex:
     """后台任务：构建索引 + 引用扫描 + 快照基线维护（供 TaskRunner 执行）。
 
-    V3.6 36-D：``on_event`` 上报解析进度（只含计数），界面据此显示“已解析 N/M 章节”。
+    主窗口可请求首屏相对路径，后续解析进度仅上报计数。
     """
     service = _index_service_for(content_root, state_dir=state_dir)
 
@@ -137,7 +126,17 @@ def build_content_context(
             metrics={"scanned": scanned, "totalFiles": total},
         ))
 
-    index = service.build(cancel_token=cancel_token, on_progress=_report)
+    if discovered_files is None and first_screen_limit:
+        discovered_files = service.discover_files()
+        if discovered_files and on_event is not None:
+            first = [rel for rel, _ in discovered_files[:first_screen_limit]]
+            on_event(SimpleNamespace(
+                stage="content-index", status="running", detail="正在读取章节…",
+                metrics={"firstChapters": first, "totalFiles": len(discovered_files)},
+            ))
+    index = service.build(cancel_token=cancel_token, on_progress=_report, discovered_files=discovered_files)
+    if cancel_token and cancel_token.is_cancelled:
+        return index
     ReferenceScanner(index, assets_root=assets_root).scan_all()
     if state_dir is not None:
         try:
@@ -239,9 +238,12 @@ class ContentWorkspace(QWidget):
         archived_session=None,
         on_worktree_drafts_count: Optional[Callable[[], int]] = None,
         on_lan_review: Optional[Callable[[], None]] = None,
+        async_discovery: bool = False,
+        pending_session: Optional[SessionState] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
+        self._async_discovery = async_discovery
         self._archived_session = archived_session
         self._on_worktree_drafts_count = on_worktree_drafts_count
         self._on_lan_review = on_lan_review
@@ -285,7 +287,7 @@ class ContentWorkspace(QWidget):
         self._restore_drafts_choice = (
             restore_drafts_choice or self._default_restore_drafts_choice
         )
-        self._pending_session: Optional[SessionState] = None
+        self._pending_session = pending_session
         self._pipeline_issues: List[IssueRecord] = []
         self._validation_issues: List[IssueRecord] = []
         self._lint_issues: List[IssueRecord] = []
@@ -316,21 +318,13 @@ class ContentWorkspace(QWidget):
         self._autosave = AutoSaveStore(self._state_dir)
         self._session_store = WorkspaceStateStore(self._state_dir)
 
-        # 内容快照基线：首次打开打基线兜底（测试与独立创建工作区时确保基线就绪；后台任务也会异步校准）。
+        # 当前会话新建的基线不能作为历史版本参与评审。
         self._snapshot = ContentSnapshot(self._state_dir)
         try:
             self._snapshot.load()
-        except Exception:
+        except (OSError, ValueError, TypeError):
             pass
-        if not self._snapshot.has_baseline:
-            try:
-                self._snapshot.take(
-                    self._content_root,
-                    [rel for rel, _ in self._index_service.discover_files()],
-                )
-                self._snapshot.save()
-            except Exception:
-                pass
+        self._trusted_baseline = self._snapshot.has_baseline
 
         from doc_tool.ui.task_bridge import TaskRunner
 
@@ -362,10 +356,7 @@ class ContentWorkspace(QWidget):
         tree_layout = QVBoxLayout(self.tree_host)
         tree_layout.setContentsMargins(0, 0, 0, 0)
         tree_layout.addWidget(self._tree)
-        from PySide6.QtWidgets import QPushButton
-        trash_button = QPushButton("回收站（正文 / 资源）", self.tree_host)
-        trash_button.clicked.connect(self.open_trash)
-        tree_layout.addWidget(trash_button)
+        self._tree.operations_menu.addAction("回收站", self.open_trash)
 
         self.tabs_host = TabsHost(
             self._writer,
@@ -380,6 +371,8 @@ class ContentWorkspace(QWidget):
 
         # 左侧「改动」侧栏容器（与章节树共用左侧 Dock，单击文件在中央 TabsHost 打开只读差异标签页）
         self.changes_host = QWidget(self)
+        self._changes_loaded = False
+        self.changes_host.installEventFilter(self)
         self._changes_host_layout = QVBoxLayout(self.changes_host)
         self._changes_host_layout.setContentsMargins(0, 0, 0, 0)
         self._changes_host_layout.setSpacing(0)
@@ -390,24 +383,175 @@ class ContentWorkspace(QWidget):
         panels_layout.setContentsMargins(0, 0, 0, 0)
         panels_layout.addWidget(self._panels)
         # 索引就绪前的占位（「改动」已迁至独立左侧栏，不再占据底部工具面板）
+        self._panel_factories = {
+            "搜索与替换": self._create_search_panel,
+            "问题与检查": self._create_quality_panel,
+            "图片": self._create_image_panel,
+            "评审": self._create_review_panel,
+        }
         self._placeholder_tabs: Dict[str, QWidget] = {}
-        for name in ("搜索与替换", "问题与检查", "图片", "评审"):
+        for name in self._panel_factories:
             placeholder = QWidget(self.panels_host)
+            placeholder.installEventFilter(self)
             self._panels.addTab(placeholder, name)
             self._placeholder_tabs[name] = placeholder
 
+        self._review_timer = QTimer(self, singleShot=True)
+        self._review_timer.timeout.connect(self._start_review)
+        self._review_poll = QTimer(self, interval=60)
+        self._review_poll.timeout.connect(self._finish_review)
+        self._watch = QFileSystemWatcher(self)
+        self._watch.fileChanged.connect(self.schedule_review)
+        self._watch.directoryChanged.connect(self.schedule_review)
+        self._watch_pending = []
+        self._watch_timer = QTimer(self, interval=12)
+        self._watch_timer.timeout.connect(self._add_watch_batch)
+        self._review_generation = 0
+        self._review_worker = None
+        self.review = None
         self._start_index_build()
+
+    firstChapterReady = Signal()
+    reviewChanged = Signal(object)
+
+    def _review_inputs(self):
+        buffers = {ed.current_rel_path(): ed.plain_text() for ed in self.tabs_host.editors()
+                   if ed.is_dirty() and ed.current_rel_path()}
+        return (self._project_root, self._content_root, self._state_dir, buffers,
+                self._change_detection_mode, self._trusted_baseline)
+
+    def schedule_review(self, *_):
+        if not self._closing and self._index is not None:
+            self._review_generation += 1
+            self._review_timer.start(240)
+
+    def freeze_review(self):
+        from doc_tool.application.content.document_review import capture_review
+        self._vcs.invalidate_cache()
+        result = capture_review(*self._review_inputs())
+        self._update_review_comments(result)
+        return result
+
+    def _update_review_comments(self, result):
+        store = getattr(self, "_review_store", None)
+        if not self._writable or not store:
+            return
+        try:
+            paths = {item.rel_path for item in store.comments() if item.rel_path}
+            if not paths:
+                return
+            from doc_tool.application.review.comment_sync import compute_text_sha256
+            from doc_tool.application.review.versioned_review import apply_content_change
+            moves = {c.old: c.path for c in result.changes if c.kind == "章节移动"}
+            hashes = {p: compute_text_sha256(result.texts[p])
+                      for p in (paths | set(moves.values())) if p in result.texts}
+            updated = apply_content_change(
+                store, hashes, renamed=moves, texts=result.texts,
+                deleted=[c.path for c in result.changes if not c.line])
+            if any(updated.values()):
+                if hasattr(self, "_review_panel"):
+                    self._review_panel.reload()
+                self.refresh_review_indicators()
+        except (OSError, ValueError) as exc:
+            if self._on_status:
+                self._on_status(f"批注版本更新失败，请重试：{exc}")
+
+    def _sync_watches(self, rel_paths):
+        # 复用索引或评审已发现的章节。Windows 注册大量文件监听时会同步访问磁盘。
+        paths = {self._content_root / rel for rel in rel_paths}
+        watched = set(self._watch.files() + self._watch.directories())
+        directories = {str(self._content_root)} | {str(p.parent) for p in paths}
+        files = {str(p) for p in paths}
+        stale = watched - directories - files
+        if stale:
+            self._watch.removePaths(list(stale))
+        self._watch_pending = list(directories - watched) + list(files - watched)
+        if self._watch_pending:
+            self._watch_timer.start()
+        else:
+            self._watch_timer.stop()
+
+    def _add_watch_batch(self):
+        if self._watch_pending:
+            self._watch.addPaths(self._watch_pending[:24])
+            del self._watch_pending[:24]
+        if not self._watch_pending:
+            self._watch_timer.stop()
+
+    @staticmethod
+    def _capture_review(args, invalidate):
+        from doc_tool.application.content.document_review import capture_review
+        if invalidate is not None:
+            invalidate()
+        return capture_review(*args)
+
+    def _start_review(self):
+        from concurrent.futures import ThreadPoolExecutor
+        if self._closing:
+            return
+        if self._review_poll.isActive():
+            self._review_timer.start(160)
+            return
+        if self._review_worker is None:
+            self._review_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='document-review')
+        for editor in self.tabs_host.editors():
+            editor.check_external_change()
+        self._review_args = self._review_inputs()
+        self._running_generation = self._review_generation
+        # 首次比较可复用分支查询的状态，后续外部改动才需要重新检测。
+        invalidate = self._vcs.invalidate_cache if self.review is not None else None
+        self._future = self._review_worker.submit(self._capture_review, self._review_args, invalidate)
+        self._review_poll.start()
+
+    def _finish_review(self):
+        if self._closing or not self._future.done():
+            return
+        self._review_poll.stop()
+        if self._running_generation != self._review_generation or self._review_args != self._review_inputs():
+            self.schedule_review()
+            return
+        try:
+            self.review = self._future.result()
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception('文档比较失败')
+            from doc_tool.application.content.document_review import Review
+            self.review = Review({}, '', error='检测失败')
+        if self.review.texts or not self.review.error:
+            self._sync_watches(self.review.texts)
+        self._update_review_comments(self.review)
+        self.reviewChanged.emit(self.review)
 
     # --- 索引构建 ---
 
     def _start_index_build(self) -> None:
         from doc_tool.ui.task_bridge import TaskSpec
 
+        if self._runner.is_running:
+            return
         if self._on_status is not None:
             self._on_status("正在构建内容索引…")
         if getattr(self, "_on_stage", None) is not None:
             self._on_stage("正在构建内容全文索引…")
-        self._render_first_screen()
+        files = None
+        if self._async_discovery:
+            # 首轮基线完成前仅允许浏览，避免把刚保存的章节误作原文。
+            self.set_writable(self._writable)
+        else:
+            try:
+                files = self._index_service.discover_files()
+            except OSError:
+                pass  # 索引线程会重试并上报失败。
+            if files:
+                self._render_first_screen([rel for rel, _ in files[:self.FIRST_SCREEN_CHAPTERS]], len(files))
+        # 空项目必须在用户添加首章前记录空基线。非空项目由索引线程完成逐章复制。
+        if files == [] and not self._snapshot.has_baseline:
+            self._snapshot.take(self._content_root, [])
+            try:
+                self._snapshot.save()
+            except OSError:
+                pass
+        needs_branch = getattr(self._archived_session, "needs_branch_sync", False)
         self._runner.start(
             TaskSpec(
                 name="content-index",
@@ -416,7 +560,9 @@ class ContentWorkspace(QWidget):
                     "content_root": self._content_root,
                     "assets_root": self._assets_root,
                     "state_dir": self._state_dir,
-                    "vcs_service": self._vcs,
+                    "discovered_files": files,
+                    "first_screen_limit": self.FIRST_SCREEN_CHAPTERS if self._async_discovery else 0,
+                    "vcs_service": self._vcs if needs_branch or self._on_branch_changed is None else None,
                 },
                 timeout_seconds=120.0,
             ),
@@ -428,22 +574,10 @@ class ContentWorkspace(QWidget):
     #: 首屏章节数：目录扫描阶段先渲染这么多，解析完成后替换为完整树。
     FIRST_SCREEN_CHAPTERS = 200
 
-    def _render_first_screen(self) -> None:
+    def _render_first_screen(self, first: List[str], total: int) -> None:
         """章节首屏：目录扫描即可展示，用户不必等全文解析完成。"""
-        try:
-            files = self._index_service.discover_files()
-        except Exception:  # noqa: BLE001 - 首屏失败不影响后台索引
-            return
-        if not files:
-            return
-        first = [rel for rel, _path in files[: self.FIRST_SCREEN_CHAPTERS]]
-        try:
-            items = build_tree(first)
-            self._tree.set_items(items)
-        except Exception:  # noqa: BLE001 - 树模型异常不影响后台索引
-            return
+        self._tree.set_items(build_tree(first))
         self._first_screen_count = len(first)
-        total = len(files)
         if self._on_status is not None:
             self._on_status(
                 "已显示前 {0} 个章节（共 {1} 个），正在解析全文索引…".format(len(first), total)
@@ -454,9 +588,33 @@ class ContentWorkspace(QWidget):
         metrics = getattr(event, "metrics", None) or {}
         scanned = metrics.get("scanned")
         total = metrics.get("totalFiles")
+        if metrics.get("firstChapters"):
+            first = metrics["firstChapters"]
+            self._render_first_screen(first, total)
+            # 同一轮 poll 可能已收到索引终态，小项目直接走正常会话恢复。
+            if hasattr(self, "reader") and self._archived_session is None:
+                QTimer.singleShot(0, self, lambda: self._preview_first_chapter(first))
+            return
         if scanned is None or total is None or self._on_status is None:
             return
         self._on_status("正在解析章节：{0}/{1}…".format(scanned, total))
+
+    def _preview_first_chapter(self, first: List[str]) -> None:
+        if self._closing or self._index is not None or not self._runner.is_running:
+            return
+        session = self._pending_session
+        if self.tabs_host.current_editor() or session is None:
+            return
+        if session.open_tabs:
+            # 多标签按原有顺序整体恢复，单标签可先展示上次阅读的章节。
+            if len(session.open_tabs) != 1 or session.current_file not in first:
+                return
+            first = [session.current_file]
+        self.reader.open_initial(first)
+        if session.open_tabs:
+            self.reader.transient = None
+        if self.tabs_host.current_editor() is not None:
+            self.firstChapterReady.emit()
 
     def shutdown(self) -> None:
         """项目切换/关闭时停止后台索引任务与轮询。
@@ -466,6 +624,16 @@ class ContentWorkspace(QWidget):
         标志，保证旧回调在新工作区就绪前不会生效。
         """
         self._closing = True
+        self._watch_timer.stop()
+        self._watch_pending.clear()
+        paths = self._watch.files() + self._watch.directories()
+        if paths:
+            self._watch.removePaths(paths)
+        self.tabs_host.shutdown()
+        self._review_timer.stop()
+        self._review_poll.stop()
+        if self._review_worker:
+            self._review_worker.shutdown(wait=False, cancel_futures=True)
         self._poll_timer.stop()
         if self._runner.is_running:
             self._runner.cancel()
@@ -489,44 +657,37 @@ class ContentWorkspace(QWidget):
                 self._on_index_ready()
             return
         self._index = result
+        if self._async_discovery:
+            self.set_writable(self._writable)
+        self._sync_watches(result.files)
         self._index_capture_seq += 1
         self._index_capture_id = "index-{0}".format(self._index_capture_seq)
         try:
             self._snapshot.load()
         except Exception:
             pass
-        self._ensure_snapshot_baseline()
         if getattr(self, "_on_stage", None) is not None:
             self._on_stage("正在准备工作区视图…")
 
+        if self._on_status is not None:
+            self._on_status("已加载 {0} 章".format(len(self._index.files)))
         try:
             self._populate_panels()
         except Exception as exc:  # noqa: BLE001
             if self._on_status is not None:
                 self._on_status("面板初始化失败：{0}".format(str(exc)[:120]))
-
-        if self._on_status is not None and self._index is not None:
-            self._on_status(
-                "内容索引就绪：{0} 个文件".format(len(self._index.files))
-            )
         restored_archived = False
         archived = getattr(self, "_archived_session", None)
         try:
-            if archived is not None:
-                self._archived_session = None
-                if self._archived_session_has_content(archived):
-                    self._restore_archived_session(archived)
-                    restored_archived = True
-                else:
-                    # 空归档（如索引就绪前捕获）不阻断磁盘会话与草稿恢复。
-                    session = self._session_store.load()
-                    if not session.empty:
-                        self._restore_session_tabs(session)
+            self._archived_session = None
+            if archived is not None and self._archived_session_has_content(archived):
+                self._restore_archived_session(archived)
+                restored_archived = True
             else:
-                # 恢复会话正式打开标签（缺失跳过，不弹窗）
-                session = self._session_store.load()
+                session = self._pending_session or self._session_store.load()
                 if not session.empty:
                     self._restore_session_tabs(session)
+            self._pending_session = None
         except Exception as exc:  # noqa: BLE001
             if self._on_status is not None:
                 self._on_status("会话恢复失败：{0}".format(str(exc)[:120]))
@@ -540,15 +701,59 @@ class ContentWorkspace(QWidget):
         if not restored_archived:
             drafts = self._autosave.list_drafts()
             if drafts:
-                from PySide6.QtCore import QTimer
-                QTimer.singleShot(0, lambda: self._prompt_restore_drafts(drafts))
+                QTimer.singleShot(0, self, lambda: self._prompt_restore_drafts(drafts) if not self._closing else None)
 
     def _populate_panels(self) -> None:
         assert self._index is not None
-        status = self._status_map()
-        items = build_tree(self._index.all_files())
-        self._tree.set_items(items)
-        self._tree.set_status_map(status)
+        self._tree.set_items(build_tree(self._index.all_files()))
+        self._review_store = ReviewStore(self._state_dir)
+        self.refresh_review_indicators()
+        # 下一步建议依赖检查状态。阅读模式的目录徽标由后台评审提供，打开侧栏再取工作树明细。
+        self._ensure_panel("问题与检查")
+        self._create_changes_panel()
+        if not hasattr(self, "reader"):
+            self._apply_status_map()
+            self._ensure_panel("图片")
+        elif self.changes_host.isVisible():
+            self._refresh_changes_panel()
+        for name, page in self._placeholder_tabs.items():
+            if page.isVisible():
+                self._ensure_panel(name)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Show and not self._closing:
+            if obj is self.changes_host and not self._changes_loaded:
+                # 视图菜单直接拉起侧栏时也需初始化，顶栏已触发的刷新不重复执行。
+                QTimer.singleShot(0, self, self._load_visible_changes)
+            for name, page in self._placeholder_tabs.items():
+                if obj is page:
+                    self._ensure_panel(name)
+                    break
+        return super().eventFilter(obj, event)
+
+    def _load_visible_changes(self) -> None:
+        if not self._closing and not self._changes_loaded and self.changes_host.isVisible():
+            self._refresh_changes_panel()
+
+    def _ensure_panel(self, name: str) -> None:
+        page = self._placeholder_tabs.get(name)
+        if self._index is None or page is None or page.layout() is not None:
+            return
+        try:
+            panel = self._panel_factories[name]()
+        except Exception as exc:  # noqa: BLE001 - 其他面板仍然可用，再次打开可重试
+            if self._on_status:
+                self._on_status(f"{name}加载失败，重新打开可重试：{str(exc)[:120]}")
+            return
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(panel)
+
+    def _create_search_panel(self):
+        from doc_tool.application.content.search import SearchService
+        from doc_tool.application.content.replace import ReplaceService
+        from doc_tool.ui.content.search_panel import SearchPanel
+        from doc_tool.ui.content.replace_panel import ReplacePanel
 
         search = SearchPanel(
             SearchService(self._index),
@@ -573,8 +778,11 @@ class ContentWorkspace(QWidget):
         )
         self._replace_panel = replace
         self._search_replace_panel = _DualModePanel("全文搜索", search, "批量替换", replace, self)
-        self._panels.addTab(self._search_replace_panel, "搜索与替换")
-        self._remove_placeholder("搜索与替换")
+        return self._search_replace_panel
+
+    def _create_refactor_panel(self):
+        from doc_tool.application.content.refactor import RefactorService
+        from doc_tool.ui.content.refactor_panel import RefactorPanel
 
         refactor = RefactorPanel(
             RefactorService(self._index),
@@ -588,8 +796,8 @@ class ContentWorkspace(QWidget):
         # V3.0.6：低频重构面板移出底部常驻 Tab，改为按需对话框打开
         self._refactor_panel = refactor
         refactor.hide()
-        self._remove_placeholder("重命名/重编号")
 
+    def _create_quality_panel(self):
         lint = LintPanel(
             ContentLinter(
                 self._index,
@@ -619,8 +827,11 @@ class ContentWorkspace(QWidget):
         )
         self._issues_panel = issues
         self._quality_panel = _DualModePanel("格式检查", lint, "问题列表", issues, self)
-        self._panels.addTab(self._quality_panel, "问题与检查")
-        self._remove_placeholder("问题与检查")
+        self._render_issues()
+        return self._quality_panel
+
+    def _create_image_panel(self):
+        from doc_tool.ui.content.image_assets_panel import ImageAssetsPanel
 
         images = ImageAssetsPanel(
             self._index,
@@ -636,9 +847,10 @@ class ContentWorkspace(QWidget):
             live_text_provider=self._live_buffer_text,
             buffer_applier=self._apply_buffer_text,
         )
-        self._panels.addTab(images, "图片")
-        self._remove_placeholder("图片")
+        self._image_assets_panel = images
+        return images
 
+    def _create_changes_panel(self):
         changes = ChangesPanel(
             snapshot=self._snapshot,
             writer=self._writer,
@@ -674,19 +886,16 @@ class ContentWorkspace(QWidget):
                 old_it.widget().deleteLater()
         self._changes_host_layout.addWidget(changes)
         self._changes_panel = changes
-        self._refresh_changes_panel(status)
-        if self._on_branch_changed is not None and self._change_source == "git":
-            try:
-                self._on_branch_changed(self.current_branch_name())
-            except Exception:
-                pass
+        changes.set_dark(self.tabs_host._dark)
+
+    def _create_review_panel(self):
+        from doc_tool.ui.content.review_panel import ReviewPanel
 
         project_paths = (
             ProjectPaths(self._project_root)
             if hasattr(self, "_project_root") and self._project_root
             else None
         )
-        self._review_store = ReviewStore(self._state_dir)
         review = ReviewPanel(
             store=self._review_store,
             content_root=self._content_root,
@@ -699,24 +908,8 @@ class ContentWorkspace(QWidget):
             writable=self._writable,
             parent=self,
         )
-        self._panels.addTab(review, "评审")
-        self._remove_placeholder("评审")
         self._review_panel = review
-        self.refresh_review_indicators()
-
-        self._search_panel = search
-        self._replace_panel = replace
-        self._refactor_panel = refactor
-        self._lint_panel = lint
-        self._image_assets_panel = images
-
-    def _remove_placeholder(self, name: str) -> None:
-        placeholder = self._placeholder_tabs.pop(name, None)
-        if placeholder is not None:
-            index = self._panels.indexOf(placeholder)
-            if index >= 0:
-                self._panels.removeTab(index)
-            placeholder.deleteLater()
+        return review
 
     # --- 打开文件 ---
 
@@ -726,6 +919,8 @@ class ContentWorkspace(QWidget):
         ``source`` 说明导航来源（章节树/搜索/问题/资料…），供位置历史展示；
         打开失败不产生历史记录。
         """
+        if hasattr(self, 'reader') and source not in ('初始阅读', '改动定位'):
+            self.reader.navigated = True
         path = self._writer.resolve(rel_path)
         try:
             text = path.read_text(encoding="utf-8")
@@ -733,7 +928,19 @@ class ContentWorkspace(QWidget):
             if self._on_status is not None:
                 self._on_status("无法读取文件：{0}".format(rel_path))
             return
-        self.tabs_host.open_file(rel_path, text, line_no=line_no)
+        reader = getattr(self, "reader", None)
+        reading = reader and reader.reading and source in ("初始阅读", "改动定位", "章节树")
+        if reader and not reading and reader.transient == rel_path:
+            reader.transient = None
+        transient = reader.transient if reading else None
+        was_current = self.tabs_host.current_rel_path() == rel_path
+        opened = self.tabs_host.open_file(rel_path, text, line_no=line_no)
+        if reading and transient != rel_path:
+            reader.transient = rel_path if opened else None
+            # 阅读只复用一个临时位置，保留编辑过的标签、撤销历史和草稿。
+            previous = self.tabs_host.editor_for(transient) if transient else None
+            if previous and not previous.is_dirty() and not previous._editor.document().isUndoAvailable():
+                self.tabs_host.close_file(transient)
         # 先记录当前文件再定位树节点，避免树选中的延迟事件递归打开同一文件
         self._tree.set_current(rel_path)
         # MAIN2-C 3.3：导航打开是单章动作，清掉残留多选，避免批量操作误带上一章。
@@ -741,10 +948,16 @@ class ContentWorkspace(QWidget):
         self._tree.select_file(rel_path)
         if self._on_navigate is not None:
             self._on_navigate(rel_path, line_no, source or "导航")
-        if self._on_open_file is not None:
+        # 新标签或切换标签已由 currentChanged 通知主窗口。
+        if was_current and self._on_open_file is not None:
             self._on_open_file(rel_path)
 
     def _on_tree_open(self, rel_path: str) -> None:
+        if hasattr(self, 'reader') and self.review and self.reader.reading:
+            for i, change in enumerate(self.review.changes):
+                if change.path == rel_path:
+                    self.reader.go(i)
+                    return
         self.open_file(rel_path, source="章节树")
 
     def _open_and_locate(self, rel_path: str, line_no: int) -> None:
@@ -952,9 +1165,11 @@ class ContentWorkspace(QWidget):
 
     def open_refactor_dialog(self) -> None:
         """V3.0.6：按需以对话框展示重命名/重编号重构面板。"""
-        panel = getattr(self, "_refactor_panel", None)
-        if panel is None:
+        if self._index is None:
             return
+        if not hasattr(self, "_refactor_panel"):
+            self._create_refactor_panel()
+        panel = self._refactor_panel
         from PySide6.QtWidgets import QDialog, QVBoxLayout
         dlg = getattr(self, "_refactor_dialog", None)
         if dlg is None:
@@ -974,14 +1189,18 @@ class ContentWorkspace(QWidget):
         if name == "重命名/重编号":
             self.open_refactor_dialog()
             return
-        target_tab = name
         if name in ("搜索", "替换"):
             target_tab = "搜索与替换"
+        elif name in ("检查", "格式检查", "问题"):
+            target_tab = "问题与检查"
+        else:
+            target_tab = name
+        self._ensure_panel(target_tab)
+        if name in ("搜索", "替换"):
             dual = getattr(self, "_search_replace_panel", None)
             if dual is not None:
                 dual.show_mode(0 if name == "搜索" else 1)
         elif name in ("检查", "格式检查", "问题"):
-            target_tab = "问题与检查"
             dual = getattr(self, "_quality_panel", None)
             if dual is not None:
                 dual.show_mode(0 if name in ("检查", "格式检查") else 1)
@@ -1070,6 +1289,7 @@ class ContentWorkspace(QWidget):
         if mode not in ("local", "vcs"):
             mode = "local"
         self._change_detection_mode = mode
+        self.schedule_review()
         try:
             (self._state_dir / "change_mode.txt").write_text(mode, encoding="utf-8")
         except Exception:
@@ -1089,6 +1309,8 @@ class ContentWorkspace(QWidget):
             [rel for rel, _ in self._index_service.discover_files()],
         )
         self._snapshot.save()
+        self._trusted_baseline = True
+        self.schedule_review()
         self._writer.manifest.clear()
         self._apply_status_map()
         self._refresh_changes_panel()
@@ -1115,6 +1337,7 @@ class ContentWorkspace(QWidget):
         重新比对状态并推送到改动面板与章节树。
         """
         self._vcs.invalidate_cache()
+        self.schedule_review()
         self._invalidate_sync_state_cache()
         if self._index is not None:
             try:
@@ -1454,6 +1677,10 @@ class ContentWorkspace(QWidget):
         return entries
 
     def _on_editor_dirty_changed(self, _rel_path: str, _dirty: bool) -> None:
+        self.schedule_review()
+        if hasattr(self, "reader") and not self.changes_host.isVisible():
+            self._changes_loaded = False
+            return
         panel = getattr(self, "_changes_panel", None)
         if panel is not None and hasattr(panel, "set_draft_entries"):
             panel.set_draft_entries(self._build_draft_sidebar_entries())
@@ -1757,6 +1984,7 @@ class ContentWorkspace(QWidget):
                         )
                 sync_state = self._inspect_sync_state_cached()
 
+        self._changes_loaded = True
         if hasattr(panel, "set_sidebar_data"):
             panel.set_sidebar_data(
                 drafts=draft_entries,
@@ -2040,8 +2268,15 @@ class ContentWorkspace(QWidget):
         self._vcs.invalidate_cache()
         if self._index is None:
             return
+        self.schedule_review()
         self._index.invalidate(rel_path)
         self._index_service.rebuild_file(self._index, rel_path)
+        if hasattr(self, "reader") and not self.changes_host.isVisible():
+            # 隐藏侧栏时目录由异步比较更新，保存不等待整个工作树的状态和同步信息。
+            self._changes_loaded = False
+            if self.git_worktree_root and self._on_branch_changed:
+                self._on_branch_changed("")
+            return
         status = self._status_map()
         self._tree.set_status(status)
         self._refresh_changes_panel(status)
@@ -2049,6 +2284,8 @@ class ContentWorkspace(QWidget):
     def _on_current_file_changed(self, rel_path: Optional[str]) -> None:
         if rel_path is not None and self._on_open_file is not None:
             self._on_open_file(rel_path)
+        elif rel_path is None and hasattr(self, 'reader') and not self._closing:
+            self.reader.clear_chapter()
         self.refresh_review_indicators()
 
     def refresh_review_indicators(self) -> None:
@@ -2578,6 +2815,8 @@ class ContentWorkspace(QWidget):
             [rel for rel, _ in self._index_service.discover_files()],
         )
         self._snapshot.save()
+        self._trusted_baseline = True
+        self.schedule_review()
         self._vcs.invalidate_cache()
         self._apply_status_map()
 
@@ -2689,10 +2928,12 @@ class ContentWorkspace(QWidget):
 
     def _on_batch_copy(self, rel_paths) -> None:
         """章节树多选 → 批量复制所选章节（复用 copy_chapter 与活缓冲正文）。"""
+        from doc_tool.application.content.batch_chapter_ops import BATCH_COPY
         self._show_batch_chapter_ops(rel_paths, BATCH_COPY)
 
     def _on_batch_move(self, rel_paths) -> None:
         """章节树多选 → 批量移动到目标目录（复用 RefactorService）。"""
+        from doc_tool.application.content.batch_chapter_ops import BATCH_MOVE
         self._show_batch_chapter_ops(rel_paths, BATCH_MOVE)
 
     def _show_batch_chapter_ops(self, rel_paths, kind: str, *, apply: bool = True):
@@ -2752,6 +2993,7 @@ class ContentWorkspace(QWidget):
             plan.generation = (
                 self._chapter_op_gen if generation is None else generation
             )
+        from doc_tool.application.content.batch_chapter_ops import apply_batch_plan
         results = apply_batch_plan(
             plan,
             self._index,
@@ -2773,6 +3015,7 @@ class ContentWorkspace(QWidget):
 
     def _finish_batch_chapter_ops(self, plan, generation=None) -> None:
         """批量写盘后：迁移标签缓冲、刷新索引/引用、标检查结果过期。"""
+        from doc_tool.application.content.batch_chapter_ops import BATCH_MOVE
         written = [item for item in plan.items if item.ok and item.target]
         if not written:
             if self._on_status is not None:
@@ -2914,8 +3157,9 @@ class ContentWorkspace(QWidget):
             current_file=self.tabs_host.current_rel_path(),
             preview_enabled=preview,
             scroll_positions=scroll,
+            reading_positions=self.reader.reading_position() if hasattr(self, "reader") else {},
             cursor_positions=cursors,
-            view_mode=view_mode,
+            view_mode=getattr(self, "edit_mode", view_mode),
             font_step=font_step,
             branch_name=branch_name,
         )
@@ -2965,6 +3209,8 @@ class ContentWorkspace(QWidget):
 
     def _restore_archived_session(self, archived) -> None:
         """恢复同窗热切换暂存的编辑现场（页签、草稿、光标与滚动；不写正式文件）。"""
+        if hasattr(self, "reader"):
+            self.reader.restore_scroll = dict(getattr(archived, "reading_positions", {}))
         tabs_widget = getattr(self.tabs_host, "_tabs", None)
         if tabs_widget is not None:
             tabs_widget.blockSignals(True)
@@ -3010,15 +3256,18 @@ class ContentWorkspace(QWidget):
                 tabs_widget.blockSignals(False)
 
         if archived.current_file and self.tabs_host.editor_for(archived.current_file):
-            self.tabs_host.activate(archived.current_file)
-            self._on_current_file_changed(archived.current_file)
+            if archived.current_file != self.tabs_host.current_rel_path():
+                self.tabs_host.activate(archived.current_file)
+            else:
+                self._on_current_file_changed(archived.current_file)
         elif self.tabs_host.current_rel_path():
             self._on_current_file_changed(self.tabs_host.current_rel_path())
 
-        for rel, enabled in (archived.preview_enabled or {}).items():
-            editor = self.tabs_host.editor_for(rel)
-            if editor is not None:
-                editor.set_preview_enabled(enabled)
+        if not hasattr(self, "reader"):
+            for rel, enabled in (archived.preview_enabled or {}).items():
+                editor = self.tabs_host.editor_for(rel)
+                if editor is not None:
+                    editor.set_preview_enabled(enabled)
         for rel, position in (archived.cursor_positions or {}).items():
             editor = self.tabs_host.editor_for(rel)
             if editor is not None and hasattr(editor, "set_cursor_position"):
@@ -3030,7 +3279,8 @@ class ContentWorkspace(QWidget):
             if hasattr(editor, "set_font_step"):
                 editor.set_font_step(archived.font_step or 1.0)
             if hasattr(editor, "set_view_mode"):
-                editor.set_view_mode(archived.view_mode or "write")
+                self.edit_mode = "compare" if archived.view_mode == "compare" else "write"
+                editor.set_view_mode("read" if hasattr(self, "reader") else archived.view_mode or "write")
         for rel, position in (archived.scroll_positions or {}).items():
             editor = self.tabs_host.editor_for(rel)
             if editor is not None:
@@ -3050,6 +3300,8 @@ class ContentWorkspace(QWidget):
             self._on_stage("正在恢复工作区标签…")
 
         # 批量恢复标签时临时阻断 currentChanged 信号，避免多标签产生级联重绘与状态刷新风暴
+        if hasattr(self, "reader"):
+            self.reader.restore_scroll = dict(getattr(session, "reading_positions", {}))
         tabs_widget = getattr(self.tabs_host, "_tabs", None)
         if tabs_widget is not None:
             tabs_widget.blockSignals(True)
@@ -3073,16 +3325,23 @@ class ContentWorkspace(QWidget):
                 tabs_widget.blockSignals(False)
 
         # 仅在所有标签恢复后，一次性激活目标文件并通知外部
-        if session.current_file and self.tabs_host.editor_for(session.current_file):
-            self.tabs_host.activate(session.current_file)
-            self._on_current_file_changed(session.current_file)
+        # 先读期间用户可能已经换章，索引完成不能把阅读位置拉回旧会话。
+        selected = session.current_file
+        if getattr(getattr(self, "reader", None), "navigated", False):
+            selected = self.tabs_host.current_rel_path() or selected
+        if selected and self.tabs_host.editor_for(selected):
+            if selected != self.tabs_host.current_rel_path():
+                self.tabs_host.activate(selected)
+            else:
+                self._on_current_file_changed(selected)
         elif self.tabs_host.current_rel_path():
             self._on_current_file_changed(self.tabs_host.current_rel_path())
 
-        for rel, enabled in session.preview_enabled.items():
-            editor = self.tabs_host.editor_for(rel)
-            if editor is not None:
-                editor.set_preview_enabled(enabled)
+        if not hasattr(self, "reader"):
+            for rel, enabled in session.preview_enabled.items():
+                editor = self.tabs_host.editor_for(rel)
+                if editor is not None:
+                    editor.set_preview_enabled(enabled)
         # 顺序很重要：先放光标再恢复滚动。设置光标会让编辑器自动滚动到光标处，
         # 反过来会把刚恢复的滚动位置顶掉（审计发现的真实回归）。
         for rel, position in (session.cursor_positions or {}).items():
@@ -3097,7 +3356,8 @@ class ContentWorkspace(QWidget):
             if hasattr(editor, "set_font_step"):
                 editor.set_font_step(session.font_step or 1.0)
             if hasattr(editor, "set_view_mode"):
-                editor.set_view_mode(session.view_mode or "write")
+                self.edit_mode = "compare" if session.view_mode == "compare" else "write"
+                editor.set_view_mode("read" if hasattr(self, "reader") else session.view_mode or "write")
         # 最后恢复滚动：切换视图/字号会触发重排，顺序反了会把滚动顶掉。
         for rel, position in session.scroll_positions.items():
             editor = self.tabs_host.editor_for(rel)
@@ -3126,9 +3386,14 @@ class ContentWorkspace(QWidget):
 
     def set_writable(self, writable: bool) -> None:
         self._writable = writable
+        writable = writable and (not self._async_discovery or self.is_index_ready())
         self._writer.set_writable(writable)
         self._tree.set_writable(writable)
         self.tabs_host.set_writable(writable)
+        if hasattr(self, "reader"):
+            self.reader.bar.comment.setEnabled(writable and self.reader.deleted.isHidden())
+            if self.current_editor():
+                self.reader.paint(self.current_editor())
         for panel in (
             getattr(self, "_replace_panel", None),
             getattr(self, "_refactor_panel", None),

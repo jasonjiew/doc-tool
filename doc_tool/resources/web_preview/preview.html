@@ -5,53 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Markdown & Mermaid 实时高保真预览</title>
 <script src="markdown-it.min.js"></script>
-<script src="mermaid.min.js"></script>
 <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+<script src="reading.js"></script>
+<link rel="stylesheet" href="reading.css">
 <style>
-:root {
-  --bg-color: #ffffff;
-  --text-color: #1f2328;
-  --border-color: #d0d7de;
-  --code-bg: #f6f8fa;
-  --card-bg: #ffffff;
-  --card-border: #e2e8f0;
-  --muted-text: #64748b;
-  --link-color: #0969da;
-  --table-border: #d0d7de;
-  --table-th-bg: #f6f8fa;
-  --table-zebra-bg: #f8fafc;
-  --badge-bg: #f1f5f9;
-  --badge-text: #475569;
-  --quote-border: #d0d7de;
-  --quote-text: #57606a;
-  --alert-note-bg: #eff6ff;
-  --alert-note-border: #3b82f6;
-  --alert-warn-bg: #fffbeb;
-  --alert-warn-border: #f59e0b;
-}
-
-body.dark-theme {
-  --bg-color: #1e1f26;
-  --text-color: #e5e7eb;
-  --border-color: #374151;
-  --code-bg: #282a36;
-  --card-bg: #232530;
-  --card-border: #383a48;
-  --muted-text: #94a3b8;
-  --link-color: #58a6ff;
-  --table-border: #3b3d4a;
-  --table-th-bg: #282a36;
-  --table-zebra-bg: #242632;
-  --badge-bg: #334155;
-  --badge-text: #cbd5e1;
-  --quote-border: #4b5563;
-  --quote-text: #9ca3af;
-  --alert-note-bg: #1e293b;
-  --alert-note-border: #60a5fa;
-  --alert-warn-bg: #292524;
-  --alert-warn-border: #fbbf24;
-}
-
 body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", Helvetica, Arial, sans-serif;
   font-size: 14.5px;
@@ -62,174 +19,6 @@ body {
   padding: 0;
   word-wrap: break-word;
   transition: background-color 0.2s ease, color 0.2s ease;
-}
-
-/* 作用域隔离的 Markdown 正文容器，避免样式污染 Mermaid 生成的 SVG 元素（REQ-MD-03） */
-.markdown-body {
-  max-width: 900px;
-  margin: 0 auto;
-  padding: 24px 28px;
-  box-sizing: border-box;
-}
-
-.markdown-body h1,
-.markdown-body h2,
-.markdown-body h3,
-.markdown-body h4,
-.markdown-body h5,
-.markdown-body h6 {
-  margin-top: 24px;
-  margin-bottom: 12px;
-  font-weight: 600;
-  line-height: 1.35;
-  cursor: pointer;
-  transition: color 0.15s ease;
-}
-.markdown-body h1:hover,
-.markdown-body h2:hover,
-.markdown-body h3:hover,
-.markdown-body h4:hover,
-.markdown-body h5:hover,
-.markdown-body h6:hover {
-  color: var(--link-color);
-}
-.markdown-body h1 { font-size: 1.85em; border-bottom: 1px solid var(--border-color); padding-bottom: 0.3em; }
-.markdown-body h2 { font-size: 1.5em; border-bottom: 1px solid var(--border-color); padding-bottom: 0.3em; }
-.markdown-body h3 { font-size: 1.25em; }
-.markdown-body h4 { font-size: 1.1em; }
-
-.markdown-body p,
-.markdown-body ul,
-.markdown-body ol,
-.markdown-body dl {
-  margin-top: 0;
-  margin-bottom: 14px;
-}
-
-/* 嵌套列表层级结构保留（REQ-MD-01） */
-.markdown-body ul,
-.markdown-body ol {
-  padding-left: 2em;
-}
-.markdown-body ul ul,
-.markdown-body ul ol,
-.markdown-body ol ul,
-.markdown-body ol ol {
-  margin-top: 4px;
-  margin-bottom: 4px;
-}
-.markdown-body li {
-  margin-top: 2px;
-  margin-bottom: 2px;
-}
-.markdown-body li > p {
-  margin-top: 6px;
-  margin-bottom: 6px;
-}
-
-/* 任务列表（REQ-MD-01） */
-.markdown-body .task-list-item {
-  list-style-type: none;
-  margin-left: -1.5em;
-}
-.markdown-body .task-list-item-checkbox {
-  margin-right: 0.45em;
-  vertical-align: middle;
-}
-
-/* 引用块与提示块（REQ-MD-01、REQ-MD-04） */
-.markdown-body blockquote {
-  margin: 14px 0;
-  padding: 6px 16px;
-  color: var(--quote-text);
-  border-left: 4px solid var(--quote-border);
-  background-color: transparent;
-}
-.markdown-body blockquote blockquote {
-  margin: 6px 0;
-}
-.markdown-body .alert-block {
-  margin: 14px 0;
-  padding: 10px 16px;
-  border-left: 4px solid var(--alert-note-border);
-  background-color: var(--alert-note-bg);
-  border-radius: 4px;
-}
-.markdown-body .alert-block.alert-warn {
-  border-left-color: var(--alert-warn-border);
-  background-color: var(--alert-warn-bg);
-}
-.markdown-body .alert-title {
-  font-weight: 600;
-  margin-bottom: 4px;
-}
-
-/* 表格结构、三向列对齐与宽表横向滚动（REQ-MD-02） */
-.markdown-body .table-wrapper {
-  width: 100%;
-  overflow-x: auto;
-  margin: 16px 0;
-  -webkit-overflow-scrolling: touch;
-}
-.markdown-body table {
-  border-collapse: collapse;
-  width: 100%;
-  display: table;
-  border-spacing: 0;
-  font-size: 13.5px;
-}
-.markdown-body table th,
-.markdown-body table td {
-  padding: 8px 12px;
-  border: 1px solid var(--table-border);
-}
-.markdown-body table th {
-  font-weight: 600;
-  background-color: var(--table-th-bg);
-}
-.markdown-body table tr:nth-child(2n) {
-  background-color: var(--table-zebra-bg);
-}
-
-/* 代码块与行内代码保护（REQ-MD-01、REQ-MD-03） */
-.markdown-body code {
-  font-family: Consolas, "Cascadia Code", "Courier New", monospace;
-  font-size: 88%;
-  padding: 0.2em 0.4em;
-  margin: 0 2px;
-  background-color: var(--code-bg);
-  border-radius: 4px;
-}
-.markdown-body pre {
-  margin: 14px 0;
-  padding: 14px 16px;
-  overflow-x: auto;
-  background-color: var(--code-bg);
-  border-radius: 6px;
-  border: 1px solid var(--border-color);
-  line-height: 1.45;
-}
-.markdown-body pre code {
-  padding: 0;
-  margin: 0;
-  background: transparent;
-  font-size: 13px;
-  white-space: pre;
-}
-
-/* 超链接与图片展示（REQ-MD-04、REQ-MD-05） */
-.markdown-body a {
-  color: var(--link-color);
-  text-decoration: none;
-}
-.markdown-body a:hover {
-  text-decoration: underline;
-}
-.markdown-body img {
-  max-width: 100%;
-  box-sizing: border-box;
-  border-radius: 4px;
-  height: auto;
 }
 
 /* Mermaid 容器卡片 */
@@ -531,156 +320,7 @@ if (typeof QWebChannel !== 'undefined' && typeof qt !== 'undefined') {
 }
 
 // 初始化 markdown-it 实例并配置安全参数（REQ-MD-01、REQ-MD-05）
-const md = window.markdownit({
-  html: false,        // 严格拦截正文中的任意活动 HTML（REQ-MD-05）
-  xhtmlOut: false,
-  breaks: false,      // CommonMark 规范：同一段落内连续行不拆为新段落
-  langPrefix: 'language-',
-  linkify: true,
-  typographer: false
-});
-
-// 1. 扩展任务列表语法（- [ ] 与 - [x]）（REQ-MD-01）
-md.core.ruler.after('inline', 'task-lists', function(state) {
-  const tokens = state.tokens;
-  for (let i = 2; i < tokens.length; i++) {
-    if (tokens[i].type === 'inline' && tokens[i - 1].type === 'paragraph_open' && tokens[i - 2].type === 'list_item_open') {
-      const text = tokens[i].content;
-      if (/^\[[ xX]\][ 	]/.test(text)) {
-        const checked = text[1] === 'x' || text[1] === 'X';
-        tokens[i].content = text.slice(4);
-        if (tokens[i].children && tokens[i].children.length > 0 && tokens[i].children[0].type === 'text') {
-          tokens[i].children[0].content = tokens[i].children[0].content.replace(/^\[[ xX]\][ 	]/, '');
-        }
-        tokens[i - 2].attrJoin('class', 'task-list-item');
-        const checkboxToken = new state.Token('html_inline', '', 0);
-        checkboxToken.content = `<input type="checkbox" class="task-list-item-checkbox" ${checked ? 'checked' : ''} disabled /> `;
-        tokens[i].children.unshift(checkboxToken);
-      }
-    }
-  }
-});
-
-// 1.5. 项目扩展：预处理图片尺寸 =宽x高 与占位符 <EMPTY_PAR/>（REQ-MD-01、REQ-MD-04）
-function replaceOutsideInlineCode(str, regex, replacer) {
-  const parts = str.split(/(`+[^`]*?`+)/g);
-  for (let i = 0; i < parts.length; i += 2) {
-    parts[i] = parts[i].replace(regex, replacer);
-  }
-  return parts.join('');
-}
-
-md.core.ruler.before('inline', 'doc_tool_fidelity_preprocess', function(state) {
-  const imageRegexInside = /!\[([^\]]*)\]\(([^)\s]+)\s+=\s*(\d+)(?:x(\d+))?\)/g;
-  const imageRegexOutside = /!\[([^\]]*)\]\(([^)\s]+)\)\s+=\s*(\d+)(?:x(\d+))?/g;
-  const emptyParRegex = /<EMPTY_PAR\/>/g;
-
-  for (let i = 0; i < state.tokens.length; i++) {
-    const token = state.tokens[i];
-    if (token.type === 'inline') {
-      let text = token.content;
-      text = replaceOutsideInlineCode(text, imageRegexInside, function(m, alt, src, w, h) {
-        return h ? `![${alt}](${src}){width=${w} height=${h}}` : `![${alt}](${src}){width=${w}}`;
-      });
-      text = replaceOutsideInlineCode(text, imageRegexOutside, function(m, alt, src, w, h) {
-        return h ? `![${alt}](${src}){width=${w} height=${h}}` : `![${alt}](${src}){width=${w}}`;
-      });
-      text = replaceOutsideInlineCode(text, emptyParRegex, '');
-      token.content = text;
-
-      // 若 inline 仅含 <EMPTY_PAR/>，隐藏段落标签，同时保留行号锚点映射
-      if (!text.trim()) {
-        if (i > 0 && state.tokens[i - 1].type === 'paragraph_open') {
-          state.tokens[i - 1].attrSet('style', 'display: none;');
-        }
-      }
-    }
-  }
-});
-
-// 2. 注入行号锚点映射（REQ-MD-06）
-const defaultRender = (tokens, idx, options, env, self) => self.renderToken(tokens, idx, options);
-['paragraph_open', 'heading_open', 'blockquote_open', 'bullet_list_open', 'ordered_list_open'].forEach(type => {
-  const orig = md.renderer.rules[type] || defaultRender;
-  md.renderer.rules[type] = function(tokens, idx, options, env, self) {
-    const token = tokens[idx];
-    if (token.map && token.map.length >= 1) {
-      const line = token.map[0] + 1;
-      token.attrSet('id', `line-${line}`);
-      token.attrSet('data-line', String(line));
-    }
-    return orig(tokens, idx, options, env, self);
-  };
-});
-
-// 3. 表格包裹层，保障宽表横向滚动阅读（REQ-MD-02）
-const origTableOpen = md.renderer.rules.table_open || defaultRender;
-md.renderer.rules.table_open = function(tokens, idx, options, env, self) {
-  const token = tokens[idx];
-  let lineAttr = '';
-  if (token.map && token.map.length >= 1) {
-    const line = token.map[0] + 1;
-    lineAttr = ` id="line-${line}" data-line="${line}"`;
-  }
-  return `<div class="table-wrapper"${lineAttr}>` + origTableOpen(tokens, idx, options, env, self);
-};
-const origTableClose = md.renderer.rules.table_close || defaultRender;
-md.renderer.rules.table_close = function(tokens, idx, options, env, self) {
-  return origTableClose(tokens, idx, options, env, self) + '</div>';
-};
-
-// 4. 围栏代码块拦截 Mermaid 与普通代码保护（REQ-MD-01、REQ-MM-01）
-const origFence = md.renderer.rules.fence || defaultRender;
-md.renderer.rules.fence = function(tokens, idx, options, env, self) {
-  const token = tokens[idx];
-  const lang = (token.info || '').trim();
-  const line = token.map && token.map.length >= 1 ? token.map[0] + 1 : 1;
-
-  if (lang === 'mermaid') {
-    const rawCode = token.content;
-    const escapedCode = rawCode.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    return `
-    <div class="mermaid-card" id="line-${line}" data-line="${line}">
-      <div class="mermaid-header">
-        <span class="mermaid-header-title">📊 Mermaid 架构图</span>
-        <div class="mermaid-header-actions">
-          <button class="mermaid-btn btn-reset">100%</button>
-          <button class="mermaid-btn btn-edit" title="在 Mermaid 工作台中编辑">编辑</button>
-          <button class="mermaid-btn btn-view" title="放大并自由缩放探索">大图</button>
-        </div>
-      </div>
-      <div class="mermaid-viewport" data-line="${line}">
-        <div class="mermaid-loading" style="color:var(--muted-text); font-size:12px;">正在渲染官方图表...</div>
-      </div>
-      <pre class="mermaid-raw" style="display:none;">${escapedCode}</pre>
-    </div>`;
-  }
-
-  if (token.map && token.map.length >= 1) {
-    token.attrSet('id', `line-${line}`);
-    token.attrSet('data-line', String(line));
-  }
-  return origFence(tokens, idx, options, env, self);
-};
-
-// 5. 项目图片尺寸扩展处理（REQ-MD-04）
-function applyCustomImageSizes(html) {
-  return html.replace(/<img\s+([^>]*?)src="([^"]+)"([^>]*?)>\{width=(\d+)(?:px)?(?:\s+height=(\d+)(?:px)?)?\}/g, function(match, p1, src, p2, w, h) {
-    let style = `max-width: ${w}px; width: 100%;`;
-    if (h) style += ` height: ${h}px;`;
-    return `<img ${p1}src="${src}"${p2} style="${style}" width="${w}"${h ? ` height="${h}"` : ''}>`;
-  });
-}
-
-// 6. 提示块处理（> [!NOTE]、> [!WARNING] 等）（REQ-MD-04）
-function applyAlertBlocks(html) {
-  return html.replace(/<blockquote[^>]*>\s*<p[^>]*>\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s*<br>|\s+)([\s\S]*?)<\/p>\s*<\/blockquote>/gi, function(match, type, content) {
-    const t = type.toUpperCase();
-    const isWarn = t === 'WARNING' || t === 'CAUTION';
-    const cls = isWarn ? 'alert-block alert-warn' : 'alert-block';
-    return `<div class="${cls}"><div class="alert-title">${t}</div><p>${content}</p></div>`;
-  });
-}
+const md = createReadingRenderer();
 
 /**
  * 核心渲染调度函数：供 Python 端直接调用更新正文
@@ -716,13 +356,38 @@ document.addEventListener('error', function(e) {
       if (img.getAttribute('style')) {
         placeholder.setAttribute('style', img.getAttribute('style'));
       }
-      placeholder.innerHTML = `⚠️ 缺失图片: <code>${src}</code> (说明: ${alt})`;
+      placeholder.textContent = `⚠️ 缺失图片: ${src} (说明: ${alt})`;
       img.replaceWith(placeholder);
     }
   }
 }, true);
 
 const diagramCache = new Map();
+// 正文图片使用动态 base，图表脚本始终来自本地预览资源目录。
+const diagramScript = new URL('mermaid.min.js', location.href).href;
+window.ensureMermaid = () => loadReadingMermaid(diagramScript);
+// 独立导出工作页在 loadFinished 时需要能直接校验和绘图。
+if (location.hash === '#mermaid-worker') ensureMermaid();
+let lastReview = null;
+for (const event of ['wheel','pointerdown','keydown','touchstart']) {
+  document.addEventListener(event, () => bridge?.readingStarted(currentVersion), {passive:true});
+}
+window.reviewChapter = (changes, index, jump, writable) => {
+  const root = document.getElementById('preview-container');
+  const signature = JSON.stringify(changes);
+  if (lastReview?.signature === signature && lastReview.writable === writable) {
+    selectReadingChange(root, index, jump);
+    return;
+  }
+  const blocks = readingBlocks(root);
+  paintChanges(root, changes, index, jump, blocks);
+  attachReading(root, writable ? el => bridge?.commentAt(currentVersion, +el.dataset.lineStart, readingQuote(el)) : null, blocks);
+  lastReview = {signature, writable};
+};
+window.commentHere = () => {
+  const el = readingTarget(document.getElementById('preview-container'));
+  if (el) bridge?.commentAt(currentVersion, +el.dataset.lineStart, readingQuote(el));
+};
 
 // 共享预览浏览器被新文档接管时由宿主调用：丢弃上一文档的阅读位置，从顶部开始。
 window.resetPreviewScroll = function() {
@@ -779,9 +444,8 @@ window.updateMarkdown = async function(text, dark, baseUrl, version) {
 
   // Markdown-it 结构化解析
   let renderedHtml = md.render(text);
-  renderedHtml = applyCustomImageSizes(renderedHtml);
   renderedHtml = sanitizeImageAndLinks(renderedHtml);
-  renderedHtml = applyAlertBlocks(renderedHtml);
+  lastReview = null;
   container.innerHTML = renderedHtml;
 
   // 恢复阅读位置
@@ -795,16 +459,26 @@ window.updateMarkdown = async function(text, dark, baseUrl, version) {
 
   // 2. 异步渲染官方 Mermaid 图表
   const cards = container.querySelectorAll('.mermaid-card');
-  if (cards.length > 0 && typeof mermaid !== 'undefined') {
+  if (cards.length > 0) {
+    const thisVer = currentVersion;
+    const mermaid = await ensureMermaid();
+    if (thisVer !== currentVersion || !cards[0].isConnected) return;
+    if (!mermaid) {
+      for (const card of cards) {
+        card.querySelector('.mermaid-viewport').textContent = '图表组件加载失败，以下为原文。';
+        card.querySelector('.mermaid-raw').style.display = 'block';
+      }
+      bridge?.reportRendered(currentVersion, 0);
+      return;
+    }
     mermaid.initialize({
       startOnLoad: false,
       theme: isDarkTheme ? 'dark' : 'default',
-      securityLevel: 'loose',
+      securityLevel: 'strict',
       htmlLabels: false,
       flowchart: { htmlLabels: false }
     });
 
-    const thisVer = currentVersion;
     for (let i = 0; i < cards.length; i++) {
       if (thisVer !== currentVersion) return; // 过期丢弃
       const card = cards[i];
@@ -827,6 +501,7 @@ window.updateMarkdown = async function(text, dark, baseUrl, version) {
       try {
         const { svg } = await mermaid.render(id, source);
         if (thisVer !== currentVersion) return;
+        if (diagramCache.size >= 64) diagramCache.delete(diagramCache.keys().next().value);
         diagramCache.set(cacheKey, svg);
         viewport.innerHTML = svg;
         setupPanzoom(card, viewport, source, svg);
@@ -835,7 +510,10 @@ window.updateMarkdown = async function(text, dark, baseUrl, version) {
         const tmp = document.getElementById('d' + id) || document.getElementById(id);
         if (tmp && tmp.parentElement) tmp.parentElement.removeChild(tmp);
         const errMsg = String(err && err.message ? err.message : err);
-        viewport.innerHTML = `<div class="mermaid-error-box">⚠️ Mermaid 语法提示：\n${errMsg}</div>`;
+        const message = document.createElement('div');
+        message.className = 'mermaid-error-box';
+        message.textContent = 'Mermaid 语法提示：\n' + errMsg;
+        viewport.replaceChildren(message);
       }
     }
   }

@@ -40,6 +40,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -833,8 +834,6 @@ class ChangeDetectionService:
         self._cache_ttl = cache_ttl
         self._git_runner = git_runner
         self._svn_runner = svn_runner
-        self._git = GitChangeDetector(timeout=timeout, runner=git_runner)
-        self._svn = SvnChangeDetector(timeout=timeout, runner=svn_runner)
         # 「项目是否被 git 跟踪」的窗口级缓存：(monotonic, tracked)。
         # 只在项目零变更时才需要，且跟踪状态几乎不变，用较长 TTL 避免
         # 每次刷新都多起一个 git 进程。
@@ -842,6 +841,15 @@ class ChangeDetectionService:
         self._branches_cache: Optional[Tuple[float, List[GitBranch], Optional[str]]] = None
         # 工作树范围探测「最近项目根」的目录级缓存（目录 → 仓库相对项目根）。
         self._project_root_cache: Dict[str, str] = {}
+
+    # 探测可执行文件会遍历 PATH，仅在命中对应工作树时再执行。
+    @cached_property
+    def _git(self) -> GitChangeDetector:
+        return GitChangeDetector(timeout=self._timeout, runner=self._git_runner)
+
+    @cached_property
+    def _svn(self) -> SvnChangeDetector:
+        return SvnChangeDetector(timeout=self._timeout, runner=self._svn_runner)
 
     @property
     def project_root(self) -> Path:
@@ -2827,3 +2835,48 @@ def commit_files(
     if error:
         failures.append("git commit 失败：{0}".format(error))
     return failures
+
+
+def git_review_texts(repo: Path, root: Path):
+    """固定提交后按对象 ID 批读本项目章节，避免逐章启动 Git。"""
+    repo = Path(repo).resolve()
+    root = Path(root).resolve()
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    def git(*args, data=None):
+        return subprocess.run(["git", *args], cwd=repo, input=data, capture_output=True,
+                              timeout=20, check=True, creationflags=flags).stdout
+
+    from .index import KNOWN_DOCUMENT_TYPES, MD_SUFFIXES
+    head = git("rev-parse", "--verify", "HEAD").strip().decode("ascii")
+    prefix = root.relative_to(repo).as_posix()
+    tree = git("--literal-pathspecs", "ls-tree", "-rz", head, "--", prefix)
+    objects = {}
+    typed = any((root / name).is_dir() for name in KNOWN_DOCUMENT_TYPES)
+    for entry in tree.split(b"\0"):
+        if not entry:
+            continue
+        info, name = entry.split(b"\t", 1)
+        path = Path(name.decode("utf-8")).relative_to(prefix)
+        if not info.startswith(b"100") or path.suffix.lower() not in MD_SUFFIXES:
+            continue
+        if typed and path.parts[0] not in KNOWN_DOCUMENT_TYPES:
+            continue
+        if any(s.startswith('.') or s in ('output', 'node_modules', 'logs') for s in path.parts[:-1]):
+            continue
+        objects[path.as_posix()] = info.split()[-1]
+    if not objects:
+        return head, {}
+    import io
+    stream = io.BytesIO(git("cat-file", "--batch", data=b''.join(obj+b'\n' for obj in objects.values())))
+    texts = {}
+    for path, obj in objects.items():
+        oid, kind, size = stream.readline().split()
+        data = stream.read(int(size))
+        if oid != obj or kind != b'blob' or stream.read(1) != b'\n':
+            raise ValueError("历史章节不可读")
+        try:
+            texts[path] = data.decode("utf-8-sig").replace("\r\n", "\n")
+        except UnicodeError:
+            texts[path] = None
+    return head, texts

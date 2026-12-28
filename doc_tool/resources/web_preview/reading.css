@@ -1,0 +1,276 @@
+:root {
+  --bg-color: #ffffff;
+  --text-color: #263146;
+  --heading: #16213b;
+  --reading-accent: #5242cd;
+  --selected-bg: #f2efff;
+  --change-bg: #e1f6ec;
+  --change-text: #116346;
+  --border-color: #d0d7de;
+  --code-bg: #f6f8fa;
+  --card-bg: #ffffff;
+  --card-border: #e2e8f0;
+  --muted-text: #64748b;
+  --link-color: #0969da;
+  --table-border: #dde2ed;
+  --table-th-bg: #f1f4fa;
+  --table-zebra-bg: #f8fafc;
+  --badge-bg: #f1f5f9;
+  --badge-text: #475569;
+  --quote-border: #d0d7de;
+  --quote-text: #57606a;
+  --alert-note-bg: #eff6ff;
+  --alert-note-border: #3b82f6;
+  --alert-warn-bg: #fffbeb;
+  --alert-warn-border: #f59e0b;
+}
+
+body.dark-theme {
+  color-scheme: dark;
+  --heading: #f4f5ff;
+  --reading-accent: #c1baff;
+  --selected-bg: #322e51;
+  --change-bg: #133e33;
+  --change-text: #91edd0;
+  --bg-color: #1e1f26;
+  --text-color: #e5e7eb;
+  --border-color: #374151;
+  --code-bg: #282a36;
+  --card-bg: #232530;
+  --card-border: #383a48;
+  --muted-text: #94a3b8;
+  --link-color: #58a6ff;
+  --table-border: #3b3d4a;
+  --table-th-bg: #282a36;
+  --table-zebra-bg: #242632;
+  --badge-bg: #334155;
+  --badge-text: #cbd5e1;
+  --quote-border: #4b5563;
+  --quote-text: #9ca3af;
+  --alert-note-bg: #1e293b;
+  --alert-note-border: #60a5fa;
+  --alert-warn-bg: #292524;
+  --alert-warn-border: #fbbf24;
+}
+
+/* 作用域隔离的 Markdown 正文容器，避免样式污染 Mermaid 生成的 SVG 元素（REQ-MD-03） */
+.markdown-body {
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 28px 40px 48px;
+  font: 16px/1.8 "Microsoft YaHei", "PingFang SC", sans-serif;
+  color: var(--text-color);
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
+}
+
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3,
+.markdown-body h4,
+.markdown-body h5,
+.markdown-body h6 {
+  margin-top: 1.45em;
+  margin-bottom: 12px;
+  color: var(--heading);
+  font-weight: 650;
+  line-height: 1.45;
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+.markdown-body h1:hover,
+.markdown-body h2:hover,
+.markdown-body h3:hover,
+.markdown-body h4:hover,
+.markdown-body h5:hover,
+.markdown-body h6:hover {
+  color: var(--link-color);
+}
+.markdown-body h1 { font-size: 1.75em; margin-bottom: .75em; letter-spacing: .01em; }
+.markdown-body h2 { font-size: 1.3em; border-bottom: 1px solid var(--card-border); padding-bottom: .35em; }
+.markdown-body h3 { font-size: 18px; }
+.markdown-body h4 { font-size: 1.1em; }
+
+.markdown-body p,
+.markdown-body ul,
+.markdown-body ol,
+.markdown-body dl {
+  margin-top: 0;
+  margin-bottom: 14px;
+}
+
+/* 嵌套列表层级结构保留（REQ-MD-01） */
+.markdown-body ul,
+.markdown-body ol {
+  padding-left: 2em;
+}
+.markdown-body ul ul,
+.markdown-body ul ol,
+.markdown-body ol ul,
+.markdown-body ol ol {
+  margin-top: 4px;
+  margin-bottom: 4px;
+}
+.markdown-body li {
+  margin-top: 2px;
+  margin-bottom: 2px;
+}
+.markdown-body li > p {
+  margin-top: 6px;
+  margin-bottom: 6px;
+}
+
+/* 任务列表（REQ-MD-01） */
+.markdown-body .task-list-item {
+  list-style-type: none;
+  margin-left: -1.5em;
+}
+.markdown-body .task-list-item-checkbox {
+  margin-right: 0.45em;
+  vertical-align: middle;
+}
+
+/* 引用块与提示块（REQ-MD-01、REQ-MD-04） */
+.markdown-body blockquote {
+  margin: 16px 0;
+  padding: 10px 16px;
+  color: var(--quote-text);
+  border-left: 4px solid var(--quote-border);
+  background-color: var(--code-bg);
+  border-radius: 0 8px 8px 0;
+}
+.markdown-body blockquote blockquote {
+  margin: 6px 0;
+}
+.markdown-body .alert-block {
+  margin: 14px 0;
+  padding: 10px 16px;
+  border-left: 4px solid var(--alert-note-border);
+  background-color: var(--alert-note-bg);
+  border-radius: 4px;
+}
+.markdown-body .alert-block.alert-warn {
+  border-left-color: var(--alert-warn-border);
+  background-color: var(--alert-warn-bg);
+}
+.markdown-body .alert-title {
+  font-size: .8em;
+  letter-spacing: .05em;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.markdown-body :is(blockquote, .alert-block) > :last-child { margin-bottom: 0; }
+
+/* 表格结构、三向列对齐与宽表横向滚动（REQ-MD-02） */
+.markdown-body .table-wrapper {
+  width: 100%;
+  max-height: 65vh;
+  overflow: auto;
+  border: 1px solid var(--table-border);
+  border-radius: 9px;
+  box-sizing: border-box;
+  margin: 16px 0;
+  -webkit-overflow-scrolling: touch;
+}
+.markdown-body table {
+  border-collapse: separate;
+  width: 100%;
+  display: table;
+  border-spacing: 0;
+  font-size: 14px;
+}
+.markdown-body table th,
+.markdown-body table td {
+  padding: 9px 13px;
+  min-width: 5em;
+  vertical-align: top;
+  border-bottom: 1px solid var(--table-border);
+  border-right: 1px solid var(--table-border);
+}
+.markdown-body tr > :last-child { border-right: none; }
+.markdown-body tbody tr:last-child td { border-bottom: none; }
+.markdown-body thead { position: sticky; top: 0; z-index: 1; }
+.markdown-body table th {
+  color: var(--heading);
+  font-weight: 600;
+  background-color: var(--table-th-bg);
+}
+.markdown-body table tr:nth-child(2n) {
+  background-color: var(--table-zebra-bg);
+}
+
+/* 代码块与行内代码保护（REQ-MD-01、REQ-MD-03） */
+.markdown-body code {
+  font-family: Consolas, "Cascadia Code", "Courier New", monospace;
+  font-size: 88%;
+  padding: 0.2em 0.4em;
+  margin: 0 2px;
+  background-color: var(--code-bg);
+  border-radius: 4px;
+}
+.markdown-body pre {
+  margin: 14px 0;
+  padding: 14px 16px;
+  overflow-x: auto;
+  background-color: var(--code-bg);
+  border-radius: 9px;
+  border: 1px solid var(--card-border);
+  line-height: 1.65;
+  tab-size: 4;
+}
+.markdown-body pre code {
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  font-size: 14px;
+  white-space: pre;
+}
+
+/* 超链接与图片展示（REQ-MD-04、REQ-MD-05） */
+.markdown-body a {
+  color: var(--link-color);
+  text-decoration: none;
+}
+.markdown-body a:hover {
+  text-decoration: underline;
+}
+.markdown-body img {
+  max-width: 100%;
+  box-sizing: border-box;
+  border-radius: 4px;
+  height: auto;
+}
+
+
+.markdown-body > :first-child { margin-top:0 }
+.markdown-body tr { scroll-margin-top:76px }
+.markdown-body img { object-fit:contain }
+@media(max-width:600px) {
+  .markdown-body { padding:18px 16px 36px 26px; font-size:15px }
+  .markdown-body h1 { font-size:1.5em }
+  .markdown-body table :is(td,th) { min-width:5em; padding:7px }
+  .markdown-body tr.reading-anchor > :first-child { min-width:6.6em; padding-left:22px }
+  .markdown-body td .change-label { display:block; margin:2px 0 0 }
+}
+
+.markdown-body .reading-insert { background:#d3f8df; color:#07593e; text-decoration:underline; text-underline-offset:3px }
+.markdown-body del[data-decoration] { color:#af3131; background:#ffe4e4; margin-right:4px }
+.dark-theme .reading-insert { color:#a1ffd4; background:#154b39 }
+.dark-theme del[data-decoration] { color:#ffb6bc; background:#572933 }
+.markdown-body .change-label { color:var(--change-text); font: 13px/1.7 "Microsoft YaHei",sans-serif; margin-left:8px; }
+.change-label button, .reading-add { color:var(--reading-accent); background:var(--card-bg); border:1px solid var(--border-color); border-radius:6px; margin-left:6px; cursor:pointer; font:inherit; padding:1px 7px }
+.change-label button:hover, .reading-add:hover { background:var(--selected-bg); border-color:var(--reading-accent) }
+.markdown-body button:focus-visible { outline:2px solid var(--reading-accent); outline-offset:1px }
+.markdown-body .reading-anchor[data-selected] { background-color:var(--selected-bg) }
+.markdown-body .reading-anchor[data-selected]:not(tr) { border-radius:4px }
+.markdown-body .reading-anchor[data-selected] > .change-label { background:var(--change-bg); border-radius:5px; padding:3px 5px }
+.reading-original:not([hidden]) { display:block; padding:10px; background:var(--code-bg); color:var(--text-color); white-space:pre-wrap; text-align:left; }
+.reading-block-change { box-shadow:inset 3px 0 #24a17e; padding-left:9px }
+.reading-anchor, .reading-anchor > :first-child:is(td,th) { position:relative }
+.reading-add { position:absolute; left:-32px; top:2px; width:22px; height:22px; margin:0; padding:0; opacity:0 }
+tr.reading-anchor > :first-child { padding-left:26px }
+tr .reading-add { left:1px; top:6px }
+@media(max-width:600px){ .reading-add { left:-23px } }
+.reading-anchor:hover .reading-add,.reading-add:focus, .reading-anchor[data-selected] .reading-add { opacity:1 }
+.markdown-body tr.reading-block-change > :first-child { box-shadow:inset 3px 0 #24a17e }
+.markdown-body .mermaid { max-width:100%; overflow:auto }

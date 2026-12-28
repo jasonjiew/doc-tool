@@ -34,6 +34,7 @@ class LanReviewDialog(QDialog):
         on_start: Callable[[int], LanReviewServer],
         on_stop: Callable[[], None],
         on_sync: Callable[[], Optional[SyncResult]],
+        has_drafts: Callable[[], bool] = lambda: False,
         on_refresh_snapshot: Optional[Callable[[], None]] = None,
         on_open_review_panel: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
@@ -43,6 +44,7 @@ class LanReviewDialog(QDialog):
         self.setMinimumSize(560, 360)
         self._get_server = get_server
         self._on_start = on_start
+        self._has_drafts = has_drafts
         self._on_stop = on_stop
         self._on_sync = on_sync
         self._on_refresh_snapshot = on_refresh_snapshot
@@ -195,8 +197,10 @@ class LanReviewDialog(QDialog):
                 self._url_edit.setText(info.url)
             lan_hint = "局域网可访问" if info.is_lan else "仅本机回环（未检测到局域网 IP）"
             exp_hint = f"自动停服：{info.expires_at}" if info.expires_at else "手动停服"
+            frozen = getattr(srv, "review", None)
+            draft_hint = "含未保存内容" if frozen and frozen.drafts else "仅已保存内容"
             self._meta_label.setText(
-                f"{lan_hint} · 章节 {info.chapter_count}（改动 {info.changed_count}）· {exp_hint}"
+                f"{draft_hint} · {lan_hint} · 章节 {info.chapter_count}（改动 {info.changed_count}）· {exp_hint}"
             )
             if unsynced > 0:
                 self._inbox_label.setText(f"自动同步中：{unsynced} 条待入库（累计 {total} 条）")
@@ -208,7 +212,8 @@ class LanReviewDialog(QDialog):
             self._url_edit.clear()
             self._nic_label.setVisible(False)
             self._nic_combo.setVisible(False)
-            self._meta_label.setText("点击「开启网页评审」冻结当前文档快照并生成随机访问口令。")
+            hint = "将包含未保存内容" if self._has_drafts() else "仅含已保存内容"
+            self._meta_label.setText(f"开启时冻结当前文档快照 · {hint}")
             self._inbox_label.setText("自动实时同步 · 启动服务后生效")
             self._sync_btn.setEnabled(False)
 
@@ -226,13 +231,17 @@ class LanReviewDialog(QDialog):
 
     def _handle_refresh_snapshot(self) -> None:
         if self._on_refresh_snapshot is not None:
-            self._on_refresh_snapshot()
+            try:
+                self._on_refresh_snapshot()
+            except (OSError, RuntimeError, ValueError) as exc:
+                QMessageBox.warning(self, "刷新失败", str(exc))
+                return
         else:
             srv = self._get_server()
             if srv is not None and srv.is_running:
                 srv.refresh_snapshot()
         self.refresh_state()
-        self._meta_label.setText("已热更新快照，网页端将在 5 秒内自动同步最新内容。")
+        self._status_label.setText("快照已刷新，网页端将在 5 秒内自动更新。")
 
     def _on_nic_changed(self, url: str) -> None:
         if url:

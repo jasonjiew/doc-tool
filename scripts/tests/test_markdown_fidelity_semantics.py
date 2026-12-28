@@ -72,6 +72,86 @@ class MarkdownFidelitySemanticsTests(unittest.TestCase):
         loop.exec()
         return self._eval_js("document.getElementById('preview-container').innerHTML")
 
+    def test_review_boundaries(self):
+        path = Path(HERE) / 'fixtures/preview_fidelity/07_review.md'
+        before = path.read_bytes()
+        self._render_md(before.decode())
+        result = self._eval_js("""JSON.stringify([
+            document.querySelectorAll('table').length,
+            document.querySelector('table').rows.length,
+            document.querySelector('table').rows[1].cells.length,
+            document.querySelectorAll('td br').length,
+            document.body.textContent.includes('DOC-ITEM')])""")
+        self.assertEqual(json.loads(result), [3, 2, 2, 3, False])
+        self.assertEqual(self._eval_js("document.querySelector('tbody tr').dataset.lineStart"), '6')
+        self.assertEqual(self._eval_js("document.querySelector('#line-4').dataset.lineEnd"), '6')
+        text = self._eval_js('document.body.textContent')
+        for literal in ('<!-- C -->', '<!-- indent -->', '<!-- inline --><br>', '<!-- escaped -->',
+                        '<br x>', '未闭合', '保留后文', '复杂表格，请查看 Word', '四|五'):
+            self.assertIn(literal, text)
+        for hidden in ('private.xml', 'hidden.xml', 'TABLE_PROXY', 'TBL:'):
+            self.assertNotIn(hidden, text)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_lan_rendering(self):
+        import tempfile
+        from PySide6.QtWebEngineWidgets import QWebEngineView
+        from doc_tool.application.review.lan_server import LanReviewServer
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            content = root / 'content'
+            content.mkdir()
+            path = Path(HERE) / 'fixtures/preview_fidelity/07_review.md'
+            (content / '01.md').write_text(path.read_text(encoding='utf8') +
+                '\n~~~mermaid\nflowchart LR\n A --> B\n~~~\n\n![图](demo.png =100x80)', encoding='utf8')
+            next_source = '# 第二章\n\n<!-- 原始注释 -->\n<script>bad()</script>\n'
+            (content / '02.md').write_text(next_source, encoding='utf8')
+            with LanReviewServer(project_name='示例', content_root=content, assets_root=root/'assets',
+                                 state_dir=root/'.state', bind_host='127.0.0.1') as server:
+                info = server.session_info
+                self.browser = QWebEngineView()
+                self.browser.load(QUrl(f'http://127.0.0.1:{info.port}/?token={info.token}'))
+                for _ in range(80):
+                    loop = QEventLoop()
+                    QTimer.singleShot(100, loop.quit)
+                    loop.exec()
+                    if self._eval_js("!!document.querySelector('.mermaid svg')"):
+                        break
+                result = self._eval_js("""JSON.stringify([
+                    document.querySelectorAll('table').length, document.querySelector('table')?.rows.length,
+                    document.querySelectorAll('td br').length, document.querySelector('tbody tr')?.dataset.lineStart,
+                    document.body.textContent.includes('DOC-ITEM'), !!document.querySelector('.mermaid svg'),
+                    !!document.querySelector('img[src^="/assets/"]'),
+                    performance.getEntriesByType('resource').every(r=>new URL(r.name).origin === location.origin)])""")
+                self.addCleanup(self.browser.deleteLater)
+                self.assertEqual(json.loads(result), [3, 2, 3, '6', False, True, True, True])
+                self._eval_js("document.getElementById('viewSource').click()")
+                source = r"Array.from(document.querySelector('#sourceBody').children, r => r.textContent).join('\n')"
+                self.assertEqual(self._eval_js(source), (content / '01.md').read_text(encoding='utf8'))
+                (content / '02.md').write_text('快照之后的改动', encoding='utf8')
+                self._eval_js("document.getElementById('nextChapterBtn').click()")
+                for _ in range(80):
+                    loop = QEventLoop()
+                    QTimer.singleShot(100, loop.quit)
+                    loop.exec()
+                    if self._eval_js(source) == next_source:
+                        break
+                self.assertEqual(self._eval_js(source), next_source)
+                self.assertFalse(self._eval_js("!!document.querySelector('#sourceBody script')"))
+                self._eval_js("document.getElementById('viewBody').click()")
+                self.assertTrue(self._eval_js("document.getElementById('sourceBody').hidden"))
+                self.assertEqual(self._eval_js("readingQuote(document.querySelector('#docBody h1'))"), '第二章')
+
+    def test_lightweight_review(self):
+        path = Path(HERE) / 'fixtures/preview_fidelity/07_review.md'
+        html = render_markdown_html(path.read_text(encoding='utf8'))
+        self.assertEqual(html.count('<table '), 3)
+        self.assertIn('一<br/>二<br/>三<br/>四|五', html)
+        self.assertIn('&lt;!-- inline --&gt;&lt;br&gt;', html)
+        self.assertNotIn('DOC-ITEM', html)
+        self.assertIn('未闭合', html)
+        self.assertEqual(html.count('复杂表格，请查看 Word'), 1)
+
     def test_3_1_local_markdown_it_resource_and_hash(self):
         """3.1 验收：固定本地 markdown-it 版本 14.1.0 与 sha256 离线核对。"""
         js_file = Path(REPO_ROOT) / "doc_tool" / "resources" / "web_preview" / "markdown-it.min.js"
@@ -122,7 +202,8 @@ class MarkdownFidelitySemanticsTests(unittest.TestCase):
         # 嵌套列表包含父子层级
         self.assertIn("<ol", html)
         self.assertIn("<ul", html)
-        self.assertIn("<li>无序子项 A</li>", html)
+        self.assertEqual(self._eval_js("document.querySelector('ol > li > ul > li[data-line-start]').textContent"),
+                         "无序子项 A")
 
         # 自定义起始编号 start="3"
         self.assertIn('start="3"', html)
@@ -244,6 +325,19 @@ def foo():
         native_html = render_markdown_html(raw_md)
         self.assertIn("<h1>", native_html)
         self.assertIn("<p>", native_html)
+
+    def test_native_preview_keeps_indented_ordered_list(self):
+        raw_md = "1. 一级\n    1. 二级"
+        native_html = render_markdown_html(raw_md)
+        self.assertNotIn("<pre>", native_html)
+        self.assertIn("二级", native_html)
+
+    def test_multi_paragraph_note_alert_does_not_nest_paragraphs(self):
+        html = self._render_md("> [!NOTE]\n> 第一段\n>\n> 第二段")
+        self.assertIsNotNone(html)
+        self.assertNotIn('class="alert-block"', html)
+        self.assertIn("第一段", html)
+        self.assertIn("第二段", html)
 
 
 if __name__ == "__main__":

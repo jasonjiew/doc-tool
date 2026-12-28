@@ -17,20 +17,21 @@ if exist ".vendor\site-packages\PySide6" (
     set "PYTHONPATH=%~dp0.vendor\site-packages;%PYTHONPATH%"
 )
 
-rem Probe for the GUI library (QtWidgets). If it is missing (no pip install
-rem and no .vendor), offer to download and install it once so a fresh checkout still works.
-python -c "from PySide6.QtWidgets import QApplication" >nul 2>&1
-if errorlevel 1 goto pyside6_missing
-
+rem The app imports Qt once. Only exit 78 requests first-run installation.
+set "INSTALL_TRIED="
 :launch
+echo Starting Doc Tool...
 python -m doc_tool.app
 set "APP_EXIT_CODE=%errorlevel%"
+if "%APP_EXIT_CODE%"=="78" if not defined INSTALL_TRIED goto pyside6_missing
 if not "%APP_EXIT_CODE%"=="0" goto startup_failed
 
 endlocal
 exit /b 0
 
 :pyside6_missing
+set "INSTALL_TRIED=1"
+set "INSTALL_CONFIRM="
 echo.
 echo [ERROR] PySide6 is missing, so the GUI cannot start.
 echo        Install it now? One-time download, about 200 MB.

@@ -13,6 +13,9 @@ from __future__ import annotations
 
 import sys
 
+# start-doc-tool.cmd 据此区分首次缺包与 DLL 加载失败等运行错误。
+EXIT_MISSING_QT = 78
+
 
 def _is_frozen() -> bool:
     """是否运行于 PyInstaller 冻结产物中。"""
@@ -44,14 +47,14 @@ def main() -> int:
         pass
 
     # PyInstaller 冻结应用使用 spawn 子进程对 Word COM 探测施加真实超时。
-    try:
-        import multiprocessing
+    if _is_frozen():
+        try:
+            import multiprocessing
 
-        multiprocessing.freeze_support()
-    except ImportError:
-        # 缺 multiprocessing（如冻结环境下 _socket 被安全软件拦截）时跳过，
-        # GUI 与常规文档构建不受影响；Word 预检降级为静态判定，见 word_check。
-        pass
+            multiprocessing.freeze_support()
+        except ImportError:
+            # 缺 multiprocessing 时 Word 预检降级为静态判定。
+            pass
     try:
         from PySide6.QtWidgets import QApplication
     except ImportError as exc:  # pragma: no cover
@@ -62,12 +65,10 @@ def main() -> int:
             from doc_tool.application import self_heal
 
             return self_heal.handle_blocked_import(exc)
-        print(
-            "当前环境缺少 PySide6，无法启动图形界面。"
-            "请先安装：python -m pip install PySide6。",
-            file=sys.stderr,
-        )
-        print("原始错误：{0}".format(exc), file=sys.stderr)
+        if isinstance(exc, ModuleNotFoundError) and exc.name in ("PySide6", "PySide6.QtWidgets"):
+            print("缺少 PySide6，请运行 python -m pip install PySide6。", file=sys.stderr)
+            return EXIT_MISSING_QT
+        print("PySide6 加载失败：{0}".format(exc), file=sys.stderr)
         return 1
 
     if _is_frozen():
@@ -120,6 +121,16 @@ def _log_shutdown() -> None:
         pass
 
 
+def _log_environment() -> None:
+    """在后台收集 Office、Git 等环境信息，避免首屏等待外部命令。"""
+    try:
+        from doc_tool.application.environment_snapshot import log_environment_snapshot
+
+        log_environment_snapshot()
+    except Exception:  # noqa: BLE001 - 诊断失败不影响使用
+        pass
+
+
 def _run_gui(QApplication) -> int:
     """GUI 主体（原 main() 的后半段，独立出来便于启动期兜底）。"""
 
@@ -134,14 +145,11 @@ def _run_gui(QApplication) -> int:
     app.setApplicationDisplayName(APP_DISPLAY_NAME)
     app.setOrganizationName(ORGANIZATION_SETTINGS_KEY)
 
-    # Qt 告警与未捕获异常统一进同一份日志；环境快照紧跟在启动横幅之后，
-    # 组员回传日志时第一页就能看到机器环境。
+    # Qt 告警钩子在主线程安装，耗时的环境快照等窗口显示后再收集。
     try:
-        from doc_tool.application.environment_snapshot import log_environment_snapshot
         from doc_tool.ui.diagnostics_hooks import install_qt_diagnostics
 
         install_qt_diagnostics(app)
-        log_environment_snapshot()
     except Exception:  # noqa: BLE001 - 诊断初始化异常不得阻断启动
         pass
 
@@ -160,6 +168,7 @@ def _run_gui(QApplication) -> int:
 
     # 默认浅色主题（深色可经菜单「工具 → 切换深色主题」启用）。
     apply_theme(app, dark=False)
+    set_window_icon(app)
 
     registry = WindowRegistry()
 
@@ -176,6 +185,12 @@ def _run_gui(QApplication) -> int:
     window = create_window()
     window.show()
     app.aboutToQuit.connect(_log_shutdown)
+    try:
+        from threading import Thread
+
+        Thread(target=_log_environment, name="startup-diagnostics", daemon=True).start()
+    except RuntimeError:
+        pass  # 系统线程资源不足时仍允许用户打开项目
     return app.exec()
 
 

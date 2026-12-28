@@ -513,13 +513,22 @@ def remove_recent_project(project_root: str) -> None:
 
 
 def _save_recent_projects(entries: List[RecentEntry]) -> None:
+    import uuid
+
     recent_path = _recent_file()
     data = [e.to_dict() for e in entries]
-    tmp = recent_path.with_suffix(".json.tmp")
+    tmp = recent_path.with_name(f"{recent_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
         os.replace(str(tmp), str(recent_path))
     except OSError:
         import shutil
 
-        shutil.move(str(tmp), str(recent_path))
+        try:
+            shutil.move(str(tmp), str(recent_path))
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise

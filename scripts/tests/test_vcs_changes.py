@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
@@ -150,6 +151,89 @@ class GitRepoRootTests(unittest.TestCase):
             outside = Path(tmp) / "no"
             outside.mkdir()
             self.assertIsNone(find_svn_wc_root(outside))
+
+
+class DocumentReviewTests(RepoFixtureMixin, unittest.TestCase):
+    def test_net_changes(self):
+        from doc_tool.application.content.document_review import capture_review
+        pa = make_project(self.repo, 'one', {'content/a.md':'原始', 'content/b.md':'删除原文',
+            'content/c.md':'移动', 'content/d.md':'![图](assets/demo.png)', 'assets/demo.png':'old'})
+        pb = make_project(self.repo, 'two', {'content/x.md':'其他项目'})
+        commit_all(self.repo, 'fixture')
+        root = pa/'content'
+        (root/'a.md').write_text('暂存', encoding='utf8')
+        _run_git(self.repo, 'add', '-A')
+        (root/'a.md').write_text('原始', encoding='utf8')
+        (root/'b.md').unlink()
+        (root/'c.md').rename(root/'e.md')
+        (root/'f.md').write_text('新增', encoding='utf8')
+        (pa/'assets/demo.png').write_bytes(b'changed')
+        (pb/'content/x.md').write_bytes(b'other')
+        review = capture_review(pa, root, pa/'.state', {})
+        self.assertEqual([c.path for c in review.changes], ['b.md','d.md','e.md','f.md'])
+        self.assertNotIn('删除原文', str(review.public()))
+        self.assertNotIn('b.md', str(review.public()))
+        self.assertEqual(review.public()['deleted'], 1)
+        self.assertNotIn('x.md', review.texts)
+
+    def test_trusted_snapshot(self):
+        from doc_tool.application.content.document_review import capture_review
+        from doc_tool.application.content.snapshot import ContentSnapshot
+        root = self._tmp/'content'
+        root.mkdir()
+        (root/'a.md').write_text('😀**中文**', encoding='utf8')
+        snapshot = ContentSnapshot(self._tmp/'.state')
+        def capture(**kw):
+            return capture_review(self._tmp, root, self._tmp/'.state', kw, 'local')
+        self.assertIn('暂无法比较', capture().summary)
+        snapshot.take(root)
+        snapshot.save()
+        self.assertIn('未发现改动', capture().summary)
+        result = capture(**{'a.md':'😀**中文**333'})
+        self.assertEqual(result.changes[0].spans, ((-1,3,6,'333'),))
+        self.assertIn('未保存', result.summary)
+        snapshot._content_copy_path('a.md').write_bytes(b'wrong')
+        self.assertEqual(capture().unavailable, ('a.md',))
+        self.assertNotIn('未发现改动', capture().summary)
+
+    def test_grouped_table_only_anchors_unambiguous_rows(self):
+        from doc_tool.application.content.document_review import compare_blocks
+        table = '|项目| |\n|---|---|\n|类型|甲|\n|类型|乙|\n|说明| |'
+        changed = table.replace('说明| ', '说明|333 ')
+        rows, _ = compare_blocks('x', table, changed)
+        self.assertEqual([(r.line, r.spans) for r in rows], [(5, ((1, 0, 3, '333'),))])
+        for ambiguous in (table.replace('甲', '丙'), changed + '\n|类型|丙|'):
+            self.assertIn('未精确', compare_blocks('x', table, ambiguous)[0][0].kind)
+
+    def test_contexts(self):
+        from doc_tool.application.content.document_review import compare_blocks
+        old = '用时30秒\n\n删除一段\n\n结尾'
+        result, _ = compare_blocks('x', old, '用时60秒\n\n结尾')
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[-1].kind, '删除')
+        self.assertEqual((result[0].old_part, result[0].spans[0][3]), ('30', '60'))
+        table = '|需求ID|名|类|值|验收|\n|---|---|---|---|---|\n|a|b|c|30|成功|'
+        result, _ = compare_blocks('x', table, table.replace('30','60').replace('成功','失败'))
+        self.assertEqual(len(result), 1)
+        self.assertEqual([s[0] for s in result[0].spans], [3,4])
+        table += '\n|a|y|z|4|重复|'
+        self.assertIn('未精确', compare_blocks('x', table, table.replace('30','60'))[0][0].kind)
+        self.assertEqual(compare_blocks('x','<!-- TBL:x -->','<!-- TBL:y -->'), ([],True))
+        for marker in ('DOC-ITEM', 'TABLE'):
+            self.assertTrue(compare_blocks('x',f'<!-- {marker}:x -->','')[0])
+
+    def test_code_comment_protection_in_compare_blocks(self):
+        from doc_tool.application.content.document_review import compare_blocks
+        old_inline = '示例 `<!-- a -->` 说明'
+        new_inline = '示例 `<!-- b -->` 说明'
+        changes, _ = compare_blocks('x', old_inline, new_inline)
+        self.assertTrue(changes)
+        self.assertNotEqual(changes[0].kind, '追踪或表格关联变化')
+        old_indented = '    <!-- old -->'
+        new_indented = '    <!-- new -->'
+        changes, _ = compare_blocks('x', old_indented, new_indented)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0].kind, '代码变化')
 
 
 class GitDetectionTests(RepoFixtureMixin, unittest.TestCase):
@@ -662,6 +746,7 @@ class SvnDetectionTests(unittest.TestCase):
         self.assertEqual(status["3.7.28 客户管理.md"], "modified")
         self.assertEqual(status["project.yml"], "modified")
 
+    @patch("doc_tool.application.content.vcs_changes.shutil.which", new=lambda _: None)
     def test_svn_missing_returns_local(self):
         service = ChangeDetectionService(
             self.project_a, self.project_a / "content"
@@ -945,6 +1030,7 @@ class VcsRollbackTests(RepoFixtureMixin, unittest.TestCase):
             (pb / "content/b.md").read_text(encoding="utf-8"), "b2"
         )
 
+    @patch("doc_tool.application.content.vcs_changes.shutil.which", new=lambda _: None)
     def test_svn_rollback_all_with_injected_runner(self):
         """svn revert 命令参数正确 + 未版本化文件被删除。"""
         wc = self._tmp / "wc"
@@ -983,6 +1069,7 @@ class VcsRollbackTests(RepoFixtureMixin, unittest.TestCase):
         self.assertFalse((pa / "content/new.md").exists())
         self.assertTrue((pa / "content/modified.md").exists())
 
+    @patch("doc_tool.application.content.vcs_changes.shutil.which", new=lambda _: None)
     def test_svn_rollback_all_deletes_versioned_added_when_untracked_removal_on(self):
         """svn add 过的文件在 delete_untracked=True 时回滚必须删除：revert 只
         撤出版本控制、文件仍以未版本化留在工作副本（与 git staged 新增同源）。"""
@@ -1196,6 +1283,7 @@ class VcsCommitPullTests(RepoFixtureMixin, unittest.TestCase):
                 args, returncode=0, stdout=b"", stderr=b""
             )
 
+    @patch("doc_tool.application.content.vcs_changes.shutil.which", new=lambda _: None)
     def test_svn_commit_all_registers_and_commits(self):
         wc, project = self._svn_project()
         status_runner = self._svn_status_runner(

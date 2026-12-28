@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QStackedWidget,
     QTextEdit,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -56,7 +57,7 @@ from doc_tool.application.content.workspace_state import (
 )
 from doc_tool.domain.version import APP_VERSION, get_build_info
 from doc_tool.ui.content.unsaved_prompt import confirm_unsaved_dialog
-from doc_tool.ui.project_bar import ProjectBar
+from doc_tool.ui.project_bar import ProjectBar, _ElidedButton
 from doc_tool.ui.empty_state import EmptyState
 from doc_tool.ui.styles import apply_theme, is_dark_theme, theme_events
 from doc_tool.ui.task_dock import TaskDock
@@ -183,6 +184,23 @@ def _run_reimport_preview(service, source, dirty_paths, local_contents, cancel_t
     return session, error
 
 
+class _StatusLabel(QLabel):
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self.setToolTip(text)
+
+    def paintEvent(self, event) -> None:
+        rect = self.contentsRect()
+        label = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, rect.width())
+        if label == self.text():
+            super().paintEvent(event)
+            return
+        from PySide6.QtGui import QPainter
+        painter = QPainter(self)
+        painter.setPen(self.palette().windowText().color())
+        painter.drawText(rect, self.alignment(), label)
+
+
 class MainWindow(QMainWindow):
     """PySide6 主窗口。"""
 
@@ -278,32 +296,35 @@ class MainWindow(QMainWindow):
 
         # 状态栏（稳定；只有中央内容区切换视图）
         status_bar = self.statusBar()
-        self._status_label = QLabel("就绪", self)
+        self._status_label = _StatusLabel("就绪", self)
+        self._status_label.setMinimumWidth(104)
         self._status_label.setObjectName("statusMuted")
-        status_bar.addWidget(self._status_label)
+        self._status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        status_bar.addWidget(self._status_label, 1)
 
-        # 在线自升级状态与状态栏胶囊按钮（默认隐藏，发现新版本时显示）
+        # 手动检查、检查中和可升级共用同一个入口。
         self._available_update_manifest = None
         self._update_check_in_progress = False
+        self._manual_update_requested = False
         self._upgrade_in_progress = False
         self._upgrade_cancel_event = None
-        self._update_capsule = QPushButton("", self)
+        self._update_capsule = _ElidedButton("检查更新", self)
+        self._update_capsule.setMaximumWidth(158)
         self._update_capsule.setObjectName("updateCapsule")
         self._update_capsule.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._update_capsule.setStyleSheet(
-            "QPushButton { background-color: #0078d4; color: white; border-radius: 9px; padding: 2px 10px; font-weight: bold; border: none; } "
-            "QPushButton:hover { background-color: #106ebe; }"
-        )
-        self._update_capsule.setVisible(False)
+        self._update_capsule.setToolTip(f"当前版本 v{APP_VERSION} · 检查更新")
         self._update_capsule.clicked.connect(self._on_update_capsule_clicked)
-        status_bar.addPermanentWidget(self._update_capsule)
 
-        history_btn = QPushButton("交付历史", self)
+        history_btn = self._history_btn = QPushButton("交付历史", self)
+        history_btn.setObjectName("historyLink")
         history_btn.clicked.connect(self._on_build_history)
         status_bar.addWidget(history_btn)
 
         self._lock_label = QLabel("", self)
         self._lock_label.setObjectName("statusMuted")
+        self._lock_label.setMinimumWidth(0)
+        self._lock_label.setMaximumWidth(180)
         status_bar.addPermanentWidget(self._lock_label)
 
         # 中央：空状态 / IDE 布局
@@ -345,7 +366,27 @@ class MainWindow(QMainWindow):
             on_close_project=self.close_project,
         )
         ide_layout.addWidget(self._project_bar)
-        ide_layout.addWidget(self._build_nav_bar())
+        self._nav_bar = self._build_nav_bar()
+        ide_layout.addWidget(self._nav_bar)
+        self._comparison = _ElidedButton(self)
+        self._comparison.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self._comparison.setMinimumWidth(84)
+        self._comparison.setMaximumWidth(320)
+        self._comparison.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._comparison.setFlat(True)
+        self._comparison.setObjectName("comparisonInfo")
+        self._comparison.hide()
+        self._comparison.clicked.connect(self._retry_comparison)
+        status_bar.addPermanentWidget(self._comparison)
+        bar = self._project_bar
+        bar.previous.clicked.connect(lambda: self._reader.go(self._reader.index - 1))
+        bar.next.clicked.connect(lambda: self._reader.go(self._reader.index + 1))
+        bar.comment.clicked.connect(lambda: self._reader.comment())
+        bar.source.clicked.connect(lambda: self._reader.show_source())
+        bar.body.clicked.connect(lambda: self._set_view_mode('read'))
+        bar.directory.clicked.connect(lambda: self._tree_dock.setVisible(not self._tree_dock.isVisible()))
+        bar.edit.triggered.connect(lambda: self._set_view_mode(
+            getattr(self._content_workspace, 'edit_mode', 'write') if self._reader.reading else 'read'))
         self._ide_center_host = QWidget(self._ide_page)
         ide_layout.addWidget(self._ide_center_host, 1)
         self._stack.addWidget(self._ide_page)
@@ -396,6 +437,8 @@ class MainWindow(QMainWindow):
 
         self._loading_overlay = ProjectLoadingOverlay(self, dark=self._dark)
         self._init_mainflow_advice()
+        status_bar.addPermanentWidget(self._project_bar.branch_anchor())
+        status_bar.addPermanentWidget(self._update_capsule)
         from doc_tool.ui.controllers.export_orchestrator import ExportOrchestrator
 
         self._export_orchestrator = ExportOrchestrator(self)
@@ -429,7 +472,7 @@ class MainWindow(QMainWindow):
         self._nav_forward_btn.clicked.connect(self._on_nav_forward)
         layout.addWidget(self._nav_forward_btn)
 
-        self._nav_location_label = QLabel("未打开章节", bar)
+        self._nav_location_label = _StatusLabel("未打开章节", bar)
         self._nav_location_label.setObjectName("navLocationLabel")
         self._nav_location_label.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
@@ -492,11 +535,10 @@ class MainWindow(QMainWindow):
         if editor is None or not hasattr(editor, "set_view_mode"):
             self._show_status_message("请先打开一个章节再切换视图")
             return
-        applied = editor.set_view_mode(mode)
+        self._reader.set_mode(mode)
+        applied = editor.view_mode()
         labels = {"write": "写作", "compare": "对照", "read": "阅读"}
-        self._status_label.setText(
-            "已切换到{0}视图（正文与模板未改变）".format(labels.get(applied, applied))
-        )
+        self._status_label.setText("{0}视图".format(labels.get(applied, applied)))
         self._persist_workspace_session()
 
     def _on_zoom_in(self) -> None:
@@ -524,6 +566,9 @@ class MainWindow(QMainWindow):
         self._persist_workspace_session()
 
     def _set_view_mode(self, mode: str) -> None:
+        if mode == 'read' and getattr(self, '_reader', None) and self._reader.source_visible:
+            self._reader.show_body()
+            return
         index = self._view_mode_combo.findData(mode)
         if index >= 0:
             self._view_mode_combo.setCurrentIndex(index)
@@ -804,6 +849,10 @@ class MainWindow(QMainWindow):
         self._view_compare_action = QAction("对照视图", self)
         self._view_compare_action.triggered.connect(lambda: self._set_view_mode("compare"))
         self.addAction(self._view_compare_action)
+        self._view_source_action = QAction("查看 Markdown 源码", self)
+        self._view_source_action.triggered.connect(self._project_bar.source.click)
+        self._project_bar.views.setEnabled(False)
+        self._view_source_action.setEnabled(False)
         self._view_read_action = QAction("阅读视图", self)
         self._view_read_action.triggered.connect(lambda: self._set_view_mode("read"))
         self.addAction(self._view_read_action)
@@ -922,6 +971,7 @@ class MainWindow(QMainWindow):
             getattr(self, "_view_write_action", None),
             getattr(self, "_view_compare_action", None),
             getattr(self, "_view_read_action", None),
+            getattr(self, "_view_source_action", None),
         ):
             if action is not None:
                 self._view_menu.addAction(action)
@@ -2185,12 +2235,13 @@ class MainWindow(QMainWindow):
             result_available=bool(self._result_state.is_terminal),
         )
         self._apply_workbench_state(state)
-        self._refresh_mainflow_advice()
+        if (not getattr(getattr(self, "_reader", None), "reading", False)
+                or getattr(self._content_workspace, "_mainflow_advice_panel", None) is not None):
+            self._refresh_mainflow_advice()
 
     # --- 最近项目 ---
 
     def _init_mainflow_advice(self) -> None:
-        from PySide6.QtWidgets import QToolButton, QMenu
         self._mainflow_primary_request = None
         button = QToolButton(self)
         button.setObjectName("mainflowNextButton")
@@ -2205,7 +2256,7 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(button)
         button.hide()
 
-    def _mainflow_facts(self):
+    def _mainflow_facts(self, *, refresh_source=True):
         from doc_tool.application.mainflow_advice import MainflowFacts, QualityFacts, FormatFact
         summary = self._project_summary
         if summary is None:
@@ -2220,13 +2271,14 @@ class MainWindow(QMainWindow):
                                    item.can_open, item.formal) for item in (view.formats if view else []))
         from doc_tool.application.import_record import read_import_record
         record = read_import_record(summary.project_root)
-        source_changed = None
-        # Existing reimport diagnosis is readonly; unknown remains unknown on failure.
-        try:
-            from doc_tool.application.content.reimport import ReimportService
-            source_changed = ReimportService(summary.manifest, summary.paths).source_changed()
-        except Exception:
-            pass
+        # 视图重绘复用后台检查结果，真正执行建议时仍重新核实源文件。
+        source_changed = getattr(self, "_source_changed", None)
+        if refresh_source:
+            try:
+                from doc_tool.application.content.reimport import ReimportService
+                source_changed = ReimportService(summary.manifest, summary.paths).source_changed()
+            except (OSError, AttributeError, ValueError):
+                source_changed = None
         return MainflowFacts(running=bool(self.runner.is_running), read_only=not summary.is_writable,
             source_mode="current-buffer" if buffers else "saved", unsaved_chapters=len(buffers),
             quality=quality, import_attention=record.to_fix_count() if record else 0,
@@ -2241,11 +2293,11 @@ class MainWindow(QMainWindow):
         from doc_tool.application.mainflow_advice import derive_advice
         try:
             project_root = str(Path(self._project_summary.project_root).resolve()) if self._project_summary else ""
-            report = derive_advice(self._mainflow_facts())
+            report = derive_advice(self._mainflow_facts(refresh_source=False))
         except Exception as exc:
             button.setText("下一步：状态待刷新")
             button.setToolTip("当前事实暂不可读取，未推断检查通过：{0}".format(exc))
-            button.setVisible(self._project_summary is not None)
+            button.setVisible(self._project_summary is not None and not getattr(getattr(self, "_reader", None), "reading", False))
             button.setEnabled(False)
             self._mainflow_primary_request = None
             self._mainflow_next_menu.clear()
@@ -2256,8 +2308,10 @@ class MainWindow(QMainWindow):
         primary = report.primary
         self._mainflow_primary_request = (primary.action, project_root, primary.round_id) if primary else None
         button.setEnabled(primary is not None)
-        button.setVisible(self._project_summary is not None)
-        button.setText("下一步：" + (primary.label if primary else "继续编辑"))
+        button.setVisible(self._project_summary is not None and not getattr(getattr(self, "_reader", None), "reading", False))
+        label = "下一步：" + (primary.label if primary else "继续编辑")
+        button.setAccessibleName(label)
+        button.setText("下一步" if button.popupMode() == QToolButton.ToolButtonPopupMode.InstantPopup else label)
         button.setToolTip((primary.reason if primary else "") + "\n来源：{0}；检查范围：{1}".format(
             report.facts.source_mode, report.facts.quality.scope_text))
         menu = self._mainflow_next_menu
@@ -2444,6 +2498,7 @@ class MainWindow(QMainWindow):
             current_file=session.current_file,
             cursor_positions=dict(session.cursor_positions),
             scroll_positions=dict(session.scroll_positions),
+            reading_positions=dict(session.reading_positions),
             preview_enabled=dict(session.preview_enabled),
             dirty_buffers=dirty_buffers,
             disk_baselines=disk_baselines,
@@ -2512,7 +2567,11 @@ class MainWindow(QMainWindow):
                 self._loading_overlay.start(summary.project_root.name, "正在解析项目配置与元数据…")
             self._loading_overlay.raise_()
 
+        self._dismiss_branch_picker()
         self._project_summary = summary
+        self._source_changed = None
+        self._project_bar.set_branch("")
+        self._set_git_menu_enabled(False)
         self._reset_command_registry()
         self._refresh_registry_menu()
         self._word_available = None
@@ -2527,14 +2586,13 @@ class MainWindow(QMainWindow):
 
         m = summary.manifest
         if summary.lock_info:
-            self._lock_label.setText(
-                "锁：{0}（PID {1}）".format(
-                    summary.lock_info.get("taskType", "?"),
-                    summary.lock_info.get("pid", "?"),
-                )
-            )
+            self._lock_label.setText("项目已锁定")
+            self._lock_label.setToolTip("锁：{0}（PID {1}）".format(
+                summary.lock_info.get("taskType", "?"), summary.lock_info.get("pid", "?"),
+            ))
         else:
-            self._lock_label.setText("")
+            self._lock_label.clear()
+            self._lock_label.setToolTip("")
         if not summary.is_writable:
             self._status_label.setText("项目模式版本不兼容，以只读方式打开")
         else:
@@ -2558,81 +2616,162 @@ class MainWindow(QMainWindow):
                 self._last_export_round = rounds[-1]
                 self._task_dock.show_results(rounds, selected)
         self._refresh_interaction_state()
-        def _check_source_reimport():
-            if self._project_summary is not summary:
+        if getattr(summary.manifest, "sourceSha256", None):
+            self._check_source_reimport(summary)
+
+    def _check_source_reimport(self, summary) -> None:
+        from doc_tool.ui.operation_loading_overlay import AsyncOperationWorker
+
+        if getattr(self, "_source_check_pending", None) is summary:
+            return
+        self._source_check_pending = summary
+
+        def check():
+            from doc_tool.application.content.reimport import ReimportService
+            return ReimportService(summary.manifest, summary.paths).source_changed()
+
+        def show_notice(changed):
+            if self._source_check_pending is not summary:
                 return
-            try:
-                from doc_tool.application.content.reimport import ReimportService
-                if ReimportService(summary.manifest, summary.paths).source_changed():
-                    self._status_label.setText("检测到源 Word 已变化，可从工具菜单重新导入")
+            self._source_check_pending = None
+            if self._closed or self._project_summary is not summary:
+                return
+            previous = self._source_changed
+            self._source_changed = changed
+            if changed and not previous:
+                self._status_label.setText("检测到源 Word 已变化，可从工具菜单重新导入")
+            if previous != changed and not self._mainflow_next_menu.isVisible() and (
+                    not self._mainflow_next_button.isHidden()
+                    or getattr(self._content_workspace, "_mainflow_advice_panel", None) is not None):
                 self._refresh_mainflow_advice()
-            except (OSError, AttributeError):
-                pass
-        QTimer.singleShot(150, _check_source_reimport)
+
+        def failed(exc):
+            logger.debug("源 Word 状态不可用：%s", type(exc).__name__)
+            show_notice(None)
+
+        app = QApplication.instance()
+        worker = AsyncOperationWorker(check, parent=app)
+        worker.sig_finished.connect(show_notice, Qt.ConnectionType.QueuedConnection)
+        worker.sig_error.connect(failed, Qt.ConnectionType.QueuedConnection)
+        app.aboutToQuit.connect(worker.wait)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _open_project_path(self, path: str) -> None:
-        if self.runner.is_running:
-            return
-        if not path or not str(path).strip():
-            return
-        path_obj = Path(path).resolve()
-        if path_obj.is_file() or path_obj.name.lower() in ("project.yml", "project.yaml"):
-            path_obj = path_obj.parent
-        path = str(path_obj)
-        # 目录智能寻址：用户常选到中间层目录（如 hcp-docs/requirements）、
-        # 工作区根目录，或同时含多个项目的父目录。先解析再打开，避免
-        # 「缺少 project.yml」这种与用户意图无关的失败。
-        from doc_tool.application.project_service import (
-            open_project,
-            resolve_open_target,
-        )
-        from doc_tool.domain.errors import DocToolError
+        """导入完成页等调用方需要在返回时拿到项目摘要。"""
+        self._request_project_open(path, background=False)
 
-        resolution = resolve_open_target(path)
-        if resolution.kind == "workspace" and resolution.root is not None:
-            self._open_workspace_path(str(resolution.root))
-            return
-        if resolution.kind == "ambiguous":
-            chosen = self._choose_project_dir(resolution.candidates)
-            if chosen is None:
-                return
-            path = str(chosen)
-        elif resolution.kind == "project" and resolution.root is not None:
-            path = str(resolution.root)
-        elif resolution.kind == "none":
-            self._show_error(
-                "打开项目失败",
-                resolution.message,
-                "请选择包含 project.yml 的项目目录，或改用「研发工作区」。",
-            )
-            return
+    def _request_project_open(self, path: str, *, new_window: bool = False,
+                              from_picker: bool = False, background: bool = True) -> None:
+        from doc_tool.application.project_service import open_project, resolve_open_target
+        from doc_tool.ui.operation_loading_overlay import AsyncOperationWorker
 
-        # 重复打开保护：同一项目已在其它窗口打开 → 激活已有窗口。
+        if not path or not str(path).strip() or self._closed:
+            return
         registry = self._window_registry
-        if registry is not None:
-            existing = registry.window_for_project(path)
-            if existing is not None and existing is not self:
-                self._activate_window(existing)
+        separate = new_window and registry is not None and self._window_factory is not None
+
+        def busy():
+            # 文档切换器允许后台导出继续运行，其余入口沿用项目任务锁。
+            if from_picker:
+                return self._local_runner.is_running and not separate
+            return self.runner.is_running
+
+        if busy():
+            self._show_status_message("当前文档正在执行任务，完成后可切换到其他文档")
+            return
+        generation = getattr(self, "_document_open_generation", 0) + 1
+        self._document_open_generation = generation
+        loading_home = self._project_summary is None and not separate
+        message = "正在打开文档…"
+        if loading_home:
+            self._loading_overlay.start(Path(path).name, "正在解析项目配置与元数据…")
+        elif background:
+            self.statusBar().showMessage(message)
+
+        def current():
+            return not self._closed and generation == self._document_open_generation
+
+        def finish_request():
+            if loading_home:
+                self._loading_overlay.finish_immediately()
+            if self.statusBar().currentMessage() == message:
+                self.statusBar().clearMessage()
+
+        def load():
+            if from_picker:
+                return None, open_project(path)
+            resolution = resolve_open_target(path)
+            if resolution.kind == "project":
+                return resolution, open_project(str(resolution.root))
+            return resolution, None
+
+        def failed(error):
+            if current():
+                finish_request()
+                self._show_error("打开项目失败", getattr(error, "user_message", str(error)[:200]),
+                                 getattr(error, "suggested_action", ""))
+
+        def present(result):
+            if not current():
                 return
+            resolution, summary = result
+            if busy():
+                finish_request()
+                self._show_status_message("当前文档正在执行任务，完成后可切换到其他文档")
+                return
+            if summary is None:
+                finish_request()
+                if resolution.kind == "workspace":
+                    self._open_workspace_path(str(resolution.root))
+                elif resolution.kind == "ambiguous":
+                    chosen = self._choose_project_dir(resolution.candidates)
+                    if chosen is not None and current():
+                        self._request_project_open(str(chosen), new_window=new_window, background=background)
+                else:
+                    self._show_error("打开项目失败", resolution.message,
+                                     "请选择包含 project.yml 的项目目录，或改用「研发工作区」。")
+                return
+            # 解析期间另一个窗口也可能打开同一项目，挂载前以注册表为准。
+            existing = registry.window_for_project(summary.project_root) if registry is not None else None
+            if existing is not None and (existing is not self or separate or from_picker):
+                finish_request()
+                if existing is not self:
+                    self._activate_window(existing)
+                return
+            if not loading_home:
+                finish_request()
+            target = self._window_factory() if separate else self
+            if separate:
+                target.show()
+            try:
+                target._preserve_session_on_next_show = from_picker
+                target.show_project(summary)
+            except Exception as exc:  # noqa: BLE001 - 初始化视图也可能失败
+                target._loading_overlay.finish_immediately()
+                target._show_error("打开项目失败", str(exc)[:200])
+                return
+            if separate:
+                target.raise_()
+                target.activateWindow()
+            if target._project_summary is summary:
+                target._append_log("已打开项目：{0}".format(summary.project_root.name))
 
-        proj_name = Path(path).name
-        if hasattr(self, "_loading_overlay"):
-            self._loading_overlay.start(proj_name, "正在解析项目配置与元数据…")
-
-        try:
-            summary = open_project(path)
-            self.show_project(summary)
-            self._append_log("已打开项目：{0}".format(summary.project_root.name))
-        except DocToolError as exc:
-            if hasattr(self, "_loading_overlay"):
-                self._loading_overlay.finish_immediately()
-            self._show_error("打开项目失败", exc.user_message, exc.suggested_action)
+        if not background:
+            try:
+                result = load()
+            except Exception as exc:  # noqa: BLE001
+                failed(exc)
+            else:
+                present(result)
             return
-        except Exception as exc:  # noqa: BLE001
-            if hasattr(self, "_loading_overlay"):
-                self._loading_overlay.finish_immediately()
-            self._show_error("打开项目失败", str(exc)[:200])
-            return
+        app = QApplication.instance()
+        worker = AsyncOperationWorker(load, parent=app)
+        worker.sig_finished.connect(present, Qt.ConnectionType.QueuedConnection)
+        worker.sig_error.connect(failed, Qt.ConnectionType.QueuedConnection)
+        app.aboutToQuit.connect(worker.wait)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _choose_project_dir(self, candidates) -> Optional[Path]:
         """多候选时让用户选一个项目目录（取消返回 None）。"""
@@ -2660,13 +2799,7 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def _on_open_recent(self, path: str) -> None:
-        """最近项目点击：在新窗口打开，不在当前窗口切换项目。
-
-        菜单「最近打开」与空状态「最近项目」按钮都经此回调；
-        重复打开保护（同一项目已在其它窗口打开 → 激活已有窗口）由
-        ``_open_project_in_new_window`` 承担。
-        """
-        self._open_project_in_new_window(path)
+        self._request_project_open(path, new_window=self._project_summary is not None)
 
     # --- 内容工作区 ---
 
@@ -2731,15 +2864,22 @@ class MainWindow(QMainWindow):
             archived_session=archived_session,
             on_worktree_drafts_count=self._count_worktree_drafts,
             on_lan_review=self._on_open_lan_review,
+            async_discovery=True,
+            pending_session=self._pending_session,
         )
 
+        from doc_tool.ui.content.change_reader import ChangeReader
+        self._reader = ChangeReader(self, self._content_workspace)
+        self._content_workspace.reader = self._reader
+        self._content_workspace.firstChapterReady.connect(self._loading_overlay.finish_immediately)
         self._content_workspace.set_dark(self._dark)
         self._content_workspace.on_quality_changed = self._refresh_mainflow_advice
 
         # 左侧章节树 Dock
-        self._tree_dock = QDockWidget("章节树", self)
+        self._tree_dock = QDockWidget("目录", self)
         self._tree_dock.setObjectName("chapterTreeDock")
         self._tree_dock.setWidget(self._content_workspace.tree_host)
+        self._tree_dock.toggleViewAction().toggled.connect(self._sync_directory_button)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self._tree_dock)
 
         # 左侧改动清单 Dock（与章节树共用左侧区，默认隐藏，点顶栏「改动」按需拉起）
@@ -2789,16 +2929,54 @@ class MainWindow(QMainWindow):
                     item.widget().deleteLater()
             layout.addWidget(widget)
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        from PySide6.QtCore import QEvent
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            workspace = getattr(self, '_content_workspace', None)
+            if workspace is not None:
+                workspace.schedule_review()
+                summary = getattr(self, '_project_summary', None)
+                if summary is not None and getattr(summary.manifest, "sourceSha256", None):
+                    self._check_source_reimport(summary)
+
+    def _retry_comparison(self) -> None:
+        ws = self._content_workspace
+        if ws is None:
+            return
+        if ws.is_index_ready():
+            ws.schedule_review()
+        elif not ws._runner.is_running:
+            self._comparison.setText("正在读取章节…")
+            ws._start_index_build()
+
     def _on_content_index_ready(self) -> None:
+        if not self._content_workspace.is_index_ready():
+            self._loading_overlay.finish_immediately()
+            self._comparison.setText("索引失败 · 重试")
+            self._comparison.setToolTip("点击重新加载章节索引")
+            self._refresh_content_menu_state(self.runner.is_running)
+            return
+        self._reader.start()
         self._content_index_ready = True
+        if getattr(self, "_source_changed", False):
+            self._status_label.setText("检测到源 Word 已变化，可从工具菜单重新导入")
+        if not getattr(self, "_nav_history", None) or self._nav_history.current() is None:
+            self._nav_record_current("恢复会话")
+        if self.width() < 920:
+            self._tree_dock.hide()
+        self._sync_directory_button()
         self._refresh_interaction_state()
         if hasattr(self, "_loading_overlay"):
-            self._loading_overlay.finish()
+            self._loading_overlay.finish_immediately()
         self._update_git_branch_ui()
 
     def _on_content_open_file(self, rel_path: str) -> None:
         self._content_current_file = rel_path
-        self._refresh_interaction_state()
+        self._reader.opened(rel_path)
+        if self._content_index_ready:
+            self._nav_location_label.setText(rel_path)
+            self._refresh_interaction_state()
         self._sync_view_controls()
 
     def _sync_view_controls(self) -> None:
@@ -2984,15 +3162,12 @@ class MainWindow(QMainWindow):
         panels = getattr(workspace, "_panels", None)
         if panels is None:
             return
-        self._show_panels_dock()
-        # index 1..5：1=搜索,2=替换,3=重命名,4=检查,5=改动
-        names = ["搜索", "替换", "重命名/重编号", "格式检查", "改动"]
-        if 1 <= index <= len(names):
-            target = names[index - 1]
-            for i in range(panels.count()):
-                if panels.tabText(i) == target:
-                    panels.setCurrentIndex(i)
-                    return
+        if index == 5:
+            self._show_document_changes()
+        elif 1 <= index <= 4:
+            if index != 3:
+                self._show_panels_dock()
+            workspace._select_panel(("搜索", "替换", "重命名/重编号", "格式检查")[index - 1])
 
     # --- 内容菜单回调 ---
 
@@ -3112,58 +3287,7 @@ class MainWindow(QMainWindow):
         self._document_picker.show_anchored(self._project_bar.document_anchor())
 
     def _open_document_choice(self, path: str, new_window: bool) -> None:
-        from doc_tool.application.project_service import open_project
-        from doc_tool.ui.operation_loading_overlay import AsyncOperationWorker
-
-        registry = self._window_registry
-        existing = registry.window_for_project(path) if registry is not None else None
-        if existing is not None:
-            if existing is not self:
-                self._activate_window(existing)
-            return
-        # 仅当本窗口正在跑非导出类本地阻塞任务时拦截同窗切换；
-        # 后台导出任务托管在 TaskHub，允许同窗热切换到其他文档继续编辑。
-        local_busy = self._local_runner.is_running
-        if local_busy and not (new_window and self._window_factory is not None):
-            self._show_status_message("当前文档正在执行任务，完成后可切换到其他文档")
-            return
-
-        generation = getattr(self, "_document_open_generation", 0) + 1
-        self._document_open_generation = generation
-        self._status_label.setText("正在打开文档…")
-
-        def still_current():
-            return not self._closed and generation == self._document_open_generation
-
-        def show(summary):
-            if not still_current():
-                return
-            existing_window = registry.window_for_project(summary.project_root) if registry is not None else None
-            if existing_window is not None:
-                if existing_window is not self:
-                    self._activate_window(existing_window)
-                return
-            if new_window and self._window_factory is not None:
-                target = self._window_factory()
-                target.show()
-                target._preserve_session_on_next_show = True
-                target.show_project(summary)
-                self._activate_window(target)
-            elif not self._local_runner.is_running:
-                self._preserve_session_on_next_show = True
-                self.show_project(summary)
-
-        def show_error(error):
-            if still_current():
-                self._show_error("打开项目失败", getattr(error, "user_message", str(error)))
-
-        app = QApplication.instance()
-        worker = AsyncOperationWorker(open_project, path, parent=app)
-        worker.sig_finished.connect(show, Qt.ConnectionType.QueuedConnection)
-        worker.sig_error.connect(show_error, Qt.ConnectionType.QueuedConnection)
-        app.aboutToQuit.connect(worker.wait)
-        worker.finished.connect(worker.deleteLater)
-        worker.start()
+        self._request_project_open(path, new_window=new_window, from_picker=True)
 
     def _count_worktree_drafts(self) -> int:
         ws = getattr(self, "_content_workspace", None)
@@ -3195,14 +3319,14 @@ class MainWindow(QMainWindow):
         self._pending_intake_preset = ""
         result = wizard.run()
         if result is not None:
-            self._open_project_path(str(result))
+            self._request_project_open(str(result))
 
     def _on_open_project(self) -> None:
         if self.runner.is_running:
             return
         path = QFileDialog.getExistingDirectory(self, "选择项目目录")
         if path:
-            self._open_project_path(path)
+            self._request_project_open(path)
 
     def _on_open_project_new_window(self) -> None:
         """「在新窗口打开项目…」：项目已打开则激活已有窗口。"""
@@ -3210,65 +3334,10 @@ class MainWindow(QMainWindow):
             return
         path = QFileDialog.getExistingDirectory(self, "选择项目目录（新窗口）")
         if path:
-            self._open_project_in_new_window(path)
+            self._request_project_open(path, new_window=True)
 
     def _open_project_in_new_window(self, path: str) -> None:
-        """在新窗口打开项目：同一项目已在其它窗口打开时，激活已有窗口。
-
-        不允许两个可写窗口无保护地同时打开同一项目（需求第十一条）；
-        窗口级任务锁（build/validate）继续作为第二道防线。
-        """
-        if self.runner.is_running:
-            return
-        if not path or not str(path).strip():
-            return
-        path_obj = Path(path).resolve()
-        if path_obj.is_file() or path_obj.name.lower() in ("project.yml", "project.yaml"):
-            path_obj = path_obj.parent
-        path = str(path_obj)
-        from doc_tool.application.project_service import resolve_open_target
-
-        resolution = resolve_open_target(path)
-        if resolution.kind == "workspace" and resolution.root is not None:
-            self._open_workspace_path(str(resolution.root))
-            return
-        if resolution.kind == "ambiguous":
-            chosen = self._choose_project_dir(resolution.candidates)
-            if chosen is None:
-                return
-            path = str(chosen)
-        elif resolution.kind == "project" and resolution.root is not None:
-            path = str(resolution.root)
-        registry = self._window_registry
-        if registry is None or self._window_factory is None:
-            # 单窗口环境（测试/无注册表）：退回当前窗口打开。
-            self._open_project_path(path)
-            return
-        existing = registry.window_for_project(path)
-        if existing is not None:
-            if existing is not self:
-                # 其它窗口已打开同一项目：激活已有窗口，不新建可写窗口。
-                self._activate_window(existing)
-            else:
-                self.raise_()
-                self.activateWindow()
-            return
-        from doc_tool.application.project_service import open_project
-        from doc_tool.domain.errors import DocToolError
-
-        try:
-            summary = open_project(path)
-        except DocToolError as exc:
-            self._show_error("打开项目失败", exc.user_message, exc.suggested_action)
-            return
-        except Exception as exc:  # noqa: BLE001
-            self._show_error("打开项目失败", str(exc)[:200])
-            return
-        new_window = self._window_factory()
-        new_window.show()
-        new_window.raise_()
-        new_window.activateWindow()
-        new_window.show_project(summary)
+        self._request_project_open(path, new_window=True, background=False)
 
     def _activate_window(self, window) -> None:
         """激活已有窗口并提示（重复打开保护）。"""
@@ -6565,6 +6634,9 @@ class MainWindow(QMainWindow):
         if not self._confirm_switch_project():
             return False
         self._stop_lan_review_server()
+        self._dismiss_branch_picker()
+        self._loading_overlay.finish_immediately()
+        self.statusBar().clearMessage()
         self._document_open_generation = getattr(self, "_document_open_generation", 0) + 1
         self._persist_workspace_session()
         self._remove_content_docks()
@@ -6579,6 +6651,14 @@ class MainWindow(QMainWindow):
                 pass
             self._content_workspace = None
         self.project = None
+        self._comparison.hide()
+        self._mainflow_next_button.hide()
+        self._lock_label.clear()
+        self._lock_label.setToolTip("")
+        self._status_label.setText("就绪")
+        self._project_bar.views.setEnabled(False)
+        self._view_source_action.setEnabled(False)
+        self._reader = None
         self._project_summary = None
         self._refresh_interaction_state()
         self._refresh_recent_projects()
@@ -6987,7 +7067,7 @@ class MainWindow(QMainWindow):
     def _persist_workspace_session(self) -> None:
         """收集并写入当前项目的工作区会话（Dock/主题/标签/滚动）。"""
         ws = self._content_workspace
-        if ws is None:
+        if ws is None or not ws.is_index_ready():
             return
         try:
             session = ws.collect_session_state(
@@ -7158,8 +7238,25 @@ class MainWindow(QMainWindow):
         geometry = "{0}x{1}+{2}+{3}".format(rect.width(), rect.height(), rect.x(), rect.y())
         save_window_geometry(geometry, False)
 
+    def _sync_directory_button(self):
+        tree = getattr(self, '_tree_dock', None)
+        if tree and self._content_workspace:
+            self._project_bar.directory.setVisible(self.width() < 920 or tree.isHidden())
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        advice = getattr(self, "_mainflow_next_button", None)
+        if advice is not None:
+            # 窄窗只展示菜单，避免把未显示的建议作为默认操作执行。
+            compact = self.width() < 960
+            mode = QToolButton.ToolButtonPopupMode
+            advice.setPopupMode(mode.InstantPopup if compact else mode.MenuButtonPopup)
+            if advice.isEnabled() and advice.accessibleName():
+                advice.setText("下一步" if compact else advice.accessibleName())
+        if getattr(self, '_content_workspace', None) and hasattr(self, '_tree_dock'):
+            if self.width() < 920 and event.oldSize().width() >= 920:
+                self._tree_dock.hide()
+            self._sync_directory_button()
         if hasattr(self, "_loading_overlay") and self._loading_overlay.isVisible():
             self._loading_overlay.setGeometry(self.rect())
 
@@ -7210,13 +7307,28 @@ class MainWindow(QMainWindow):
             self._set_git_menu_enabled(False)
             return
 
+        self._branch_ui_generation = getattr(self, "_branch_ui_generation", 0) + 1
         if branches is None:
-            try:
-                branches, has_cache = ws.get_cached_branches()
-                if not has_cache:
-                    branches, _ = ws.list_branches(timeout=1.5)
-            except Exception:  # noqa: BLE001
-                branches = []
+            branches, has_cache = ws.get_cached_branches()
+            if not has_cache and ws.git_worktree_root is not None:
+                # 冷启动或缓存过期时，不在 GUI 线程等待 git status / for-each-ref。
+                from doc_tool.ui.operation_loading_overlay import AsyncOperationWorker
+
+                generation = self._branch_ui_generation
+                app = QApplication.instance()
+                worker = AsyncOperationWorker(ws._vcs.branches, parent=app)
+
+                def apply_result(result):
+                    if (not self._closed and self._content_workspace is ws
+                            and generation == self._branch_ui_generation):
+                        self._update_git_branch_ui(result[0])
+
+                worker.sig_finished.connect(apply_result, Qt.ConnectionType.QueuedConnection)
+                worker.sig_error.connect(lambda exc: apply_result(([], str(exc))), Qt.ConnectionType.QueuedConnection)
+                app.aboutToQuit.connect(worker.wait)
+                worker.finished.connect(worker.deleteLater)
+                worker.start()
+                return
         worktree = ws.git_worktree_root
         if worktree is not None:
             snapshots, recent = self._branch_picker_state()
@@ -7269,6 +7381,11 @@ class MainWindow(QMainWindow):
             state = ({}, {})
             app._doc_tool_branch_picker_state = state
         return state
+
+    def _dismiss_branch_picker(self) -> None:
+        popover = getattr(self, "_branch_popover", None)
+        if popover is not None:
+            popover.reject()
 
     def _on_switch_branch_clicked(self) -> None:
         """Show cached branches immediately and reconcile local refs in the background."""
@@ -8059,6 +8176,7 @@ class MainWindow(QMainWindow):
         dlg = LanReviewDialog(
             get_server=lambda: getattr(self, "_lan_review_server", None),
             on_start=self._start_lan_review_server,
+            has_drafts=lambda: bool(self._collect_buffer_texts()),
             on_stop=self._stop_lan_review_server,
             on_sync=self._sync_lan_review_comments,
             on_refresh_snapshot=self._refresh_lan_review_snapshot,
@@ -8082,18 +8200,17 @@ class MainWindow(QMainWindow):
         project_name = (
             getattr(manifest, "project_name", "")
             or getattr(manifest, "document_name", "")
+            or getattr(manifest, "documentName", "")
             or Path(summary.project_root).name
         )
-        version = getattr(manifest, "version", "") or getattr(manifest, "document_version", "") or ""
-        changed_paths = []
-        try:
-            from doc_tool.application.content.vcs_changes import list_working_tree_changes
-            changed_paths = [
-                getattr(item, "rel_path", "") for item in list_working_tree_changes(summary.project_root)
-                if getattr(item, "rel_path", "")
-            ]
-        except Exception:
-            changed_paths = []
+        version = (getattr(manifest, "version", "") or getattr(manifest, "document_version", "")
+                   or getattr(manifest, "documentVersion", ""))
+        workspace = self._content_workspace
+        if workspace is None or workspace._project_root != Path(summary.project_root).resolve():
+            raise RuntimeError("当前项目尚未准备好")
+        if not workspace._writable:
+            raise RuntimeError("项目为只读，无法接收网页批注")
+        review = workspace.freeze_review()
         srv = LanReviewServer(
             project_name=project_name,
             content_root=paths.content_root,
@@ -8101,8 +8218,7 @@ class MainWindow(QMainWindow):
             state_dir=paths.state_dir,
             version=version,
             ttl_seconds=ttl_seconds,
-            changed_paths=changed_paths,
-            text_resolver=self._lan_review_text_resolver,
+            review=review,
             on_comment_added=self._on_lan_comment_arrived,
             on_stopped=self._schedule_lan_review_badge_refresh,
         )
@@ -8130,7 +8246,13 @@ class MainWindow(QMainWindow):
     def _refresh_lan_review_snapshot(self) -> None:
         srv = getattr(self, "_lan_review_server", None)
         if srv is not None and srv.is_running:
-            srv.refresh_snapshot()
+            ws = self._content_workspace
+            if ws is None or ws._content_root != srv.content_root:
+                raise RuntimeError("项目已切换，请重新发起评审")
+            review = ws.freeze_review()
+            if review.error and srv.review and (not srv.review.error or not review.texts):
+                raise RuntimeError(review.summary + "，保留上次快照")
+            srv.refresh_snapshot(review=review)
 
     def _stop_lan_review_server(self) -> None:
         srv = getattr(self, "_lan_review_server", None)
@@ -8702,31 +8824,41 @@ class MainWindow(QMainWindow):
 
     def _start_background_update_check(self) -> None:
         """后台静默检查更新（受 24h TTL 与版本跳过控制）。"""
-        from doc_tool.application.updater import (
-            load_update_state,
-            run_update_check_async,
-        )
+        from doc_tool.application.updater import load_update_state
 
-        state = load_update_state()
-        if not state.auto_check:
+        if self._closed or self._manual_update_requested or self._update_check_in_progress:
             return
+        if load_update_state().auto_check:
+            self._check_for_update(manual=False)
 
-        def _on_result(res):
-            if res.has_update and not res.is_skipped and res.manifest:
-                QTimer.singleShot(0, self, lambda: self._on_update_discovered(res.manifest))
-
-        run_update_check_async(_on_result, force=False)
+    def _refresh_update_button(self) -> None:
+        button = self._update_capsule
+        manifest = self._available_update_manifest
+        checking = self._update_check_in_progress
+        button.setEnabled(not checking)
+        if checking:
+            button.setText("检查中…")
+            button.setToolTip("正在检查版本更新")
+        elif manifest:
+            button.setText(f"新版本 v{manifest.version}")
+            button.setToolTip(f"当前版本 v{APP_VERSION} · 查看 v{manifest.version} 更新详情")
+        else:
+            button.setText("检查更新")
+            button.setToolTip(f"当前版本 v{APP_VERSION} · 检查更新")
+        button.setProperty("available", bool(manifest and not checking))
+        button.style().unpolish(button)
+        button.style().polish(button)
 
     def _on_update_discovered(self, manifest) -> None:
         """发现新版本时在状态栏右侧显示升级胶囊。"""
         self._available_update_manifest = manifest
-        if hasattr(self, "_update_capsule"):
-            self._update_capsule.setText(f"发现新版本 v{manifest.version}")
-            self._update_capsule.setVisible(True)
+        self._refresh_update_button()
 
     def _on_update_capsule_clicked(self) -> None:
-        """点击状态栏升级胶囊弹出升级详情弹窗。"""
-        if self._available_update_manifest:
+        """已发现新版本时直接打开详情，仍由用户确认升级。"""
+        if not self._available_update_manifest:
+            self._on_check_update_manual()
+        else:
             from doc_tool.ui.about_dialog import show_update_dialog
             show_update_dialog(
                 self,
@@ -8735,43 +8867,50 @@ class MainWindow(QMainWindow):
             )
 
     def _on_check_update_manual(self) -> None:
-        """手动检查更新（菜单栏触发）。"""
-        if getattr(self, "_update_check_in_progress", False) is True:
-            self.statusBar().showMessage("正在检查更新，请稍候...", 3000)
+        """菜单、命令面板和状态栏共用手动检查入口。"""
+        if self._update_check_in_progress:
             return
+        self._manual_update_requested = True
+        self._check_for_update(manual=True)
+
+    def _check_for_update(self, *, manual: bool) -> None:
         from doc_tool.application.updater import run_update_check_async
-        from doc_tool.ui.about_dialog import show_update_dialog
 
         self._update_check_in_progress = True
-        self.statusBar().showMessage("正在检查更新...", 3000)
+        self._refresh_update_button()
 
-        def _on_result(res):
-            def _update_ui():
-                self._update_check_in_progress = False
-                if getattr(self, "_closed", False):
-                    return
-                if res.error:
-                    QMessageBox.warning(self, "检查更新失败", f"无法获取更新信息：\n{res.error}")
-                elif res.has_update and res.manifest:
-                    self._on_update_discovered(res.manifest)
-                    show_update_dialog(
-                        self,
-                        res.manifest,
-                        on_upgrade_confirmed=self._perform_upgrade,
-                    )
-                else:
-                    from doc_tool.domain.version import APP_VERSION
-                    QMessageBox.information(
-                        self,
-                        "检查更新",
-                        f"当前已是最新版本 (v{APP_VERSION})。",
-                    )
-            try:
-                QTimer.singleShot(0, self, _update_ui)
-            except RuntimeError:
-                self._update_check_in_progress = False
+        def complete(res):
+            self._update_check_in_progress = False
+            if self._closed:
+                return
+            if not res.error and res.has_update and res.manifest and (manual or not res.is_skipped):
+                self._on_update_discovered(res.manifest)
+            else:
+                if manual and not res.error:
+                    self._available_update_manifest = None
+                self._refresh_update_button()
+            if not manual:
+                return
+            if res.error:
+                QMessageBox.warning(self, "检查更新失败", f"无法获取更新信息：\n{res.error}")
+            elif res.has_update and res.manifest:
+                self._on_update_capsule_clicked()
+            else:
+                QMessageBox.information(self, "检查更新", f"当前已是最新版本 (v{APP_VERSION})。")
 
-        run_update_check_async(_on_result, force=True)
+        def on_result(res):
+            if not self._closed:
+                QTimer.singleShot(0, self, lambda: complete(res))
+
+        try:
+            run_update_check_async(on_result, force=manual)
+        except (OSError, RuntimeError) as exc:
+            self._update_check_in_progress = False
+            self._refresh_update_button()
+            if manual:
+                QMessageBox.warning(self, "检查更新失败", str(exc))
+            else:
+                logger.debug("后台版本检查未启动：%s", type(exc).__name__)
 
     def _perform_upgrade(self, manifest) -> bool:
         """执行升级前置门禁检查与后台非阻塞下载安装。"""

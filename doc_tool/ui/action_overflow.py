@@ -235,8 +235,11 @@ class ActionOverflow:
         ]
         count = len(candidates)
         has_permanent_overflow = bool(self._overflow_only_keys)
-        for index, (key, _widget, _action, width) in enumerate(candidates):
+        for index, (key, widget, _action, width) in enumerate(candidates):
             remaining = count - index - 1
+            if widget is not None:
+                # 状态计数、字号和主题均可在登记后改变按钮的完整宽度。
+                width = max(width, widget.sizeHint().width())
             need = width + self._spacing
             reserve = (self._button.sizeHint().width() + self._spacing) if (remaining or has_permanent_overflow) else 0
             if used + need + reserve <= budget:

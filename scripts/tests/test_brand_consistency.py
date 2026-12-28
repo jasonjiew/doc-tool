@@ -257,10 +257,22 @@ class PublicLauncherTests(unittest.TestCase):
     def test_public_launcher_preserves_probe_and_bootstrap_semantics(self):
         """公共启动脚本保留 PySide6 探测、vendor 路径与引导安装语义。"""
         launcher = (Path(REPO_ROOT) / "start-doc-tool.cmd").read_bytes().decode("ascii")
-        self.assertIn("PySide6.QtWidgets import QApplication", launcher)
+        self.assertNotIn('python -c "from PySide6', launcher)
+        self.assertEqual(launcher.count("python -m doc_tool.app"), 1)
+        self.assertIn('if "%APP_EXIT_CODE%"=="78"', launcher)
         self.assertIn(".vendor\\site-packages", launcher)
         self.assertIn("setup_pyside6.py", launcher)
-        self.assertIn("python -m doc_tool.app", launcher)
+
+    def test_missing_qt_returns_install_signal_only_for_missing_package(self):
+        import sys
+        from unittest.mock import patch
+        from doc_tool import app
+
+        with patch.object(app, "_bootstrap_logging"), patch.object(app, "_is_frozen", return_value=False):
+            with patch.dict(sys.modules, {"PySide6.QtWidgets": None}):
+                self.assertEqual(app.main(), 78)
+            with patch.dict(sys.modules, {"PySide6.QtWidgets": object()}):
+                self.assertEqual(app.main(), 1)
 
     def test_legacy_cmd_launchers_excluded_from_public_export(self):
         """旧品牌启动脚本与需求/设计/全部生成 .cmd 兼容入口不进入公共导出。"""

@@ -39,7 +39,14 @@ from doc_tool.application.review.comment_sync import (
 )
 from doc_tool.application.review.review_store import ReviewStore
 
-_STATIC_ALLOWLIST = frozenset({"markdown-it.min.js", "mermaid.min.js", "marked.min.js"})
+_STATIC_ALLOWLIST = {
+    "markdown-it.min.js": "application/javascript",
+    "mermaid.min.js": "application/javascript",
+    "marked.min.js": "application/javascript",
+    "reading.js": "application/javascript",
+    "reading.css": "text/css",
+    "app.svg": "image/svg+xml",
+}
 _MAX_POST_BYTES = 256 * 1024  # 256 KB 单条批注上限
 
 
@@ -288,6 +295,7 @@ class LanReviewServer:
         bind_host: str = "0.0.0.0",
         port: int = 0,
         ttl_seconds: int = 7200,
+        review=None,
         changed_paths: Iterable[str] = (),
         changed_lines_map: Optional[Dict[str, Sequence[int]]] = None,
         text_resolver: Optional[Callable[[str, str], str]] = None,
@@ -303,6 +311,7 @@ class LanReviewServer:
         self.bind_host = bind_host
         self.requested_port = int(port)
         self.ttl_seconds = max(0, int(ttl_seconds))
+        self.review = review
         self._changed_set = {str(p).replace("\\", "/") for p in changed_paths}
         self._changed_lines_map: Dict[str, Tuple[int, ...]] = {
             str(k).replace("\\", "/"): tuple(sorted({int(n) for n in v if int(n) >= 1}))
@@ -337,7 +346,20 @@ class LanReviewServer:
         with self._lock:
             return self._info
 
-    def _freeze_snapshot_unlocked(self) -> None:
+    def _freeze_snapshot_unlocked(self, review=None) -> None:
+        if review is not None:
+            chapters = []
+            for rel, text in review.texts.items():
+                title, number = _extract_title_and_chapter_no(rel, text)
+                items = [c for c in review.changes if c.path == rel]
+                lines = tuple(sorted({c.line for c in items if c.kind != '删除'}))
+                chapters.append(ChapterSnapshot(rel, title, number, text, compute_text_sha256(text),
+                                                bool(items or rel in review.styles), lines))
+            self._chapters = chapters
+            self._chapter_map = {c.rel_path: c for c in chapters}
+            self.review = review
+            self._snapshot_version += 1
+            return
         chapters: List[ChapterSnapshot] = []
         chapter_map: Dict[str, ChapterSnapshot] = {}
         discovered = ContentIndexService(self.content_root).discover_files()
@@ -374,12 +396,12 @@ class LanReviewServer:
         self._chapter_map = chapter_map
         self._snapshot_version += 1
 
-    def refresh_snapshot(self, *, changed_paths: Optional[Iterable[str]] = None) -> Optional[LanReviewSessionInfo]:
+    def refresh_snapshot(self, *, review=None, changed_paths: Optional[Iterable[str]] = None) -> Optional[LanReviewSessionInfo]:
         """在不重启服务、不改变端口与访问口令的前提下热刷新评审快照。"""
         with self._lock:
             if changed_paths is not None:
                 self._changed_set = {str(p).replace("\\", "/") for p in changed_paths}
-            self._freeze_snapshot_unlocked()
+            self._freeze_snapshot_unlocked(review)
             if self._info is not None:
                 self._info = LanReviewSessionInfo(
                     session_id=self._info.session_id,
@@ -397,6 +419,20 @@ class LanReviewServer:
                     snapshot_version=self._snapshot_version,
                 )
             return self._info
+
+    def _public_comments(self):
+        # 收件箱保留原锚点供作者复核，只向浏览器返回当前版本可用的摘录。
+        with self._lock:
+            items = []
+            for comment in self.inbox.list_comments():
+                snap = self._chapter_map.get(comment.rel_path)
+                if comment.rel_path and snap is None:
+                    continue
+                data = asdict(comment)
+                if snap and comment.content_hash != snap.content_hash:
+                    data.update(quote="", line_no=0, line_end=0, content_hash="")
+                items.append(data)
+            return self._snapshot_version, items
 
     def _resolve_asset_file(self, rel_asset: str, chapter_rel: str = "") -> Optional[Path]:
         """按多项目结构安全解析图片/资产文件路径（严防路径穿越）。"""
@@ -423,7 +459,7 @@ class LanReviewServer:
                 target = _resolve_inside(base_root, sub)
             except ValueError:
                 continue
-            if target.is_file():
+            if target.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".avif"} and target.is_file():
                 return target
         return None
 
@@ -431,7 +467,7 @@ class LanReviewServer:
         with self._lock:
             if self._running and self._info is not None:
                 return self._info
-            self._freeze_snapshot_unlocked()
+            self._freeze_snapshot_unlocked(self.review)
             handler_cls = self._build_handler()
             try:
                 httpd = _QuietThreadingHTTPServer((self.bind_host, self.requested_port), handler_cls)
@@ -600,7 +636,7 @@ class LanReviewServer:
                     self._send_bytes(
                         HTTPStatus.OK,
                         target.read_bytes(),
-                        "application/javascript; charset=utf-8",
+                        _STATIC_ALLOWLIST[filename] + "; charset=utf-8",
                     )
                     return
 
@@ -619,6 +655,7 @@ class LanReviewServer:
                     with server._lock:
                         info = server._info
                         chapters = list(server._chapters)
+                        review = server.review
                         snap_ver = server._snapshot_version
                     self._send_json(
                         HTTPStatus.OK,
@@ -629,6 +666,7 @@ class LanReviewServer:
                             "snapshot_version": snap_ver,
                             "expires_at": info.expires_at if info else "",
                             "tree": _build_manifest_tree(chapters),
+                            "review": review.public() if review else None,
                             "chapters": [
                                 {
                                     "rel_path": c.rel_path,
@@ -649,10 +687,11 @@ class LanReviewServer:
                     rel = rel_list[0].replace("\\", "/") if rel_list else ""
                     with server._lock:
                         snap = server._chapter_map.get(rel)
+                        snap_ver = server._snapshot_version
                     if ".." in Path(rel).parts or snap is None:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": "章节不存在"})
                         return
-                    self._send_json(HTTPStatus.OK, asdict(snap))
+                    self._send_json(HTTPStatus.OK, dict(asdict(snap), snapshot_version=snap_ver))
                     return
 
                 if path == "/api/comments":
@@ -667,13 +706,9 @@ class LanReviewServer:
                                 resolved_ids.add(rid)
                     except Exception:
                         pass
-                    inbox_items = []
-                    for c in server.inbox.list_comments():
-                        d = asdict(c)
-                        d["status"] = "resolved" if c.comment_id in resolved_ids else "open"
-                        inbox_items.append(d)
-                    with server._lock:
-                        snap_ver = server._snapshot_version
+                    snap_ver, inbox_items = server._public_comments()
+                    for d in inbox_items:
+                        d["status"] = "resolved" if d["comment_id"] in resolved_ids else "open"
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -731,24 +766,28 @@ class LanReviewServer:
                     with server._lock:
                         snap = server._chapter_map.get(rel) if rel else None
                         valid_rel = (not rel) or (rel in server._chapter_map)
-                    if not valid_rel:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "目标章节不在本次评审快照中"})
-                        return
-                    try:
-                        saved = server.inbox.add_comment(
-                            author=str(data.get("author") or ""),
-                            text=str(data.get("text") or ""),
-                            rel_path=rel,
-                            line_no=int(data.get("line_no") or 1),
-                            line_end=int(data.get("line_end") or data.get("line_no") or 1),
-                            quote=str(data.get("quote") or ""),
-                            content_hash=str(data.get("content_hash") or (snap.content_hash if snap else "")),
-                            chapter_no=str(data.get("chapter_no") or (snap.chapter_no if snap else "")),
-                            source="lan_web",
-                        )
-                    except (ValueError, TypeError) as exc:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-                        return
+                        if ("snapshot_version" in data and (type(data["snapshot_version"]) is not int or data["snapshot_version"] != server._snapshot_version)
+                                or snap and data.get("content_hash") and data["content_hash"] != snap.content_hash):
+                            self._send_json(HTTPStatus.CONFLICT, {"error": "快照已变化，请重新定位"})
+                            return
+                        if not valid_rel:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "目标章节不在本次评审快照中"})
+                            return
+                        try:
+                            saved = server.inbox.add_comment(
+                                author=str(data.get("author") or ""),
+                                text=str(data.get("text") or ""),
+                                rel_path=rel,
+                                line_no=int(data.get("line_no") or 1),
+                                line_end=int(data.get("line_end") or data.get("line_no") or 1),
+                                quote=str(data.get("quote") or ""),
+                                content_hash=str(data.get("content_hash") or (snap.content_hash if snap else "")),
+                                chapter_no=str(data.get("chapter_no") or (snap.chapter_no if snap else "")),
+                                source="lan_web",
+                            )
+                        except (ValueError, TypeError) as exc:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                            return
                     if server._on_comment_added is not None:
                         try:
                             server._on_comment_added(saved)
@@ -758,7 +797,7 @@ class LanReviewServer:
                     return
 
                 if path == "/api/export-json":
-                    items = [asdict(c) for c in server.inbox.list_comments()]
+                    _, items = server._public_comments()
                     payload = {
                         "project_name": server.project_name,
                         "version": server.version,

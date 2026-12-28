@@ -1,16 +1,5 @@
 # -*- coding: utf-8 -*-
-"""首页任务页：「项目出稿 + 常用工具」双栏（无项目时显示，沿用 EmptyState 名）。
-
-自上而下：
-- 标题行（品牌徽标 + 产品定位 + 版本徽章）与副标题；
-- Docs-as-Code 3 步流水线引导条（导入拆解 → 协同撰写 → 规范出稿）与全局命令面板快捷入口；
-- 主体双栏（左 6 右 4）：
-  * 左栏「项目出稿」：新建/打开项目核心入口、最近项目列表（支持快速过滤、在文件夹定位、复制路径、从列表移除、失效检测；无条目时显示空态引导），同时是主区拖放区（拖入即走导入建项路由）；
-  * 右栏：文档互转卡片（自身接收拖放、多格式独立直达胶囊）与 PDF 工具箱卡片（支持常用离线工具直达胶囊）；
-- 底部锚定行：离线安全提示、使用说明、快捷键速查与关于。
-
-整页支持滚动与响应式自适应，防范小屏幕截断；全部样式走 styles.py 全局 QSS 规则。
-"""
+"""首页并排展示最近项目与常用工具，窄窗口切换为单栏。"""
 
 from __future__ import annotations
 
@@ -19,11 +8,12 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QCursor, QDesktopServices, QGuiApplication
+from PySide6.QtGui import QCursor, QDesktopServices, QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QBoxLayout,
     QComboBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -37,8 +27,8 @@ from PySide6.QtWidgets import (
 
 from doc_tool.application.content.tree import DEFAULT_TYPE_LABELS
 from doc_tool.application.project_service import RecentEntry
-from doc_tool.domain.branding import PRODUCT_DESCRIPTION_UI
 from doc_tool.domain.version import APP_VERSION
+from doc_tool.resources import resource_path
 
 # 最近项目卡展示上限（与旧版列表一致）。
 MAX_VISIBLE_RECENT = 5
@@ -52,10 +42,7 @@ _TYPE_BADGE_LABELS = {
 
 CONVERT_CARD_TITLE = "文档互转"
 CONVERT_DRAG_TITLE = "松开鼠标，添加这些文件"
-CONVERT_CARD_DESC = (
-    "把 Word / PDF / Markdown / HTML 文件拖到本卡片上即可互转；\n"
-    "拖到左侧「项目出稿」区则按导入建项处理。也可点击挑选文件批量处理。"
-)
+CONVERT_CARD_DESC = "拖入文件批量转换，或选择目标格式。"
 
 # 首页两个拖放区语义（用户可见文案，与 EmptyState.drop_zone_for 判定一致）：
 # 左侧「项目出稿」区 = 导入建项路由（与「新建项目…」同一服务）；
@@ -72,14 +59,10 @@ INTAKE_DRAG_HINT = "松开鼠标，按导入建项处理这些文件"
 DROP_ZONE_INTAKE = "intake"
 DROP_ZONE_CONVERT = "convert"
 CONVERT_DRAG_DESC = "已识别拖入的文件，进入互转窗口。"
-CONVERT_CARD_BADGE = "Word ↔ PDF ↔ Markdown · 支持整个文件夹拖入"
+CONVERT_CARD_BADGE = "支持整个文件夹拖入"
 PDF_TOOLBOX_CARD_TITLE = "PDF 工具箱"
-PDF_TOOLBOX_CARD_DESC = (
-    "合并、拆分、加水印、加密解密与页面组织。\n"
-    "纯离线处理，点击挑选 PDF 文件快速操作。"
-)
-PDF_TOOLBOX_CARD_BADGE = "15 项离线工具 · 批量安全处理"
-RECENT_EMPTY_TEXT = "把 Word 源文档用「新建项目」导入后，会在这里列出最近项目。"
+PDF_TOOLBOX_CARD_BADGE = "15 项离线工具"
+RECENT_EMPTY_TEXT = "拖入 Word 或 Markdown 文件即可新建项目。"
 
 
 def _format_last_opened(last_opened: str) -> str:
@@ -165,6 +148,25 @@ class _ClickableCard(QFrame):
             event.accept()
             return
         super().keyPressEvent(event)
+
+
+class _RecentLabel(QLabel):
+    """保留长路径两端，方便辨认不同目录下的同名项目。"""
+
+    def __init__(self, text, parent):
+        super().__init__(text, parent)
+        self._full_text = text
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(60)
+        self.setAccessibleName(text)
+        self.setToolTip(text)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.setText(self.fontMetrics().elidedText(
+            self._full_text, Qt.TextElideMode.ElideMiddle, self.contentsRect().width()
+        ))
 
 
 class _LinkLabel(QLabel):
@@ -259,120 +261,74 @@ class EmptyState(QWidget):
 
         layout = QVBoxLayout(self._content_widget)
         layout.setContentsMargins(40, 24, 40, 20)
-        layout.setSpacing(10)
+        layout.setSpacing(18)
         self._content_layout = layout
         self._empty_box: Optional[QFrame] = None
         self._search_empty_label: Optional[QLabel] = None
 
-        # 1. 标题行：品牌徽标 + 产品定位 + 版本徽章
-        head = QHBoxLayout()
-        head.setSpacing(10)
-        brand = QLabel("DocTool", self._content_widget)
+        from PySide6.QtWidgets import QMenu
+        header = QFrame(self._content_widget)
+        self._header = header
+        header.setObjectName("projectHeader")
+        heading = QHBoxLayout(header)
+        heading.setContentsMargins(24, 20, 24, 20)
+        heading.setSpacing(14)
+        logo = QLabel(header)
+        self._logo = logo
+        logo.setObjectName("homeLogo")
+        logo.setPixmap(QIcon(resource_path("app.ico")).pixmap(86, 86))
+        heading.addWidget(logo)
+        head = QVBoxLayout()
+        head.setSpacing(0)
+        head.addStretch(1)
+        brand = QLabel("DocTool", header)
         brand.setObjectName("homeBrandIcon")
         head.addWidget(brand)
-        title = QLabel(PRODUCT_DESCRIPTION_UI, self._content_widget)
-        title.setObjectName("welcomeTitle")
+        title = QLabel("文档工作台", header)
+        title.setObjectName("homeProduct")
         head.addWidget(title)
-        self._version_badge = _make_pill(
-            "v{0}".format(APP_VERSION), muted=True, parent=self._content_widget
-        )
-        self._version_badge.setToolTip("当前版本 v{0}".format(APP_VERSION))
-        head.addWidget(self._version_badge)
         head.addStretch(1)
-        layout.addLayout(head)
+        heading.addLayout(head)
+        heading.addStretch(1)
+        actions = QHBoxLayout()
+        actions.setSpacing(10)
+        open_btn = QPushButton("打开项目", header)
+        open_btn.setProperty("btnRole", "primary")
+        open_btn.setToolTip("打开本地项目目录 (Ctrl+O)")
+        open_btn.clicked.connect(self._handle_open)
+        new_btn = QPushButton("新建或导入", header)
+        new_btn.setToolTip("从 Word 或 Markdown 新建项目 (Ctrl+N)")
+        new_btn.clicked.connect(self._handle_new)
+        tools = QPushButton("工具  ▾", header)
+        tools.setObjectName("homeTools")
+        self._tools_menu = QMenu(tools)
+        tools.setMenu(self._tools_menu)
+        self._buttons = [new_btn, open_btn, tools]
+        for button in (open_btn, new_btn, tools):
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setMinimumHeight(38)
+            actions.addWidget(button)
+        heading.addLayout(actions)
+        layout.addWidget(header)
 
-        subtitle = QLabel(
-            "从 Word 导入成 Markdown 项目出稿；常用互转在右侧，把文件拖进窗口即可发起。",
-            self._content_widget,
-        )
-        subtitle.setObjectName("homeSubtitle")
-        subtitle.setWordWrap(True)
-        layout.addWidget(subtitle)
-
-        # 2. Docs-as-Code 流水线向导条（5 秒快速理解核心作业流）
-        layout.addWidget(self._build_pipeline_banner())
-        layout.addSpacing(4)
-
-        # 3. 主体双栏（左 6 右 4）
         body = QHBoxLayout()
         body.setSpacing(24)
-        layout.addLayout(body, 1)
-        body.addWidget(self._build_left_column(), 6)
-        body.addWidget(self._build_right_column(), 4)
+        layout.addLayout(body)
+        body.addWidget(self._build_left_column(), 6, Qt.AlignmentFlag.AlignTop)
+        self._tools_column = self._build_right_column()
+        body.addWidget(self._tools_column, 4, Qt.AlignmentFlag.AlignTop)
+        self._tools_menu.addAction("文档互转", lambda: self._handle_convert())
+        self._tools_menu.addAction("PDF 工具箱", lambda: self._handle_pdf_toolbox())
+        self._tools_menu.addAction("命令面板 (Ctrl+K)", self._handle_command_palette)
         self._body_layout = body
 
-        layout.addStretch(1)
         layout.addLayout(self._build_footer())
+        layout.addStretch(1)
 
         self._scroll_area.setWidget(self._content_widget)
         root_vbox.addWidget(self._scroll_area)
 
     # --- 各区块构建 ---
-
-    def _build_pipeline_banner(self) -> QWidget:
-        """Docs-as-Code 3 步流水线引导条：清晰传达从 Word 到合规出稿的闭环心智。"""
-        banner = QFrame(self._content_widget)
-        banner.setObjectName("pipelineBanner")
-        banner_layout = QHBoxLayout(banner)
-        banner_layout.setContentsMargins(12, 6, 12, 6)
-        banner_layout.setSpacing(8)
-
-        steps = [
-            ("①", "导入拆解", "Word 智能分章"),
-            ("②", "协同撰写", "Markdown 审查"),
-            ("③", "规范出稿", "自动化合规 DOCX"),
-        ]
-        for i, (num, stitle, sdesc) in enumerate(steps):
-            if i == 0:
-                s_frame = _ClickableCard(banner)
-                s_frame.setObjectName("pipelineStep1Card")
-                s_frame.setProperty("pipelineStep", "true")
-                s_frame.setToolTip("点击快速开始：从 Word 源文档导入并新建项目工程 (Ctrl+N)")
-                s_frame.clicked.connect(self._handle_new)
-            else:
-                s_frame = QFrame(banner)
-                s_frame.setProperty("pipelineStep", "true")
-                if i == 1:
-                    s_frame.setToolTip("导入或打开项目后，在工作台中编辑与审查 Markdown 文档")
-                else:
-                    s_frame.setToolTip("在工作台一键执行合规构建，自动刷新目录与页码出稿")
-
-            s_box = QHBoxLayout(s_frame)
-            s_box.setContentsMargins(4, 2, 4, 2)
-            s_box.setSpacing(5)
-
-            n_lbl = QLabel(num, s_frame)
-            n_lbl.setObjectName("pipelineStepNum")
-            s_box.addWidget(n_lbl)
-
-            t_box = QVBoxLayout()
-            t_box.setSpacing(0)
-            t_lbl = QLabel(stitle, s_frame)
-            t_lbl.setObjectName("pipelineStepTitle")
-            d_lbl = QLabel(sdesc, s_frame)
-            d_lbl.setObjectName("pipelineStepDesc")
-            t_box.addWidget(t_lbl)
-            t_box.addWidget(d_lbl)
-            s_box.addLayout(t_box)
-
-            banner_layout.addWidget(s_frame)
-
-            if i < len(steps) - 1:
-                arr = QLabel("➔", banner)
-                arr.setObjectName("pipelineArrow")
-                banner_layout.addWidget(arr)
-
-        banner_layout.addStretch(1)
-
-        cmd_btn = QPushButton("⌨ Ctrl+K 命令", banner)
-        cmd_btn.setObjectName("pipelineCmdBtn")
-        cmd_btn.setToolTip("打开全局命令面板，快速检索执行任意操作 (Ctrl+K)")
-        cmd_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        cmd_btn.clicked.connect(self._handle_command_palette)
-        banner_layout.addWidget(cmd_btn)
-
-        self._workflow_banner = banner
-        return banner
 
     def _build_left_column(self) -> QWidget:
         # 本区既是「项目出稿」入口，也是首页主区拖放区：拖入有效 DOCX/Markdown
@@ -380,63 +336,34 @@ class EmptyState(QWidget):
         column = _ClickableCard(self._content_widget)
         column.setObjectName("intakeDropCard")
         column.setProperty("card", True)
-        column.setToolTip(INTAKE_DROP_HINT)
+        column.setCursor(Qt.CursorShape.ArrowCursor)
+        column.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._intake_card = column
         inner = QVBoxLayout(column)
-        inner.setContentsMargins(14, 12, 14, 12)
+        inner.setContentsMargins(0, 0, 0, 0)
         inner.setSpacing(12)
-
-        section = QLabel("项目出稿（拖入即导入建项）", column)
-        section.setObjectName("sectionTitle")
-        inner.addWidget(section)
-
-        guide = QLabel(
-            "从 Word (.docx) 源文档一键拆解为规范 Markdown 项目，支持自动分章与排版校验。",
-            column,
-        )
-        guide.setObjectName("homeMuted")
-        guide.setWordWrap(True)
-        inner.addWidget(guide)
 
         # 拖放语义提示：普通拖放高亮时切换为「松开即导入建项」，与互转卡文案区分。
         self._intake_drop_hint = QLabel(INTAKE_DROP_HINT, column)
         self._intake_drop_hint.setObjectName("homeMuted")
         self._intake_drop_hint.setWordWrap(True)
         inner.addWidget(self._intake_drop_hint)
-
-        actions = QHBoxLayout()
-        actions.setSpacing(12)
-        new_btn = QPushButton("＋  新建项目…", column)
-        new_btn.setProperty("btnRole", "primary")
-        new_btn.setToolTip("从 Word 导入并新建项目工程 (Ctrl+N)")
-        new_btn.setMinimumHeight(36)
-        new_btn.clicked.connect(self._handle_new)
-
-        open_btn = QPushButton("📁  打开项目…", column)
-        open_btn.setProperty("btnRole", "secondary")
-        open_btn.setToolTip("打开本地已有项目工程目录 (Ctrl+O)")
-        open_btn.setMinimumHeight(36)
-        open_btn.clicked.connect(self._handle_open)
-
-        actions.addWidget(new_btn)
-        actions.addWidget(open_btn)
-        actions.addStretch(1)
-        inner.addLayout(actions)
-        self._buttons = [new_btn, open_btn]
-
-        inner.addSpacing(4)
+        self._intake_drop_hint.hide()
 
         # 最近项目标题行 + 搜索过滤框
         recent_header = QHBoxLayout()
         recent_header.setSpacing(10)
         recent_title = QLabel("最近项目", column)
-        recent_title.setObjectName("homeSubheading")
+        recent_title.setObjectName("recentTitle")
+        recent_title.setMinimumHeight(30)
         recent_header.addWidget(recent_title)
+        recent_header.addStretch(1)
 
         self._search_input = QLineEdit(column)
         self._search_input.setObjectName("recentSearchInput")
         self._search_input.setPlaceholderText("搜索名称或路径…")
         self._search_input.setClearButtonEnabled(True)
+        self._search_input.setMaximumWidth(260)
         # 搜索与类型筛选走同一实现：任一变化都同时作用（UI2-B 2.2）。
         self._search_input.textChanged.connect(self._apply_recent_filter)
         self._search_input.setVisible(False)
@@ -445,11 +372,13 @@ class EmptyState(QWidget):
         # UI2-B 2.2：类型筛选与已有搜索组合作用。
         self._type_combo = QComboBox(column)
         self._type_combo.setObjectName("recentTypeFilter")
-        self._type_combo.addItem("全部类型", "")
+        self._type_combo.addItem("全部类型  ▾", "")
         for type_key, label in (("requirement", "需求"), ("design", "设计"), ("general", "通用")):
-            self._type_combo.addItem(label, type_key)
+            self._type_combo.addItem(label + "  ▾", type_key)
         self._type_combo.setToolTip("按文档类型筛选最近项目（与搜索组合生效）")
         self._type_combo.currentIndexChanged.connect(self._on_type_filter_changed)
+        self._type_combo.setMaximumWidth(122)
+        self._type_combo.hide()
         recent_header.addWidget(self._type_combo)
 
         inner.addLayout(recent_header)
@@ -459,7 +388,6 @@ class EmptyState(QWidget):
         self._recent_layout.setContentsMargins(0, 0, 0, 0)
         self._recent_layout.setSpacing(8)
         inner.addWidget(self._recent_frame)
-        inner.addStretch(1)
         return column
 
     def _build_right_column(self) -> QWidget:
@@ -468,9 +396,13 @@ class EmptyState(QWidget):
         inner.setContentsMargins(0, 0, 0, 0)
         inner.setSpacing(12)
 
-        section = QLabel("工具", column)
-        section.setObjectName("sectionTitle")
+        section = QLabel("常用工具", column)
+        section.setObjectName("recentTitle")
+        section.setMinimumHeight(30)
         inner.addWidget(section)
+        self._tool_cards = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+        self._tool_cards.setSpacing(12)
+        inner.addLayout(self._tool_cards)
 
         # 互转卡（核心）：拖入时整卡高亮（QSS dragOver 态）。
         self._convert_card = _ClickableCard(column)
@@ -485,20 +417,26 @@ class EmptyState(QWidget):
         convert_head.setSpacing(10)
         convert_icon = QLabel("⇄", self._convert_card)
         convert_icon.setObjectName("convertCardIcon")
+        convert_icon.setFixedSize(42, 42)
+        convert_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         convert_head.addWidget(convert_icon)
         convert_title_box = QVBoxLayout()
         convert_title_box.setSpacing(2)
         self._convert_title = QLabel(CONVERT_CARD_TITLE, self._convert_card)
         self._convert_title.setObjectName("sectionTitle")
+        self._convert_title.setWordWrap(True)
         convert_title_box.addWidget(self._convert_title)
-        convert_sub = QLabel("多格式双向互转 · 批量处理", self._convert_card)
+        convert_sub = QLabel(CONVERT_CARD_BADGE, self._convert_card)
         convert_sub.setObjectName("homeMuted")
+        convert_sub.setWordWrap(True)
         convert_title_box.addWidget(convert_sub)
         convert_head.addLayout(convert_title_box, 1)
+        convert_head.addWidget(self._tool_button("打开互转", self._convert_card, self._handle_convert))
         convert_layout.addLayout(convert_head)
 
         self._convert_desc = QLabel(CONVERT_CARD_DESC, self._convert_card)
         self._convert_desc.setObjectName("homeMuted")
+        self._convert_desc.setWordWrap(True)
         convert_layout.addWidget(self._convert_desc)
         convert_layout.addSpacing(2)
 
@@ -514,15 +452,10 @@ class EmptyState(QWidget):
         for chip_text, fmt_key, tip in formats:
             pill = _ClickablePill(chip_text, tooltip=tip, parent=self._convert_card)
             pill.clicked.connect(lambda f=fmt_key: self._handle_convert(f))
-            chips.addWidget(pill)
-        chips.addStretch(1)
+            pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            chips.addWidget(pill, 1)
         convert_layout.addLayout(chips)
-        convert_layout.addStretch(1)
-
-        badge = QLabel(CONVERT_CARD_BADGE, self._convert_card)
-        badge.setObjectName("homeAccent")
-        convert_layout.addWidget(badge)
-        inner.addWidget(self._convert_card)
+        self._tool_cards.addWidget(self._convert_card, 1)
 
         # PDF 工具箱卡：可点击打开独立对话框，支持快捷工具直达胶囊
         self._pdf_card = _ClickableCard(column)
@@ -535,27 +468,26 @@ class EmptyState(QWidget):
 
         pdf_head = QHBoxLayout()
         pdf_head.setSpacing(10)
-        pdf_icon = QLabel("📑", self._pdf_card)
+        pdf_icon = QLabel("PDF", self._pdf_card)
         pdf_icon.setObjectName("pdfCardIcon")
+        pdf_icon.setFixedSize(42, 42)
+        pdf_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         pdf_head.addWidget(pdf_icon)
         pdf_title_box = QVBoxLayout()
         pdf_title_box.setSpacing(2)
         self._pdf_title = QLabel(PDF_TOOLBOX_CARD_TITLE, self._pdf_card)
         self._pdf_title.setObjectName("sectionTitle")
         pdf_title_box.addWidget(self._pdf_title)
-        pdf_sub = QLabel("页面管理 · 安全水印 · 优化压缩", self._pdf_card)
+        pdf_sub = QLabel(PDF_TOOLBOX_CARD_BADGE, self._pdf_card)
         pdf_sub.setObjectName("homeMuted")
         pdf_title_box.addWidget(pdf_sub)
         pdf_head.addLayout(pdf_title_box, 1)
+        pdf_head.addWidget(self._tool_button("全部工具", self._pdf_card, self._handle_pdf_toolbox))
         pdf_layout.addLayout(pdf_head)
-
-        self._pdf_desc = QLabel(PDF_TOOLBOX_CARD_DESC, self._pdf_card)
-        self._pdf_desc.setObjectName("homeMuted")
-        pdf_layout.addWidget(self._pdf_desc)
         pdf_layout.addSpacing(2)
 
         # 常用离线工具胶囊直达（保留既有文本满足测试断言）
-        chips_pdf = QHBoxLayout()
+        chips_pdf = QGridLayout()
         chips_pdf.setSpacing(6)
         pdf_tools = [
             ("合并", "merge", "快速打开：合并多个 PDF 文件"),
@@ -565,36 +497,42 @@ class EmptyState(QWidget):
             ("解密", "decrypt", "快速打开：移除已有保护密码"),
             ("压缩", "compress", "快速打开：优化降低 PDF 体积"),
             ("页码", "page_numbers", "快速打开：编排与插入页码"),
+            ("旋转", "rotate", "快速打开：旋转指定页面"),
         ]
-        for chip_text, tool_id, tip in pdf_tools:
+        for index, (chip_text, tool_id, tip) in enumerate(pdf_tools):
             pill = _ClickablePill(chip_text, tooltip=tip, parent=self._pdf_card)
             pill.clicked.connect(lambda t=tool_id: self._handle_pdf_toolbox(t))
-            chips_pdf.addWidget(pill)
-        chips_pdf.addStretch(1)
+            pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            chips_pdf.addWidget(pill, index // 4, index % 4)
         pdf_layout.addLayout(chips_pdf)
-        pdf_layout.addStretch(1)
-
-        badge = QLabel(PDF_TOOLBOX_CARD_BADGE, self._pdf_card)
-        badge.setObjectName("homeAccent")
-        pdf_layout.addWidget(badge)
         self._placeholder_card = self._pdf_card  # 向后兼容旧属性访问
-        inner.addWidget(self._pdf_card)
+        self._tool_cards.addWidget(self._pdf_card, 1)
 
         inner.addStretch(1)
         return column
+
+    @staticmethod
+    def _tool_button(title, card, callback) -> QPushButton:
+        button = QPushButton(title, card)
+        button.setObjectName("homeToolAction")
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.clicked.connect(lambda: callback())
+        return button
 
     def _build_footer(self) -> QHBoxLayout:
         footer = QHBoxLayout()
         footer.setSpacing(12)
         tip = QLabel(
-            "💡 提示：文件较多时可整个文件夹拖入；全能互转与 PDF 工具箱均为纯本地离线处理，数据零外传。",
+            "拖入 Word 或 Markdown 文件可新建项目",
             self._content_widget,
         )
+        self._drop_tip = tip
         tip.setObjectName("homeMuted")
         tip.setWordWrap(True)
         tip.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        footer.addWidget(tip, 1)
+        footer.addWidget(tip, 4)
 
+        footer.addStretch(1)
         help_link = _LinkLabel("使用说明", self._content_widget)
         help_link.clicked.connect(self._handle_show_help)
         footer.addWidget(help_link)
@@ -608,6 +546,9 @@ class EmptyState(QWidget):
         about_link = _LinkLabel("关于", self._content_widget)
         about_link.clicked.connect(self._handle_about)
         footer.addWidget(about_link)
+        self._version_badge = QLabel("v" + APP_VERSION, self._content_widget)
+        self._version_badge.setObjectName("homeMuted")
+        footer.addWidget(self._version_badge)
         return footer
 
     # --- 最近项目渲染与管理 ---
@@ -615,6 +556,7 @@ class EmptyState(QWidget):
     def set_recent_projects(self, entries: List[RecentEntry], enabled: bool = True) -> None:
         """渲染最近项目卡片；无条目时显示空态引导，两者互斥。"""
         self._all_recent_entries = list(entries or [])
+        self._drop_tip.setVisible(bool(entries))
         for card in self._recent_cards:
             card.deleteLater()
         self._recent_cards = []
@@ -632,6 +574,13 @@ class EmptyState(QWidget):
             self._search_input.setVisible(len(self._all_recent_entries) >= 3)
             self._search_input.clear()
 
+        # 最近项目减少时清掉隐藏的筛选条件，避免唯一一项也被过滤掉。
+        show_types = len({entry.document_type for entry in self._all_recent_entries[:10]}) > 1
+        self._type_combo.setVisible(show_types)
+        if not show_types:
+            self._type_filter = ""
+            self._type_combo.setCurrentIndex(0)
+
         if not entries:
             self._empty_box = QFrame(self._recent_frame)
             self._empty_box.setObjectName("recentEmptyBox")
@@ -641,10 +590,8 @@ class EmptyState(QWidget):
 
             title_row = QHBoxLayout()
             title_row.setSpacing(6)
-            icon = QLabel("📂", self._empty_box)
-            title = QLabel("暂无最近项目", self._empty_box)
+            title = QLabel("还没有打开过项目", self._empty_box)
             title.setObjectName("homeSubheading")
-            title_row.addWidget(icon)
             title_row.addWidget(title)
             title_row.addStretch(1)
             box_layout.addLayout(title_row)
@@ -684,31 +631,25 @@ class EmptyState(QWidget):
         card._entry_data = entry
 
         row = QHBoxLayout(card)
-        row.setContentsMargins(14, 10, 14, 10)
-        row.setSpacing(8)
+        row.setContentsMargins(16, 12, 12, 12)
+        row.setSpacing(14)
 
-        file_icon = QLabel("📄", card)
+        file_icon = QLabel(_type_badge_label(entry.document_type) or "文档", card)
+        file_icon.setProperty("docType", entry.document_type)
+        file_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        file_icon.setMinimumSize(44, 42)
         file_icon.setObjectName("recentFileIcon")
         row.addWidget(file_icon)
 
         column = QVBoxLayout()
         column.setSpacing(2)
-        name = QLabel(entry.document_name or entry.name, card)
-        name.setObjectName("homeSubheading")
-        name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        name.setMinimumWidth(60)
+        name = _RecentLabel(entry.document_name or entry.name, card)
+        name.setObjectName("projectName")
         column.addWidget(name)
 
-        # 卡片只显示名称、类型、最近打开时间与当前位置（目录名）；
-        # 技术指纹与完整路径进入提示/右键，不在卡片里堆叠。
         meta = _format_last_opened(entry.last_opened)
-        location = Path(entry.path).name or entry.path
-        meta_text = "{0}   ·   {1}".format(meta, location) if meta else location
-        meta_label = QLabel(meta_text, card)
+        meta_label = _RecentLabel(entry.path, card)
         meta_label.setObjectName("homeMuted")
-        meta_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        meta_label.setMinimumWidth(60)
-        meta_label.setToolTip("完整路径：{0}".format(entry.path))
         column.addWidget(meta_label)
         row.addLayout(column, 1)
 
@@ -716,7 +657,7 @@ class EmptyState(QWidget):
         exists = Path(entry.path).is_dir()
         if not exists:
             card.setToolTip(
-                "项目目录已移动或删除：{0}\n点击 🔍 可重新定位，点击 ✕ 可从列表移除".format(entry.path)
+                "项目目录已移动或删除：{0}\n点击行尾菜单重新定位或移除".format(entry.path)
             )
             invalid_pill = _make_pill("路径失效", muted=True, parent=card)
             invalid_pill.setProperty("pillTone", "warning")
@@ -725,15 +666,19 @@ class EmptyState(QWidget):
         else:
             card.setToolTip(entry.path)
 
-        badge_text = _type_badge_label(entry.document_type)
-        if badge_text:
-            row.addWidget(_make_pill(badge_text, muted=True, parent=card))
+        if entry.pinned:
+            pinned = QLabel("已固定", card)
+            pinned.setObjectName("homeAccent")
+            row.addWidget(pinned)
+        if meta:
+            opened = QLabel(meta, card)
+            opened.setObjectName("homeMuted")
+            row.addWidget(opened)
 
         # 固定/取消固定（UI2-B 2.2）：只改个人记录，不移动/删除工程。
-        pin_btn = QPushButton("📌" if entry.pinned else "☆", card)
+        pin_btn = QPushButton("已固定" if entry.pinned else "固定", card)
         pin_btn.setProperty("recentAction", "pin")
         pin_btn.setObjectName("recentPinBtn")
-        pin_btn.setText("已固定" if entry.pinned else "固定")
         pin_btn.setToolTip(
             "取消固定（仅修改个人最近记录）" if entry.pinned
             else "固定到列表顶部（仅修改个人最近记录，不影响工程）"
@@ -780,9 +725,18 @@ class EmptyState(QWidget):
         remove_btn.clicked.connect(lambda _=False, p=entry.path: self._handle_remove_recent(p))
         row.addWidget(remove_btn)
 
-        hint = QLabel("打开 →", card)
-        hint.setObjectName("homeAccent")
-        row.addWidget(hint)
+        from PySide6.QtWidgets import QMenu
+        more = QPushButton("⋯", card)
+        more.setObjectName("projectMore")
+        more.setAccessibleName("项目操作")
+        menu = QMenu(more)
+        for button, caption in ((pin_btn, "取消固定" if entry.pinned else "固定"),
+                                (locate_btn, locate_btn.text()), (copy_btn, "复制路径"),
+                                (remove_btn, "从列表移除")):
+            button.hide()
+            menu.addAction(caption, button.click)
+        more.setMenu(menu)
+        row.addWidget(more)
         return card
 
     def _on_type_filter_changed(self, _index: int) -> None:
@@ -973,6 +927,7 @@ class EmptyState(QWidget):
         if self._drag_over == active:
             return
         self._drag_over = active
+        self._intake_drop_hint.setVisible(active)
         for card in (self._intake_card, self._convert_card):
             card.setProperty("dragOver", "true" if active else "false")
             self._reposition_widget(card)
@@ -1001,7 +956,7 @@ class EmptyState(QWidget):
             except Exception:  # noqa: BLE001 - 桩事件没有真实坐标
                 point = None
         if point is not None:
-            inside_intake = self._contains_global(self._intake_card, point)
+            inside_intake = self._contains_global(self._intake_card, point) or self._contains_global(self._header, point)
             inside_convert = self._contains_global(self._convert_card, point)
             # 窄窗口响应式布局下两区上下相邻且可能重叠：重叠处按文档流顺序
             # 取更靠上的那个区，绝大多数布局下两者互斥、判定唯一。
@@ -1030,6 +985,7 @@ class EmptyState(QWidget):
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event) -> None:  # noqa: N802
+        zone = self.drop_zone_for(event)
         self.set_drag_over(False)
         paths = [
             Path(url.toLocalFile())
@@ -1038,7 +994,7 @@ class EmptyState(QWidget):
         ]
         if not paths:
             return
-        if self.drop_zone_for(event) == DROP_ZONE_INTAKE and self._on_drop_intake is not None:
+        if zone == DROP_ZONE_INTAKE and self._on_drop_intake is not None:
             event.acceptProposedAction()
             self._on_drop_intake(paths)
             return
@@ -1089,21 +1045,32 @@ class EmptyState(QWidget):
     def _handle_command_palette(self) -> None:
         if self._on_command_palette is not None:
             self._on_command_palette()
+
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._apply_responsive_layout(event.size().width())
 
     def _apply_responsive_layout(self, width: int) -> None:
         """根据当前宽度响应式自适应单栏/双栏与边距。"""
-        if hasattr(self, "_body_layout") and self._body_layout is not None:
-            if width < 768:
-                self._body_layout.setDirection(QBoxLayout.Direction.TopToBottom)
-                if hasattr(self, "_content_layout") and self._content_layout is not None:
-                    self._content_layout.setContentsMargins(18, 16, 18, 16)
-            else:
-                self._body_layout.setDirection(QBoxLayout.Direction.LeftToRight)
-                if hasattr(self, "_content_layout") and self._content_layout is not None:
-                    self._content_layout.setContentsMargins(40, 24, 40, 20)
+        if not hasattr(self, "_body_layout"):
+            return
+        narrow = width < 840
+        if getattr(self, "_narrow", None) != narrow:
+            self._narrow = narrow
+            insets = (12, 12, 12, 12) if narrow else (24, 20, 24, 20)
+            self._header.layout().setContentsMargins(*insets)
+            edge = 56 if narrow else 86
+            self._logo.setPixmap(QIcon(resource_path("app.ico")).pixmap(edge, edge))
+        # 窄窗把工具移到项目列表上方，避免最近项目较多时找不到工具。
+        if self._body_layout.indexOf(self._tools_column) != (0 if narrow else 1):
+            self._body_layout.removeWidget(self._tools_column)
+            self._body_layout.insertWidget(0 if narrow else 1, self._tools_column, 4, Qt.AlignmentFlag.AlignTop)
+        self._body_layout.setDirection(QBoxLayout.Direction.TopToBottom if narrow else QBoxLayout.Direction.LeftToRight)
+        paired = 680 <= width < 840
+        self._tool_cards.setDirection(QBoxLayout.Direction.LeftToRight if paired else QBoxLayout.Direction.TopToBottom)
+        inset = max(18 if narrow else 28, (width - 1080) // 2)
+        top = min(88, max(18, (self.height() - 560) // 4))
+        self._content_layout.setContentsMargins(inset, top, inset, 20)
 
     def set_returning_user_mode(self, has_recent: bool) -> None:
         """V3.0.6：存在最近项目时默认折叠顶部教学横幅，释放首屏空间。"""

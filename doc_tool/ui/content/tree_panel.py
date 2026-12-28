@@ -17,10 +17,11 @@ import json
 from typing import Callable, Dict, List, Optional
 
 from PySide6.QtCore import QAbstractItemModel, QByteArray, QMimeData, QModelIndex, Qt
-from PySide6.QtGui import QAction, QCursor, QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QAction, QCursor, QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
+    QLabel,
     QLineEdit,
     QMenu,
     QMessageBox,
@@ -37,7 +38,7 @@ from doc_tool.application.content.tree import (
 )
 
 
-_STATUS_COLORS = {"added": "#1a9c5b", "modified": "#c98a12"}
+_STATUS_COLORS = {"added": "#1a9c5b", "modified": "#c98a12", "deleted": "#ba4545"}
 
 
 @lru_cache(maxsize=None)
@@ -78,8 +79,12 @@ class ChapterTreeModel(QAbstractItemModel):
             item.node_id: item for item in self._items
         }
         self._children: Dict[str, List[str]] = defaultdict(list)
+        self._rows: Dict[str, int] = {}
         for item in self._items:
-            self._children[item.parent_id or self._ROOT].append(item.node_id)
+            siblings = self._children[item.parent_id or self._ROOT]
+            self._rows[item.node_id] = len(siblings)
+            siblings.append(item.node_id)
+        self._marked_dirs = self._status_dirs()
         self._root = self._ROOT
         self.endResetModel()
 
@@ -103,17 +108,7 @@ class ChapterTreeModel(QAbstractItemModel):
         if item is None or item.parent_id is None:
             return QModelIndex()
         parent_id = item.parent_id
-        parent_item = self._by_id.get(parent_id)
-        if parent_item is None:
-            return QModelIndex()
-        # 父节点为顶层类型节点（其 parent_id 为 None）时，其所在行位于根下。
-        grand_id = parent_item.parent_id or self._ROOT
-        siblings = self._children.get(grand_id, [])
-        try:
-            row = siblings.index(parent_id)
-        except ValueError:
-            return QModelIndex()
-        return self.createIndex(row, 0, parent_id)
+        return self.index_for_id(parent_id)
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         parent_id = self._node_id(parent)
@@ -131,9 +126,12 @@ class ChapterTreeModel(QAbstractItemModel):
             return None
         if role == Qt.ItemDataRole.DisplayRole:
             if item.is_file:
+                name = Path(item.rel_path)
+                title = (name.parent.name or "概述") if name.stem == "_index" else name.stem
+                if self._status.get(item.rel_path) == "deleted":
+                    title += "（已删除）"
                 cnt = self._comment_counts.get(item.rel_path, 0)
-                if cnt > 0:
-                    return f"{item.text}  💬 {cnt}"
+                return f"{title}  💬 {cnt}" if cnt else title
             return item.text
         if role == Qt.ItemDataRole.ToolTipRole:
             if item.is_file:
@@ -143,11 +141,14 @@ class ChapterTreeModel(QAbstractItemModel):
             return item.rel_path if item.is_file else item.text
         if role == Qt.ItemDataRole.UserRole:
             return item.rel_path if item.is_file else None
-        if role == Qt.ItemDataRole.DecorationRole:
-            if item.is_file:
-                state = self._status.get(item.rel_path)
-                if state in ("added", "modified"):
-                    return status_icon(state)
+        if role == Qt.ItemDataRole.FontRole and item.node_id in self._marked_dirs:
+            font = QFont()
+            font.setBold(True)
+            return font
+        if role == Qt.ItemDataRole.DecorationRole and item.is_file:
+            state = self._status.get(item.rel_path)
+            if state in ("added", "modified", "deleted"):
+                return status_icon(state)
             return None
         return None
 
@@ -213,32 +214,33 @@ class ChapterTreeModel(QAbstractItemModel):
         return list(self._items)
 
     def index_for_id(self, node_id: str) -> QModelIndex:
-        """按 node_id 深度优先构造模型索引；不存在返回无效索引。"""
-        return self._find_index(QModelIndex(), node_id)
+        item = self._by_id.get(node_id)
+        if item is None:
+            return QModelIndex()
+        # internalPointer 必须使用模型持有的字符串，不能引用调用方传入的临时对象。
+        return self.createIndex(self._rows[node_id], 0, item.node_id)
 
-    def _find_index(self, parent: QModelIndex, node_id: str) -> QModelIndex:
-        parent_id = self._node_id(parent)
-        for row, child_id in enumerate(self._children.get(parent_id, [])):
-            index = self.createIndex(row, 0, child_id)
-            if child_id == node_id:
-                return index
-            if self.rowCount(index) > 0:
-                found = self._find_index(index, node_id)
-                if found.isValid():
-                    return found
-        return QModelIndex()
+    def _status_dirs(self) -> set[str]:
+        marked = set()
+        for path in self._status:
+            item = self._by_id.get(path)
+            while item and item.parent_id and item.parent_id not in marked:
+                marked.add(item.parent_id)
+                item = self._by_id.get(item.parent_id)
+        return marked
 
     def set_comment_counts(self, counts: Dict[str, int]) -> None:
         """更新章节未解决评审批注计数并增量重绘（不折叠展开）。"""
+        previous = self._comment_counts
         self._comment_counts = {
             str(k).replace("\\", "/"): int(v)
             for k, v in (counts or {}).items()
             if int(v) > 0
         }
-        for item in self._items:
-            if not item.is_file:
+        for path in previous.keys() | self._comment_counts.keys():
+            if previous.get(path) == self._comment_counts.get(path):
                 continue
-            index = self.index_for_id(item.node_id)
+            index = self.index_for_id(path)
             if index.isValid():
                 self.dataChanged.emit(
                     index, index, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole]
@@ -246,14 +248,18 @@ class ChapterTreeModel(QAbstractItemModel):
 
     def set_status(self, status: Dict[str, str]) -> None:
         """更新徽标状态并重绘受影响文件节点（不重置模型/不折叠展开）。"""
+        if self._status == status:
+            return
+        changed = {path for path in self._status.keys() | status.keys()
+                   if self._status.get(path) != status.get(path)}
         self._status = dict(status)
-        for item in self._items:
-            if not item.is_file:
-                continue
-            index = self.index_for_id(item.node_id)
+        previous_dirs = self._marked_dirs
+        self._marked_dirs = self._status_dirs()
+        for node_id in changed | (previous_dirs ^ self._marked_dirs):
+            index = self.index_for_id(node_id)
             if index.isValid():
                 self.dataChanged.emit(
-                    index, index, [Qt.ItemDataRole.DecorationRole]
+                    index, index, [Qt.ItemDataRole.DecorationRole, Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.FontRole]
                 )
 
 
@@ -335,8 +341,8 @@ class ChapterTree(QWidget):
         self._model = ChapterTreeModel([], self, on_drop=self._handle_drop)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
-        layout.setSpacing(4)
+        layout.setContentsMargins(8, 6, 8, 8)
+        layout.setSpacing(8)
 
         toolbar = QHBoxLayout()
         toolbar.setContentsMargins(0, 0, 0, 0)
@@ -354,11 +360,18 @@ class ChapterTree(QWidget):
         self._only_changed_btn.setCheckable(True)
         self._only_changed_btn.setToolTip("仅展示有改动的章节与包含改动章节的父目录")
         self._only_changed_btn.toggled.connect(self._on_only_changed_toggled)
-        toolbar.addWidget(self._only_changed_btn)
-
+        self._only_changed_btn.setObjectName("chapterFilter")
+        self._only_changed_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._chapter_count = QLabel(self)
+        self._chapter_count.setObjectName("statusMuted")
+        toolbar.addWidget(self._chapter_count)
         toolbar.addStretch(1)
+        toolbar.addWidget(self._only_changed_btn)
         self._clear_btn = QPushButton("清除标记", self)
+        self._clear_btn.setObjectName("clearMarkers")
         self._clear_btn.setProperty("btnRole", "compact")
+        self._clear_btn.setToolTip("将当前章节内容设为本地比较基线，需确认")
+        self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._clear_btn.clicked.connect(
             lambda: self._on_clear_markers and self._on_clear_markers()
         )
@@ -368,15 +381,29 @@ class ChapterTree(QWidget):
         self._refresh_btn.setProperty("btnRole", "compact")
         self._refresh_btn.clicked.connect(self._on_refresh_click)
         toolbar.addWidget(self._refresh_btn)
-        layout.addLayout(toolbar)
-
+        more = QPushButton("…", self)
+        more.setAccessibleName("目录操作")
+        more.setObjectName("treeMenu")
+        self.operations_menu = menu = QMenu(more)
+        for button in (expand_btn, collapse_btn, self._refresh_btn):
+            button.hide()
+            menu.addAction(button.text(), button.click)
+        more.setMenu(menu)
         self._filter_entry = QLineEdit(self)
-        self._filter_entry.setPlaceholderText("筛选章节或文件名…")
+        self._filter_entry.setObjectName("chapterSearch")
+        self._filter_entry.setPlaceholderText("搜索章节…")
         self._filter_entry.setClearButtonEnabled(True)
         self._filter_entry.textChanged.connect(self._apply_filter)
-        layout.addWidget(self._filter_entry)
+        search = QHBoxLayout()
+        search.addWidget(self._filter_entry)
+        search.addWidget(more)
+        layout.addLayout(search)
+        layout.addLayout(toolbar)
 
         self._tree = _ChapterTreeView(self)
+        self._tree.setObjectName("readerTree")
+        self._tree.setUniformRowHeights(True)
+        self._tree.setIndentation(15)
         self._tree._on_key = self._handle_tree_key
         self._tree.setModel(self._model)
         self._tree.setHeaderHidden(True)
@@ -397,7 +424,7 @@ class ChapterTree(QWidget):
     # --- 数据 ---
 
     def set_items(self, items: List[TreeItem]) -> None:
-        """重建树内容，并展开全部目录节点，打开即可看到完整章节层级。"""
+        """更新目录，筛选时展开命中章节的祖先节点。"""
         self._items = list(items)
         self._apply_filter(self._filter_entry.text())
 
@@ -410,9 +437,12 @@ class ChapterTree(QWidget):
             only_changed=only_changed,
             status_map=self._status_map,
         )
+        total = sum(item.is_file for item in self._items)
+        visible = sum(item.is_file for item in self._visible_items)
+        self._chapter_count.setText(f"{visible} / {total} 章" if query or only_changed else f"共 {total} 章")
         self._model.set_items(self._visible_items, status=self._status_map)
         for item in self._visible_items:
-            if not item.is_file:
+            if not item.is_file and (query or only_changed):
                 index = self._index_for(item.node_id)
                 if index.isValid():
                     self._tree.expand(index)
@@ -428,6 +458,9 @@ class ChapterTree(QWidget):
 
     def set_status(self, status: Dict[str, str]) -> None:
         """增量更新徽标状态（不重建模型/不折叠展开），仅重绘受影响节点。"""
+        if self._only_changed_btn.isChecked() and self._status_map != status:
+            self.set_status_map(status)
+            return
         self._status_map = dict(status)
         self._model.set_status(status)
 
@@ -521,17 +554,7 @@ class ChapterTree(QWidget):
     # --- 定位联动 ---
 
     def _index_for(self, node_id: str) -> QModelIndex:
-        """按 node_id 查找模型索引（递归）。"""
-        stack = [QModelIndex()]
-        while stack:
-            parent = stack.pop()
-            for row in range(self._model.rowCount(parent)):
-                index = self._model.index(row, 0, parent)
-                if index.internalPointer() == node_id:
-                    return index
-                if self._model.hasChildren(index):
-                    stack.append(index)
-        return QModelIndex()
+        return self._model.index_for_id(node_id)
 
     def _ancestor_ids(self, node_id: str) -> List[str]:
         chain: List[str] = []

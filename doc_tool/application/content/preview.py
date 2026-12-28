@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 
 # 表格指令注释（如 <!-- TBL:style=... -->），预览时跳过。
-_HTML_COMMENT_RE = re.compile(r"^\s*<!--")
+_HTML_COMMENT_RE = re.compile(r"^\s*<!--(?:(?!-->).)*-->\s*$")
 # 空段落标记（构建链路插入），预览时跳过。
 _EMPTY_PAR_RE = re.compile(r"^\s*<EMPTY_PAR/>\s*$")
 # 标题。
@@ -399,7 +399,7 @@ def render_preview_blocks(
             )
             continue
         if stripped.startswith("|"):
-            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            cells = [cell.strip().replace(r"\|", "|") for cell in re.split(r"(?<!\\)\|", stripped.strip("|"))]
             if registry is not None:
                 cells = [resolve(cell) for cell in cells]
             table_rows.append(cells)
@@ -453,7 +453,7 @@ def normalize_markdown_for_preview(md_text: str) -> str:
             if m:
                 in_fence = True
                 fence_char = stripped[0]
-                fence_len = len(stripped.split()[0])
+                fence_len = m.end()
                 result_lines.append(line)
                 continue
         else:
@@ -525,7 +525,16 @@ def render_markdown_html(
 
             # 预览与出稿共用同一题注注册表：歧义/缺失保留可读占位。
             text = resolve_inline_references(text, registry)
-        escaped = html.escape(text, quote=True).replace("&lt;br&gt;", "<br/>")
+        code_spans = []
+
+        def capture_code(match: re.Match) -> str:
+            code_spans.append(html.escape(match.group(2)))
+            return "\x00DOC_TOOL_CODE_{0}\x00".format(len(code_spans) - 1)
+
+        text = re.sub(r"(`+)(.+?)\1", capture_code, text)
+        text = re.sub(r"(?<!\\)<!--.*?-->", "", text)
+        escaped = re.sub(r"(?<!\\)&lt;br\s*/?&gt;", "<br/>", html.escape(text), flags=re.I)
+        escaped = escaped.replace(r"\&lt;", "&lt;")
 
         def image(match: re.Match) -> str:
             alt, path = match.groups()
@@ -544,13 +553,6 @@ def render_markdown_html(
 
         escaped = _IMAGE_INLINE_RE.sub(image, escaped)
         escaped = _LINK_INLINE_RE.sub(link, escaped)
-        code_spans: List[str] = []
-
-        def capture_code(match: re.Match) -> str:
-            code_spans.append(match.group(1))
-            return "\x00DOC_TOOL_CODE_{0}\x00".format(len(code_spans) - 1)
-
-        escaped = _CODE_INLINE_RE.sub(capture_code, escaped)
         escaped = _BOLD_INLINE_RE.sub(r"<b>\1</b>", escaped)
         escaped = _EMPHASIS_INLINE_RE.sub(r"<i>\1</i>", escaped)
         for index, span in enumerate(code_spans):
@@ -708,9 +710,31 @@ def render_markdown_html(
         code_language = ""
         code_start_line = 0
 
-    for source_line, raw_line in enumerate(md_text.splitlines(), start=1):
-        # 构建占位符行跳过（不渲染），但源行号继续累计。
-        if _EMPTY_PAR_RE.match(raw_line):
+    lines = md_text.splitlines()
+    delimiter = ""
+    for source_line, raw_line in enumerate(lines, start=1):
+        if in_code:
+            if re.fullmatch(re.escape(delimiter) + delimiter[0] + r"*", raw_line.strip()):
+                flush_code()
+                in_code = False
+            else:
+                code_lines.append(raw_line)
+            continue
+        if raw_line.startswith(("    ", "\t")) and not _UNORDERED_LIST_RE.match(raw_line.strip()) and not _ORDERED_LIST_RE.match(raw_line.strip()):
+            flush_table()
+            flush_list()
+            flush_quote()
+            parts.append('<pre><a name="line-{}"></a>{}</pre>'.format(source_line, html.escape(raw_line)))
+            continue
+        if _EMPTY_PAR_RE.match(raw_line) or _HTML_COMMENT_RE.match(raw_line):
+            flush_table()
+            flush_list()
+            flush_quote()
+            if re.match(r"\s*<!--\s*TABLE:", raw_line) and not re.match(
+                r"\s*<!--\s*TABLE_PROXY_BEGIN\s*-->\s*\|.*\n\s*\|\s*:?-",
+                "\n".join(lines[source_line:source_line + 9]),
+            ):
+                parts.append('<p><a name="line-{}"></a>复杂表格，请查看 Word</p>'.format(source_line))
             continue
         # 移除项目图片尺寸后缀（内外部形式），使 Qt 图片渲染不残留 =WxH。
         processed = _IMAGE_SIZE_SUFFIX_RE.sub(r"\1\2", raw_line)
@@ -721,23 +745,15 @@ def render_markdown_html(
             flush_table()
             flush_list()
             flush_quote()
-            if in_code:
-                flush_code()
-                in_code = False
-            else:
-                in_code = True
-                code_language = stripped[fence.end():].strip().lower()
-                code_start_line = source_line
-            continue
-        if in_code:
-            code_lines.append(raw_line)
-            continue
-        if _HTML_COMMENT_RE.match(raw_line):
+            in_code = True
+            delimiter = fence.group()
+            code_language = stripped[fence.end():].strip().lower()
+            code_start_line = source_line
             continue
         if stripped.startswith("|"):
             flush_list()
             flush_quote()
-            table_rows.append([cell.strip() for cell in stripped.strip("|").split("|")])
+            table_rows.append([cell.strip().replace(r"\|", "|") for cell in re.split(r"(?<!\\)\|", stripped.strip("|"))])
             continue
         flush_table()
         if not stripped:

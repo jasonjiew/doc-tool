@@ -180,6 +180,15 @@ class ContentSnapshot:
             except OSError:
                 continue
 
+    def verified_content(self, rel_path: str) -> str:
+        """自动补拷的当前文件不能充当历史原文。"""
+        path = self._content_copy_path(rel_path).resolve()
+        path.relative_to(self._content_dir.resolve())
+        data = path.read_bytes()
+        if hashlib.sha1(data).hexdigest() != self._entries[rel_path].sha1:
+            raise ValueError("基线副本与记录不符")
+        return data.decode("utf-8-sig").replace("\r\n", "\n")
+
     def content_of(self, rel_path: str) -> Optional[str]:
         """读基线内容副本；缺失（升级前项目或复制失败）返回 None。"""
         try:

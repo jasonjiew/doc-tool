@@ -35,6 +35,9 @@ SECTION_ORDER: Tuple[str, ...] = ("应用", "系统", "Python", "Qt/PySide6", "O
 #: 与 preview_diagnostic 保持一致的必需离线资源。
 _PREVIEW_RESOURCES: Tuple[str, ...] = (
     "preview.html",
+    "reading.js",
+    "reading.css",
+    "review_web.html",
     "markdown-it.min.js",
     "mermaid.min.js",
 )
