@@ -86,7 +86,7 @@ class PreviewImageAndMermaidDialogRegressionTests(unittest.TestCase):
         cls.browser.cleanup()
         shutil.rmtree(cls.temp_dir, ignore_errors=True)
 
-    def _eval_js(self, script: str):
+    def _eval_js_on(self, browser, script: str, timeout_ms: int = 5000):
         result = None
         loop = QEventLoop()
 
@@ -95,10 +95,13 @@ class PreviewImageAndMermaidDialogRegressionTests(unittest.TestCase):
             result = val
             loop.quit()
 
-        self.browser.page().runJavaScript(script, cb)
-        QTimer.singleShot(4000, loop.quit)
+        browser.page().runJavaScript(script, cb)
+        QTimer.singleShot(timeout_ms, loop.quit)
         loop.exec()
         return result
+
+    def _eval_js(self, script: str):
+        return self._eval_js_on(self.browser, script, timeout_ms=4000)
 
     def _render_md(self, md_text: str, base_url: str = ""):
         self.browser.set_markdown(md_text, base_url)
@@ -393,12 +396,12 @@ graph TD
         browser.show()
         self.app.processEvents()
 
+        if not getattr(browser, "_page_ready", False):
+            init_loop = QEventLoop()
+            browser.loadFinished.connect(lambda _ok: init_loop.quit())
+            QTimer.singleShot(8000, init_loop.quit)
+            init_loop.exec()
         browser.set_markdown(markdown_sample)
-
-        # 等待页面与 Mermaid 异步渲染
-        loop = QEventLoop()
-        QTimer.singleShot(2200, loop.quit)
-        loop.exec()
 
         # 1. 验证原图已渲染且包含完整中文节点与连线标签
         check_js = """
@@ -420,16 +423,20 @@ graph TD
             });
         })()
         """
-        res_box = [None]
-        def on_checked(val):
-            res_box[0] = json.loads(val)
-        browser.page().runJavaScript(check_js, on_checked)
-        
-        loop = QEventLoop()
-        QTimer.singleShot(200, loop.quit)
-        loop.exec()
-
-        init_data = res_box[0]
+        import time as _time
+        init_data = None
+        deadline = _time.monotonic() + 10.0
+        while _time.monotonic() < deadline:
+            raw = self._eval_js_on(browser, check_js, timeout_ms=5000)
+            if isinstance(raw, str) and raw:
+                candidate = json.loads(raw)
+                if candidate.get("ok"):
+                    init_data = candidate
+                    break
+                init_data = candidate
+            pause = QEventLoop()
+            QTimer.singleShot(150, pause.quit)
+            pause.exec()
         self.assertIsNotNone(init_data)
         self.assertTrue(init_data.get("ok"))
         self.assertIn("用户提交需求文档", init_data["texts"])
@@ -461,13 +468,8 @@ graph TD
             });
         })()
         """
-        res_box[0] = None
-        browser.page().runJavaScript(open_js, on_checked)
-        loop = QEventLoop()
-        QTimer.singleShot(200, loop.quit)
-        loop.exec()
-
-        modal_data = res_box[0]
+        raw_modal = self._eval_js_on(browser, open_js, timeout_ms=5000)
+        modal_data = json.loads(raw_modal) if isinstance(raw_modal, str) and raw_modal else None
         self.assertIsNotNone(modal_data)
         self.assertEqual(modal_data["overlayDisplay"], "flex", "大图遮罩弹层未成功以 flex 显示")
         self.assertTrue(modal_data["hasModalSvg"])
@@ -491,13 +493,9 @@ graph TD
             return JSON.stringify({ z100: z100, t100: t100, zIn: zIn });
         })()
         """
-        res_box[0] = None
-        browser.page().runJavaScript(inter_js, on_checked)
-        loop = QEventLoop()
-        QTimer.singleShot(200, loop.quit)
-        loop.exec()
-
-        inter_data = res_box[0]
+        raw_inter = self._eval_js_on(browser, inter_js, timeout_ms=5000)
+        inter_data = json.loads(raw_inter) if isinstance(raw_inter, str) and raw_inter else None
+        self.assertIsNotNone(inter_data)
         self.assertEqual(inter_data["z100"], "100%")
         self.assertIn("scale(1)", inter_data["t100"])
 
@@ -508,12 +506,15 @@ graph TD
             return true;
         })()
         """
-        browser.page().runJavaScript(copy_js)
-        loop = QEventLoop()
-        QTimer.singleShot(1000, loop.quit)
-        loop.exec()
-
+        QApplication.clipboard().clear()
+        self._eval_js_on(browser, copy_js, timeout_ms=5000)
         clip_img = QApplication.clipboard().image()
+        clip_deadline = _time.monotonic() + 5.0
+        while clip_img.isNull() and _time.monotonic() < clip_deadline:
+            pause = QEventLoop()
+            QTimer.singleShot(100, pause.quit)
+            pause.exec()
+            clip_img = QApplication.clipboard().image()
         self.assertFalse(clip_img.isNull(), "复制图片后剪贴板为空")
         # 宽图自然宽度约为 2000px，2x 导出后应在 2000px 以上
         self.assertGreater(clip_img.width(), 800, "导出的图片并非完整图而是局部视口")
@@ -541,13 +542,9 @@ graph TD
             });
         })()
         """
-        res_box[0] = None
-        browser.page().runJavaScript(close_js, on_checked)
-        loop = QEventLoop()
-        QTimer.singleShot(200, loop.quit)
-        loop.exec()
-
-        close_data = res_box[0]
+        raw_close = self._eval_js_on(browser, close_js, timeout_ms=5000)
+        close_data = json.loads(raw_close) if isinstance(raw_close, str) and raw_close else None
+        self.assertIsNotNone(close_data)
         self.assertEqual(close_data["overlayDisplay"], "none", "Esc 关闭后遮罩弹层未隐藏")
         self.assertTrue(close_data["hasSvg0"], "图表 SVG 未还原到原卡片视口")
         self.assertTrue(close_data["placeholderRemoved"], "卡片内占位符未清理")
