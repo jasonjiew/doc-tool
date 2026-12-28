@@ -289,6 +289,9 @@ class GeometryEvidenceTests(unittest.TestCase):
         for width, height in WINDOW_SIZES:
             self.window.resize(width, height)
             self._open(width, height)
+            self.assertEqual(self.window._content_workspace.current_editor().view_mode(), "read")
+            self.window._set_view_mode("write")
+            self._app.processEvents()
             for dark in (False, True):
                 apply_theme(self._app, dark=dark)
                 self.window._task_dock.set_dark(dark)
