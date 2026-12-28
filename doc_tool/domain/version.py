@@ -14,7 +14,8 @@ from functools import lru_cache
 from typing import Dict
 
 
-# 应用语义版本：3.0.8 文档改动直接审查（桌面与网页同源快照及离线阅读规则）、
+# 应用语义版本：3.0.9 修复主窗口会话持久化/主题切换防护与后台基线/首页回归测试断言，恢复双端发布流水线全绿。
+# 3.0.8 文档改动直接审查（桌面与网页同源快照及离线阅读规则）、
 # Word 文档域保真、发布门禁与多窗口并发稳定性修复。
 # 3.0.7 跨模板导出样式/编号保真、独立 _index.md 与属性同步一致、
 # Markdown UTF-8 BOM 兼容，以及 Word COM 探测韧性与退出防护。
@@ -70,7 +71,7 @@ from typing import Dict
 # 1.4.0 为修订记录以 _revision_record.md 为唯一维护点，并修复修订表
 # 回填、排版与换行；1.3.0 的 mermaid 官方网页渲染后端已撤销（ad5c1fd），未发布；
 # 1.2.0 为多窗口、版本控制变更、mermaid-cli 渲染与机器可读 CLI 发布。
-APP_VERSION = "3.0.8"
+APP_VERSION = "3.0.9"
 
 # 项目清单 ``project.yml`` 的模式版本。每次不兼容变更必须 +1 并实现迁移。
 # v2（V2.8）新增可选 ``documentKind`` / ``chapters`` / ``variables`` / ``standardPack``；

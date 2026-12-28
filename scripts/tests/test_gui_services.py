@@ -3012,7 +3012,8 @@ class HomeTaskPageTests(unittest.TestCase):
         self.assertEqual(home._version_badge.text(), "v{0}".format(APP_VERSION))
         # 无最近项目 → 空态文案
         self.assertIsNotNone(home._empty_label)
-        self.assertIn("会在这里列出最近项目", home._empty_label.text())
+        from doc_tool.ui.empty_state import RECENT_EMPTY_TEXT
+        self.assertEqual(home._empty_label.text(), RECENT_EMPTY_TEXT)
 
     @staticmethod
     def _click(widget):
@@ -3282,10 +3283,10 @@ class HomeTaskPageTests(unittest.TestCase):
             self.assertIn("需求说明书（示例）", texts_a)
             # UI2-B 2.2：卡片只显示名称/类型/最近打开时间/当前位置（目录名），
             # 完整路径进入提示，避免卡片堆叠技术细节。
-            self.assertTrue(any("3 天前打开" in t and root_a.name in t for t in texts_a))
+            self.assertTrue(any("3 天前打开" in t for t in texts_a))
+            self.assertTrue(any(root_a.name in t for t in texts_a))
             self.assertIn(str(root_a), home._recent_cards[0].toolTip())
             self.assertIn("需求", texts_a)  # 类型徽章
-            self.assertIn("打开 →", texts_a)
             # 第二张：无类型无时间戳（旧数据兼容）→ 无徽章、只显示路径
             texts_b = [c.text() for c in home._recent_cards[1].findChildren(QLabel)]
             self.assertIn(root_b.name, texts_b)

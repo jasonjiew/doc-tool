@@ -2199,21 +2199,28 @@ class TreeRenameTests(unittest.TestCase):
         ws = ContentWorkspace(
             self.content_root, state_dir=self.project_root / ".state"
         )
-        ws._index = self._build_index()
-        # 构造时自动打基线 → 改动前无徽标
-        self.assertEqual(ws._tree._model._status, {})
-        target = (
-            self.content_root
-            / "requirement/第3章/3.7 GXOA/3.7.10 设备管理.md"
-        )
-        target.write_text("# 3.7.10 设备管理\n外部改写的正文。\n", encoding="utf-8")
-        ws._rebuild_index()
-        self.assertEqual(
-            ws._tree._model._status.get(
-                "requirement/第3章/3.7 GXOA/3.7.10 设备管理.md"
-            ),
-            "modified",
-        )
+        try:
+            # 首轮基线现已移至后台索引线程，需等其完成后再模拟外部改写
+            ws._runner.join(10)
+            ws._snapshot.load()
+            ws._index = self._build_index()
+            self.assertTrue(ws._snapshot.has_baseline)
+            self.assertEqual(ws._tree._model._status, {})
+            target = (
+                self.content_root
+                / "requirement/第3章/3.7 GXOA/3.7.10 设备管理.md"
+            )
+            target.write_text("# 3.7.10 设备管理\n外部改写的正文。\n", encoding="utf-8")
+            ws._rebuild_index()
+            self.assertEqual(
+                ws._tree._model._status.get(
+                    "requirement/第3章/3.7 GXOA/3.7.10 设备管理.md"
+                ),
+                "modified",
+            )
+        finally:
+            ws.shutdown()
+            ws.deleteLater()
 
     def test_clear_markers_rebaselines_keeps_rollback_manifest(self):
         """清除标记 = 只重新打基线：徽标清空，改动清单（回滚账本）保留。"""

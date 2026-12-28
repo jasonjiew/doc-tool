@@ -949,7 +949,7 @@ class MainWindow(QMainWindow):
         self._dark = dark
         self._task_dock.set_dark(dark)
         self._loading_overlay.set_dark(dark)
-        if self._content_workspace is not None:
+        if self._content_workspace is not None and hasattr(self._content_workspace, "set_dark"):
             self._content_workspace.set_dark(dark)
         self._theme_action.setText("切换浅色主题" if dark else "切换深色主题")
 
@@ -7067,7 +7067,7 @@ class MainWindow(QMainWindow):
     def _persist_workspace_session(self) -> None:
         """收集并写入当前项目的工作区会话（Dock/主题/标签/滚动）。"""
         ws = self._content_workspace
-        if ws is None or not ws.is_index_ready():
+        if ws is None or not hasattr(ws, "is_index_ready") or not ws.is_index_ready():
             return
         try:
             session = ws.collect_session_state(
